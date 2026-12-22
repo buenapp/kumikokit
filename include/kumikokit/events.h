@@ -1,0 +1,54 @@
+#pragma once
+
+#include <cstdint>
+
+#include "kumikokit/geometry.h"
+
+namespace kumiko {
+
+enum class MouseKind { Move, Down, Up, Leave, Wheel };
+enum class MouseButton { None, Left, Middle, Right };
+
+struct MouseEvent {
+  MouseKind kind;
+  Point pos;  // logical
+  MouseButton button = MouseButton::None;
+  float wheel_delta = 0;  // in wheel lines, positive = up
+};
+
+enum class KeyKind { Down, Char, Up };
+
+struct KeyEvent {
+  KeyKind kind;
+  char32_t ch = 0;     // KeyKind::Char only
+  uint32_t vk = 0;     // platform virtual key, KeyKind::Down/Up
+  bool ctrl = false;
+  bool alt = false;
+  bool shift = false;
+  // Platform shortcut modifier: Ctrl on win32/X11/Wayland, Command on
+  // macOS and Haiku. Widgets use accel for keyboard shortcuts so the
+  // native editing chords (Cmd+C/V/X/A on macOS/Haiku, Ctrl elsewhere)
+  // work on every backend.
+  bool accel = false;
+};
+
+// Well-known virtual keys (mapped per platform; values are kumikokit-internal).
+enum Key : uint32_t {
+  kKeyBackspace = 0x1000,
+  kKeyEnter,
+  kKeyEscape,
+  kKeyDelete,
+  kKeyLeft,
+  kKeyRight,
+  kKeyHome,
+  kKeyEnd,
+  kKeyTab,
+  kKeySpace,
+  kKeyUp,
+  kKeyDown,
+};
+// vk values for printable keys are platform-native but normalized so that
+// letters A-Z are always uppercase on every backend (keyboard shortcuts
+// compare against 'A'..'Z' regardless of shift state).
+
+}  // namespace kumiko

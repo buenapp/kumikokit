@@ -1,0 +1,89 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "kumikokit/a11y.h"
+#include "kumikokit/cursor.h"
+#include "kumikokit/events.h"
+#include "kumikokit/geometry.h"
+#include "kumikokit/ime.h"
+#include "kumikokit/menu.h"
+
+namespace kumiko {
+
+class Canvas;
+
+struct WindowDesc {
+  std::string title;
+  int width = 960;   // logical
+  int height = 640;  // logical
+  // Optional encoded PNG (typically 64x64) used for the titlebar,
+  // taskbar and window-list icon. Backends decode it once at creation.
+  std::vector<uint8_t> icon_png;
+  // Native dialog window: owned/transient separate OS window with a
+  // titlebar and close button, no minimize/maximize, optional modality.
+  bool dialog = false;
+  bool modal = true;
+  uintptr_t owner_handle = 0;  // platform native handle of owner window
+};
+
+class WindowDelegate {
+ public:
+  virtual ~WindowDelegate() = default;
+
+  virtual void on_paint(Canvas& canvas) = 0;
+  virtual void on_resize(Size /*logical_size*/) {}
+  virtual void on_mouse(const MouseEvent& /*e*/) {}
+  virtual void on_key(const KeyEvent& /*e*/) {}
+  // Called when the OS accessibility system queries the owner-drawn
+  // content; the backend wraps the result in its native window element.
+  virtual a11y::Node on_a11y_snapshot() { return {}; }
+  // Called by platform accessibility bridges to invoke an action on a
+  // node from the most recent snapshot. Returns true when handled.
+  virtual bool on_a11y_action(uint64_t /*id*/, a11y::Action /*action*/,
+                              std::string_view /*value*/,
+                              double /*number*/) {
+    return false;
+  }
+  // IME (M7): the focused text input, or nullptr. The backend drives
+  // composition updates through it and polls ime_caret_rect() for
+  // candidate-window placement.
+  virtual IMETarget* ime_target() { return nullptr; }
+  // Pointer shape for the current hover/drag, queried by backends that
+  // need it while handling WM_SETCURSOR or enter notifications.
+  virtual CursorShape cursor_shape() const { return CursorShape::Default; }
+  // Return true to allow the close, false to veto.
+  virtual bool on_close_requested() { return true; }
+};
+
+class Window {
+ public:
+  static std::unique_ptr<Window> create(const WindowDesc& desc,
+                                        WindowDelegate& delegate);
+  virtual ~Window() = default;
+
+  virtual void show() = 0;
+  virtual void close() = 0;
+  // Schedules one repaint of the whole client area; calls made before it
+  // happens coalesce.
+  virtual void invalidate() = 0;
+  // Updates the OS pointer shape (default/no-op on backends without
+  // cursor support).
+  virtual void set_cursor(CursorShape /*shape*/) {}
+  virtual Size client_size() const = 0;  // logical
+  virtual float scale_factor() const = 0;
+  // Platform native window id (HWND / xcb_window_t), 0 when unavailable.
+  virtual uintptr_t native_handle() const { return 0; }
+
+  // Menu bar (M8.6): backends with a native bar (win32 HMENU, Cocoa
+  // NSMenu, Haiku BMenuBar) return true and install the menus;
+  // Widget falls back to the owner-drawn in-window bar otherwise.
+  virtual bool supports_native_menu_bar() const { return false; }
+  virtual void set_native_menu_bar(std::vector<Menu> /*menus*/,
+                                   MenuHandler /*handler*/) {}
+};
+
+}  // namespace kumiko
