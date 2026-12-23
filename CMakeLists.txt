@@ -280,6 +280,60 @@ if(KUMIKOKIT_BUILD_TESTS)
   add_executable(widgets_test tests/widgets_test.cpp)
   target_include_directories(widgets_test PRIVATE src)
   target_link_libraries(widgets_test PRIVATE kumikokit-core)
+  if(KUMIKOKIT_HAVE_BACKEND)
+    add_executable(window_lifetime_test tests/window_lifetime_test.cpp)
+    target_link_libraries(window_lifetime_test PRIVATE kumikokit-core)
+    if(APPLE)
+      set_source_files_properties(tests/window_lifetime_test.cpp PROPERTIES
+        LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    endif()
+    add_test(NAME window_lifetime_test COMMAND window_lifetime_test)
+    set_tests_properties(window_lifetime_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60)
+  endif()
+
+  # Needs a way to send input: window messages, AppKit calls or, on Wayland,
+  # the compositor in wayland_test_server.cpp.
+  set(_input_test_sources "")
+  if(WIN32 OR APPLE)
+    set(_input_test_sources tests/input_lifetime_test.cpp)
+  elseif(KUMIKOKIT_PLATFORM_NAME STREQUAL "wayland")
+    pkg_check_modules(WAYLAND_SERVER IMPORTED_TARGET wayland-server)
+    if(WAYLAND_SERVER_FOUND)
+      set(_input_test_sources tests/input_lifetime_test.cpp
+        tests/wayland_test_server.cpp)
+      foreach(_proto stable/xdg-shell/xdg-shell.xml
+                     unstable/text-input/text-input-unstable-v3.xml)
+        get_filename_component(_name "${_proto}" NAME_WE)
+        set(_header "${KUMIKOKIT_WL_GEN}/${_name}-server.h")
+        add_custom_command(
+          OUTPUT "${_header}"
+          COMMAND "${WAYLAND_SCANNER}" server-header
+                  "${WAYLAND_PROTOCOLS_DIR}/${_proto}" "${_header}"
+          DEPENDS "${WAYLAND_PROTOCOLS_DIR}/${_proto}"
+          VERBATIM)
+        list(APPEND _input_test_sources "${_header}")
+      endforeach()
+    endif()
+  endif()
+  if(_input_test_sources)
+    add_executable(input_lifetime_test ${_input_test_sources})
+    target_link_libraries(input_lifetime_test PRIVATE kumikokit-core)
+    if(WIN32)
+      target_link_libraries(input_lifetime_test PRIVATE imm32)
+    elseif(APPLE)
+      set_source_files_properties(tests/input_lifetime_test.cpp PROPERTIES
+        LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    else()
+      target_include_directories(input_lifetime_test PRIVATE
+        "${KUMIKOKIT_WL_GEN}")
+      target_link_libraries(input_lifetime_test PRIVATE
+        PkgConfig::WAYLAND_SERVER)
+    endif()
+    add_test(NAME input_lifetime_test COMMAND input_lifetime_test)
+    set_tests_properties(input_lifetime_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60)
+  endif()
   if(WIN32)
     add_executable(smoke_d2d tests/smoke_d2d.cpp)
     target_include_directories(smoke_d2d PRIVATE src)

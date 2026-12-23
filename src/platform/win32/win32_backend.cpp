@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -162,7 +163,7 @@ class Win32Window final : public Window {
       : delegate_(delegate), embed_(parent != nullptr) {
     ensure_dpi_awareness();
 #if !KUMIKOKIT_WIN32_NATIVE_CANVAS
-    canvas_.set_default_font_path(platform::default_ui_font_path());
+    canvas_->set_default_font_path(platform::default_ui_font_path());
 #endif
 
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -235,17 +236,23 @@ class Win32Window final : public Window {
   }
 
   void show() override {
-    ShowWindow(hwnd_, SW_SHOW);
+    const HWND hwnd = hwnd_;
+    ShowWindow(hwnd, SW_SHOW);
+    // Showing reports the size, and the delegate may delete this window then.
+    if (!owns(hwnd)) return;
     if (owner_hwnd_) {
-      SetForegroundWindow(hwnd_);
-      SetFocus(hwnd_);
+      SetForegroundWindow(hwnd);
+      SetFocus(hwnd);
     }
-    UpdateWindow(hwnd_);
+    UpdateWindow(hwnd);
   }
 
   void close() override { DestroyWindow(hwnd_); }
 
-  void invalidate() override { InvalidateRect(hwnd_, nullptr, FALSE); }
+  void invalidate() override {
+    // A null handle would repaint every window on the desktop.
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+  }
 
   void set_cursor(CursorShape shape) override {
     LPCWSTR id = IDC_ARROW;
@@ -255,7 +262,7 @@ class Win32Window final : public Window {
   }
 
   Size client_size() const override {
-    RECT rc;
+    RECT rc{};  // stays empty once the window is closed
     GetClientRect(hwnd_, &rc);
     return {static_cast<float>(rc.right) / scale_,
             static_cast<float>(rc.bottom) / scale_};
@@ -297,6 +304,13 @@ class Win32Window final : public Window {
     return self->handle_message(msg, wp, lp);
   }
 
+  // Whether `hwnd` is still open and belongs to this window. Touches no
+  // member, so it may be asked after a callback that may have deleted this.
+  bool owns(HWND hwnd) const {
+    return reinterpret_cast<const Win32Window*>(
+               GetWindowLongPtrW(hwnd, GWLP_USERDATA)) == this;
+  }
+
   LRESULT handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
       case WM_ERASEBKGND:
@@ -320,17 +334,22 @@ class Win32Window final : public Window {
         return DefWindowProcW(hwnd_, msg, wp, lp);
 
       case WM_IME_STARTCOMPOSITION: {
+        const HWND hwnd = hwnd_;
         IMETarget* ime = delegate_.ime_target();
         if (!ime) break;
         ime->ime_composition_begin();
-        if (HIMC himc = ImmGetContext(hwnd_)) {
+        // The target may have deleted itself or this window.
+        if (!owns(hwnd)) return 0;
+        ime = delegate_.ime_target();
+        if (!ime) return 0;
+        if (HIMC himc = ImmGetContext(hwnd)) {
           const Rect caret = ime->ime_caret_rect();
           COMPOSITIONFORM cf{};
           cf.dwStyle = CFS_POINT;
           cf.ptCurrentPos = {static_cast<LONG>(caret.x * scale_),
                              static_cast<LONG>(caret.y * scale_)};
           ImmSetCompositionWindow(himc, &cf);
-          ImmReleaseContext(hwnd_, himc);
+          ImmReleaseContext(hwnd, himc);
         }
         return 0;
       }
@@ -338,36 +357,48 @@ class Win32Window final : public Window {
       case WM_IME_COMPOSITION: {
         IMETarget* ime = delegate_.ime_target();
         if (!ime) break;
-        HIMC himc = ImmGetContext(hwnd_);
+        const HWND hwnd = hwnd_;
+        HIMC himc = ImmGetContext(hwnd);
         if (!himc) break;
+        // Everything is read before the target is called, because the target
+        // may delete itself or this window.
+        const auto read = [himc](DWORD index) {
+          const LONG bytes = ImmGetCompositionStringW(himc, index, nullptr, 0);
+          std::wstring w(bytes > 0 ? bytes / sizeof(wchar_t) : 0, L'\0');
+          if (!w.empty()) ImmGetCompositionStringW(himc, index, w.data(), bytes);
+          return w;
+        };
+        const std::wstring result =
+            lp & GCS_RESULTSTR ? read(GCS_RESULTSTR) : std::wstring();
+        const bool preedit_changed = lp & (GCS_COMPSTR | GCS_CURSORPOS);
+        const std::wstring preedit =
+            preedit_changed ? read(GCS_COMPSTR) : std::wstring();
+        const LONG cursor =
+            lp & GCS_CURSORPOS
+                ? ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0)
+                : 0;
+        ImmReleaseContext(hwnd, himc);
+
         if (lp & GCS_RESULTSTR) {
-          const LONG bytes =
-              ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
-          std::wstring w(bytes / sizeof(wchar_t), L'\0');
-          ImmGetCompositionStringW(himc, GCS_RESULTSTR, w.data(), bytes);
-          ime->ime_composition_commit(utf8_of(w));
+          ime->ime_composition_commit(utf8_of(result));
+          if (!owns(hwnd)) return 0;
           ime = delegate_.ime_target();  // the commit may move focus
         }
         // One message can commit a clause and carry the next preedit.
-        if (ime && (lp & (GCS_COMPSTR | GCS_CURSORPOS))) {
-          const LONG bytes =
-              ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
-          if (bytes <= 0) {
+        if (ime && preedit_changed) {
+          if (preedit.empty()) {
             ime->ime_composition_cancel();
           } else {
-            std::wstring w(bytes / sizeof(wchar_t), L'\0');
-            ImmGetCompositionStringW(himc, GCS_COMPSTR, w.data(), bytes);
             IMEComposition comp;
-            comp.text = utf8_of(w);
-            const LONG cursor = lp & GCS_CURSORPOS
-                ? ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0)
-                : 0;
-            comp.caret = utf8_of(w.substr(0, cursor)).size();
-            if (!ime->ime_composing()) ime->ime_composition_begin();
+            comp.text = utf8_of(preedit);
+            comp.caret = utf8_of(preedit.substr(0, cursor)).size();
+            if (!ime->ime_composing()) {
+              ime->ime_composition_begin();
+              if (!owns(hwnd) || delegate_.ime_target() != ime) return 0;
+            }
             ime->ime_composition_update(comp);
           }
         }
-        ImmReleaseContext(hwnd_, himc);
         return 0;  // consumed: no WM_CHAR for the result string
       }
 
@@ -378,25 +409,31 @@ class Win32Window final : public Window {
 
       case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd_, &ps);
+        const HWND hwnd = hwnd_;
+        HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc;
-        GetClientRect(hwnd_, &rc);
+        GetClientRect(hwnd, &rc);
         int w_px = rc.right, h_px = rc.bottom;
+        // Held here because the delegate may delete this window while
+        // painting. Destroying the window also ends its BeginPaint.
+        const auto canvas = canvas_;
 #if KUMIKOKIT_WIN32_NATIVE_CANVAS
         bool device_lost = false;
-        if (w_px > 0 && h_px > 0 && canvas_.attach(hdc, w_px, h_px, scale_)) {
-          canvas_.begin_frame();
-          delegate_.on_paint(canvas_);
-          device_lost = !canvas_.end_frame();
+        if (w_px > 0 && h_px > 0 && canvas->attach(hdc, w_px, h_px, scale_)) {
+          canvas->begin_frame();
+          delegate_.on_paint(*canvas);
+          device_lost = !canvas->end_frame();
+          if (!owns(hwnd)) return 0;
         }
 #else
-        if (w_px > 0 && h_px > 0 && canvas_.attach(w_px, h_px, scale_)) {
-          canvas_.begin_frame();
-          delegate_.on_paint(canvas_);
-          canvas_.end_frame();
+        if (w_px > 0 && h_px > 0 && canvas->attach(w_px, h_px, scale_)) {
+          canvas->begin_frame();
+          delegate_.on_paint(*canvas);
+          canvas->end_frame();
+          if (!owns(hwnd)) return 0;
 
           BLImageData data;
-          bl_image_get_data(&canvas_.image(), &data);
+          bl_image_get_data(&canvas->image(), &data);
           // Blend2D pads rows to its alloc alignment; repack when the
           // stride is not tight or StretchDIBits shears the image.
           const size_t packed = static_cast<size_t>(w_px) * 4;
@@ -421,9 +458,9 @@ class Win32Window final : public Window {
                         DIB_RGB_COLORS, SRCCOPY);
         }
 #endif
-        EndPaint(hwnd_, &ps);
+        EndPaint(hwnd, &ps);
 #if KUMIKOKIT_WIN32_NATIVE_CANVAS
-        if (device_lost) InvalidateRect(hwnd_, nullptr, FALSE);
+        if (device_lost) InvalidateRect(hwnd, nullptr, FALSE);
 #endif
         return 0;
       }
@@ -533,9 +570,12 @@ class Win32Window final : public Window {
           menu_handler_(static_cast<int>(LOWORD(wp)));
         return 0;
 
-      case WM_CLOSE:
-        if (delegate_.on_close_requested()) DestroyWindow(hwnd_);
+      case WM_CLOSE: {
+        const HWND hwnd = hwnd_;
+        // The delegate may have deleted the window while answering.
+        if (delegate_.on_close_requested() && owns(hwnd)) DestroyWindow(hwnd);
         return 0;
+      }
 
       case WM_DESTROY:
         a11y_window_destroyed(hwnd_);
@@ -629,9 +669,10 @@ class Win32Window final : public Window {
   HWND hwnd_ = nullptr;
   WindowDelegate& delegate_;
 #if KUMIKOKIT_WIN32_NATIVE_CANVAS
-  D2DCanvas canvas_;
+  const std::shared_ptr<D2DCanvas> canvas_ = std::make_shared<D2DCanvas>();
 #else
-  Blend2DCanvas canvas_;
+  const std::shared_ptr<Blend2DCanvas> canvas_ =
+      std::make_shared<Blend2DCanvas>();
   std::vector<uint8_t> present_scratch_;
 #endif
   float scale_ = 1.0f;

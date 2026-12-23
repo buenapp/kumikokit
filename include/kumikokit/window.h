@@ -34,6 +34,9 @@ class WindowDelegate {
  public:
   virtual ~WindowDelegate() = default;
 
+  // on_paint, on_resize, on_key and on_close_requested may close or delete
+  // the window. The canvas stays valid until on_paint returns; that frame is
+  // then discarded.
   virtual void on_paint(Canvas& canvas) = 0;
   virtual void on_resize(Size /*logical_size*/) {}
   virtual void on_mouse(const MouseEvent& /*e*/) {}

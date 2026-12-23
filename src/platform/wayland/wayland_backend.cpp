@@ -36,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../raster/blend2d_canvas.h"
@@ -86,6 +87,7 @@ struct WlState {
   WlWindow* pointer_over = nullptr;
 
   std::map<wl_surface*, WlWindow*> windows;
+  uint64_t next_window_id = 1;
   std::map<wl_output*, int> output_scales;
   std::atomic<bool> quit{false};
 
@@ -115,6 +117,10 @@ WlWindow* window_for(wl_surface* surface) {
   auto it = g.windows.find(surface);
   return it != g.windows.end() ? it->second : nullptr;
 }
+
+// Whether the window with this id is still open. Tells a window from a later
+// one at the same address, unlike a lookup by surface.
+bool is_open(uint64_t id);
 
 void stop_key_repeat() {
   if (g.repeat_timer) cancel_timer(g.repeat_timer);
@@ -191,7 +197,7 @@ class WlWindow final : public Window {
         dialog_(desc.dialog),
         logical_w_(desc.width + static_cast<int>(chrome_width())),
         logical_h_(desc.height + static_cast<int>(chrome_height())) {
-    canvas_.set_default_font_path(platform::default_ui_font_path());
+    canvas_->set_default_font_path(platform::default_ui_font_path());
     // Pixel size tracks logical until scale events arrive (scale 1.0).
     w_px_ = logical_w_;
     h_px_ = logical_h_;
@@ -294,7 +300,7 @@ class WlWindow final : public Window {
     reap_retired();
     if (!dirty_ || !acquire_buffer()) return;
     dirty_ = false;
-    paint();
+    if (!paint()) return;
     // Painting may ask for another frame; take it on the next iteration so
     // input and timers get their turn.
     if (dirty_) unix::wake_loop();
@@ -312,6 +318,8 @@ class WlWindow final : public Window {
 
   wl_surface* surface() const { return surface_; }
 
+  uint64_t id() const { return id_; }
+
   void on_key(uint32_t key, bool pressed) {
     xkb_keycode_t keycode = key + 8;  // evdev → xkb keycode
     if (!g.xkb_st) return;
@@ -319,17 +327,18 @@ class WlWindow final : public Window {
     bool alt = mod_active(XKB_MOD_NAME_ALT);
     bool shift = mod_active(XKB_MOD_NAME_SHIFT);
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g.xkb_st, keycode);
-    wl_surface* const surface = surface_;
+    const uint64_t id = id_;
     delegate_.on_key(
         {pressed ? KeyKind::Down : KeyKind::Up, 0, unix::map_keysym(sym),
          ctrl, alt, shift, ctrl});
     // The key-down handler may have closed and deleted this window.
-    if (!window_for(surface)) return;
+    if (!is_open(id)) return;
     if (pressed && !ctrl && !alt) {
       char buf[32];
       int n = xkb_state_key_get_utf8(g.xkb_st, keycode, buf, sizeof(buf));
       if (n > 0 && static_cast<uint8_t>(buf[0]) >= 0x20)
-        unix::emit_utf8_chars(delegate_, buf, n, ctrl, alt, shift);
+        unix::emit_utf8_chars(delegate_, buf, n, ctrl, alt, shift,
+                              [id] { return is_open(id); });
     }
   }
 
@@ -338,33 +347,43 @@ class WlWindow final : public Window {
     bool alt = mod_active(XKB_MOD_NAME_ALT);
     bool shift = mod_active(XKB_MOD_NAME_SHIFT);
     unix::emit_utf8_chars(delegate_, utf8.data(),
-                          static_cast<int>(utf8.size()), ctrl, alt, shift);
+                          static_cast<int>(utf8.size()), ctrl, alt, shift,
+                          [id = id_] { return is_open(id); });
   }
 
   // Applies one text-input-v3 done batch. Commit and preedit can arrive in
-  // the same batch, so apply both before updating the caret rectangle.
-  void ime_apply(const char* preedit, int32_t preedit_begin,
-                 const char* commit, bool has_preedit) {
-    if (commit && *commit) {
-      if (IMETarget* ime = delegate_.ime_target())
+  // the same batch, so apply both before updating the caret rectangle. Every
+  // call to the target may delete it or this window.
+  void ime_apply(const std::string& preedit, int32_t preedit_begin,
+                 const std::string& commit, bool has_preedit) {
+    const uint64_t id = id_;
+    if (!commit.empty()) {
+      if (IMETarget* ime = delegate_.ime_target()) {
         ime->ime_composition_commit(commit);
-      else
+      } else {
         on_commit_text(commit);  // no text input focused: synthesize chars
+      }
+      if (!is_open(id)) return;
     }
     if (has_preedit) {
-      if (IMETarget* ime = delegate_.ime_target()) {
-        if (preedit && *preedit) {
+      IMETarget* ime = delegate_.ime_target();
+      if (ime) {
+        if (!preedit.empty()) {
           IMEComposition comp;
           comp.text = preedit;
           comp.caret = preedit_begin >= 0
                            ? std::min<size_t>(preedit_begin, comp.text.size())
                            : comp.text.size();
-          if (!ime->ime_composing()) ime->ime_composition_begin();
-          ime->ime_composition_update(comp);
+          if (!ime->ime_composing()) {
+            ime->ime_composition_begin();
+            if (!is_open(id)) return;
+          }
+          if (delegate_.ime_target() == ime) ime->ime_composition_update(comp);
         } else if (ime->ime_composing()) {
           ime->ime_composition_cancel();
         }
       }
+      if (!is_open(id)) return;
     }
     update_ime_cursor_rect(true);
   }
@@ -493,20 +512,27 @@ class WlWindow final : public Window {
     return next_buffer_ >= 0;
   }
 
-  void paint() {
+  // Returns false when the delegate closed or deleted this window, which must
+  // then not be touched.
+  bool paint() {
     const int index = next_buffer_;
-    if (!canvas_.attach(w_px_, h_px_, scale_)) return;
-    canvas_.begin_frame();
-    if (csd_) paint_chrome();
-    canvas_.save();
-    if (csd_) {
-      canvas_.translate(content_origin());
-      canvas_.push_clip({0, 0, content_width(), content_height()});
+    // Held here because the delegate may delete this window while painting.
+    const auto canvas = canvas_;
+    if (!canvas->attach(w_px_, h_px_, scale_)) return true;
+    const uint64_t id = id_;
+    const bool csd = csd_;
+    canvas->begin_frame();
+    if (csd) paint_chrome(*canvas);
+    canvas->save();
+    if (csd) {
+      canvas->translate(content_origin());
+      canvas->push_clip({0, 0, content_width(), content_height()});
     }
-    delegate_.on_paint(canvas_);
-    if (csd_) canvas_.pop_clip();
-    canvas_.restore();
-    canvas_.end_frame();
+    delegate_.on_paint(*canvas);
+    if (csd) canvas->pop_clip();
+    canvas->restore();
+    canvas->end_frame();
+    if (!is_open(id)) return false;
     if (platform::atspi::enabled()) {
       platform::atspi::publish_window(
           reinterpret_cast<uintptr_t>(this), &delegate_, title_, 0, 0,
@@ -514,7 +540,7 @@ class WlWindow final : public Window {
     }
 
     BLImageData data;
-    bl_image_get_data(&canvas_.image(), &data);
+    bl_image_get_data(&canvas->image(), &data);
     const size_t plane = static_cast<size_t>(buffers_->stride) * h_px_;
     uint8_t* dst = buffers_->data + static_cast<size_t>(index) * plane;
     const uint8_t* src = static_cast<const uint8_t*>(data.pixel_data);
@@ -535,21 +561,25 @@ class WlWindow final : public Window {
     buffers_->slots[index].busy = true;
     wl_surface_commit(surface_);
     wl_display_flush(g.display);
+    return true;
   }
 
   void apply_pending_size() {
-    if (pending_w_ > 0 && pending_h_ > 0 &&
-        (pending_w_ != logical_w_ || pending_h_ != logical_h_)) {
+    const bool resized =
+        pending_w_ > 0 && pending_h_ > 0 &&
+        (pending_w_ != logical_w_ || pending_h_ != logical_h_);
+    if (resized) {
       // Configure sizes are window geometry, so they cover the chrome.
       logical_w_ = pending_w_;
       logical_h_ = pending_h_;
       apply_scale_or_size_change();
-      delegate_.on_resize(client_size());
     }
     if (fractional_mode_)
       wp_viewport_set_destination(viewport_, logical_w_, logical_h_);
     xdg_surface_set_window_geometry(xsurface_, 0, 0, logical_w_, logical_h_);
     invalidate();
+    // Last, because the delegate may delete this window.
+    if (resized) delegate_.on_resize(client_size());
   }
 
   void apply_scale_or_size_change() {
@@ -686,10 +716,10 @@ class WlWindow final : public Window {
   }
 
   void request_close() {
-    wl_surface* const surface = surface_;
+    const uint64_t id = id_;
     if (!delegate_.on_close_requested()) return;
     // The delegate may have deleted the window while answering.
-    if (WlWindow* window = window_for(surface)) window->destroy();
+    if (is_open(id)) destroy();
   }
 
   // Switches decorations on or off while keeping the content size, so a
@@ -702,12 +732,13 @@ class WlWindow final : public Window {
     logical_w_ = static_cast<int>(cw + chrome_width());
     logical_h_ = static_cast<int>(ch + chrome_height());
     apply_scale_or_size_change();
-    // The surface is reallocated, so the app has to lay out and repaint.
-    delegate_.on_resize(client_size());
+    // The surface is reallocated, so the app has to lay out and repaint. The
+    // delegate goes last because it may delete this window.
     invalidate();
+    delegate_.on_resize(client_size());
   }
 
-  void paint_chrome() {
+  void paint_chrome(Canvas& canvas) {
     const ThemeColors& t = Theme::colors();
     const bool active = g.focused == this;
     const bool close_hot = close_hover_ || press_ == ChromePress::kClose;
@@ -717,36 +748,36 @@ class WlWindow final : public Window {
 
     // Only the frame strips are painted. The content area keeps what the
     // app painted last, because the app repaints damaged rects only.
-    canvas_.fill_rect({0, kTitleBarHeight, kFrameBorder, h - kTitleBarHeight},
-                      frame);
-    canvas_.fill_rect(
+    canvas.fill_rect({0, kTitleBarHeight, kFrameBorder, h - kTitleBarHeight},
+                     frame);
+    canvas.fill_rect(
         {w - kFrameBorder, kTitleBarHeight, kFrameBorder, h - kTitleBarHeight},
         frame);
-    canvas_.fill_rect({0, h - kFrameBorder, w, kFrameBorder}, frame);
+    canvas.fill_rect({0, h - kFrameBorder, w, kFrameBorder}, frame);
 
     const Rect bar{kFrameBorder, 0, w - 2 * kFrameBorder, kTitleBarHeight};
     const Color top =
         active ? t.titlebar_top : mix(t.titlebar_top, t.panel, 0.6f);
     const Color bottom =
         active ? t.titlebar_bottom : mix(t.titlebar_bottom, t.panel, 0.6f);
-    canvas_.fill_rounded_rect_gradient(bar, 0, top, bottom);
+    canvas.fill_rounded_rect_gradient(bar, 0, top, bottom);
 
     const FontSpec font{kTitleFontSize};
-    canvas_.draw_text(title_, {kFrameBorder + 10, kTitleBarHeight * 0.5f +
-                                               font.size * 0.35f},
-                      font, active ? t.titlebar_text
-                                   : with_alpha(t.titlebar_text, 170));
+    canvas.draw_text(title_, {kFrameBorder + 10, kTitleBarHeight * 0.5f +
+                                              font.size * 0.35f},
+                     font, active ? t.titlebar_text
+                                  : with_alpha(t.titlebar_text, 170));
 
     const Rect close = close_button_rect();
-    if (close_hot) canvas_.fill_rounded_rect(close, 3, t.danger);
+    if (close_hot) canvas.fill_rounded_rect(close, 3, t.danger);
     const float cx = close.x + close.w * 0.5f;
     const float cy = close.y + close.h * 0.5f;
     const float arm = close.w * 0.28f;
     const Color glyph = close_hot ? colors::kWhite : t.titlebar_text;
-    canvas_.stroke_line({cx - arm, cy - arm}, {cx + arm, cy + arm}, glyph,
-                        1.6f);
-    canvas_.stroke_line({cx - arm, cy + arm}, {cx + arm, cy - arm}, glyph,
-                        1.6f);
+    canvas.stroke_line({cx - arm, cy - arm}, {cx + arm, cy + arm}, glyph,
+                       1.6f);
+    canvas.stroke_line({cx - arm, cy + arm}, {cx + arm, cy - arm}, glyph,
+                       1.6f);
   }
 
   bool mod_active(const char* name) {
@@ -857,7 +888,9 @@ class WlWindow final : public Window {
   }
 
   WindowDelegate& delegate_;
-  Blend2DCanvas canvas_;
+  const uint64_t id_ = g.next_window_id++;
+  const std::shared_ptr<Blend2DCanvas> canvas_ =
+      std::make_shared<Blend2DCanvas>();
 
   std::string title_;
   bool dialog_ = false;
@@ -898,6 +931,12 @@ class WlWindow final : public Window {
 
   std::vector<wl_output*> entered_outputs_;
 };
+
+bool is_open(uint64_t id) {
+  return std::any_of(
+      g.windows.begin(), g.windows.end(),
+      [id](const auto& entry) { return entry.second->id() == id; });
+}
 
 // --- Seat input -----------------------------------------------------------
 
@@ -1118,17 +1157,10 @@ const zwp_text_input_v3_listener kTextInputListener = {
     [](void*, zwp_text_input_v3*, uint32_t, uint32_t) {},
     // done
     [](void*, zwp_text_input_v3*, uint32_t) {
-      if (!g.focused) {
-        g_pending_ime = {};
-        return;
-      }
-      g.focused->ime_apply(g_pending_ime.has_preedit
-                               ? g_pending_ime.preedit.c_str()
-                               : nullptr,
-                           g_pending_ime.preedit_begin,
-                           g_pending_ime.commit.c_str(),
-                           g_pending_ime.has_preedit);
-      g_pending_ime = {};
+      const PendingIME batch = std::exchange(g_pending_ime, {});
+      if (g.focused)
+        g.focused->ime_apply(batch.preedit, batch.preedit_begin, batch.commit,
+                             batch.has_preedit);
     },
 };
 

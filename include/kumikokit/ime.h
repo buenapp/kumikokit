@@ -27,7 +27,8 @@ struct IMEComposition {
 // Implemented by text-input widgets (TextField). The platform backend
 // drives composition updates on the focused widget; the widget renders
 // the preedit inline and reports the caret rect so the IM can place its
-// candidate window.
+// candidate window. The four ime_composition_*() calls that change the
+// composition may delete the target or its window.
 class IMETarget {
  public:
   virtual ~IMETarget() = default;

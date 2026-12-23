@@ -19,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -243,7 +244,7 @@ class XcbWindow final : public Window {
  public:
   XcbWindow(const WindowDesc& desc, WindowDelegate& delegate)
       : delegate_(delegate), title_(desc.title) {
-    canvas_.set_default_font_path(platform::default_ui_font_path());
+    canvas_->set_default_font_path(platform::default_ui_font_path());
 
     win_ = xcb_generate_id(g.conn);
     int w_px = static_cast<int>(desc.width * g.scale);
@@ -390,7 +391,7 @@ class XcbWindow final : public Window {
   void paint_if_dirty() {
     if (!dirty_) return;
     dirty_ = false;
-    paint();
+    if (!paint()) return;
     // Painting may ask for another frame; take it on the next iteration so
     // input and timers get their turn.
     if (dirty_) unix::wake_loop();
@@ -429,12 +430,18 @@ class XcbWindow final : public Window {
     }
   }
 
-  void paint() {
-    if (!win_ || w_px_ <= 0 || h_px_ <= 0) return;
-    if (!canvas_.attach(w_px_, h_px_, g.scale)) return;
-    canvas_.begin_frame();
-    delegate_.on_paint(canvas_);
-    canvas_.end_frame();
+  // Returns false when the delegate closed or deleted this window, which must
+  // then not be touched.
+  bool paint() {
+    if (!win_ || w_px_ <= 0 || h_px_ <= 0) return true;
+    // Held here because the delegate may delete this window while painting.
+    const auto canvas = canvas_;
+    if (!canvas->attach(w_px_, h_px_, g.scale)) return true;
+    const xcb_window_t win = win_;
+    canvas->begin_frame();
+    delegate_.on_paint(*canvas);
+    canvas->end_frame();
+    if (!g.windows.count(win)) return false;
     if (platform::atspi::enabled()) {
       platform::atspi::publish_window(
           static_cast<uintptr_t>(win_), &delegate_, title_, origin_x_,
@@ -442,7 +449,7 @@ class XcbWindow final : public Window {
     }
 
     BLImageData data;
-    bl_image_get_data(&canvas_.image(), &data);
+    bl_image_get_data(&canvas->image(), &data);
     // Blend2D pads rows to its alloc alignment; repack when the stride
     // is not tight or put_image shears the image.
     const size_t packed = static_cast<size_t>(w_px_) * 4;
@@ -466,6 +473,7 @@ class XcbWindow final : public Window {
                     bits + static_cast<size_t>(y) * packed);
     }
     xcb_flush(g.conn);
+    return true;
   }
 
   // `state` is the server's modifier state just before the event. Taking it
@@ -490,7 +498,8 @@ class XcbWindow final : public Window {
       char buf[32];
       int n = xkb_state_key_get_utf8(g.xkb_st, keycode, buf, sizeof(buf));
       if (n > 0 && static_cast<uint8_t>(buf[0]) >= 0x20)
-        unix::emit_utf8_chars(delegate_, buf, n, ctrl, alt, shift);
+        unix::emit_utf8_chars(delegate_, buf, n, ctrl, alt, shift,
+                              [win] { return g.windows.count(win) != 0; });
     }
   }
 
@@ -552,7 +561,8 @@ class XcbWindow final : public Window {
   std::string title_;
   int origin_x_ = 0;
   int origin_y_ = 0;
-  Blend2DCanvas canvas_;
+  const std::shared_ptr<Blend2DCanvas> canvas_ =
+      std::make_shared<Blend2DCanvas>();
   std::vector<uint8_t> present_scratch_;
   int w_px_ = 0;
   int h_px_ = 0;

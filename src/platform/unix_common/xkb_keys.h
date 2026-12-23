@@ -42,11 +42,14 @@ inline uint32_t map_keysym(xkb_keysym_t sym) {
 }
 
 // Decodes a UTF-8 buffer and emits one KeyKind::Char event per codepoint.
-inline void emit_utf8_chars(WindowDelegate& delegate, const char* buf, int n,
-                            bool ctrl, bool alt, bool shift) {
+// Stops when `still_open()` is false: each event may delete the window and
+// the delegate with it.
+template <typename StillOpen>
+void emit_utf8_chars(WindowDelegate& delegate, const char* buf, int n,
+                     bool ctrl, bool alt, bool shift, StillOpen still_open) {
   const char* p = buf;
   const char* end = buf + n;
-  while (p < end) {
+  while (p < end && still_open()) {
     char32_t cp;
     uint8_t c = static_cast<uint8_t>(*p);
     if (c < 0x80) {

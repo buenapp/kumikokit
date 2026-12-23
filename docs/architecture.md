@@ -38,6 +38,10 @@ loop services: portable LoopCore + per-backend hooks (src/core)
   icon and dialog/owner hints.
 * `WindowDelegate` receives `on_paint(Canvas&)`, `on_resize`, `on_mouse`,
   `on_key`, `on_close_requested`, accessibility snapshots and IME targets.
+  `on_paint`, `on_resize`, `on_key`, `on_close_requested` and the `IMETarget`
+  composition calls may close or delete the window. Backends check that it is
+  still open before they use it again, and hold the canvas until `on_paint`
+  returns.
 * `Canvas` works in logical DIP coordinates and provides rects, rounded rects,
   gradients, lines, text measurement/drawing, clip stacks, save/restore and
   translate. Native Direct2D/DirectWrite, Core Graphics/Core Text and Haiku
@@ -201,8 +205,9 @@ WM-provided decorations; Haiku uses `B_DOCUMENT_WINDOW`.
 
 ### Win32
 * Per-Monitor V2 DPI awareness with `WM_DPICHANGED` rescaling.
-* Paint: Blend2D PRGB32 image presented with `StretchDIBits` (top-down DIB,
-  repacked when Blend2D row stride is padded).
+* Paint with the native Direct2D/DirectWrite canvas, straight into the
+  `WM_PAINT` device context. When `KUMIKOKIT_WIN32_NATIVE_CANVAS` is off, a
+  Blend2D image is presented with `StretchDIBits`.
 * UTF-16 surrogate pairs assembled across `WM_CHAR`; legacy IME messages via
   IMM32; UIA fragment providers for accessibility. These need the UI thread
   in a single-threaded COM apartment; if the app initialized it as
@@ -271,3 +276,11 @@ Headless CTest targets build against `kumikokit-core` with no display server:
   timers/posts, virtualized list measurement/recycling, rich text layout,
   menus/dialogs, split views, images, form controls, combo popups, tabs,
   sliders, tooltips, tree rows and input blocking.
+
+`window_lifetime_test` needs a display and is skipped without one. It closes,
+deletes and replaces real windows from inside `on_paint` and `on_resize`.
+`input_lifetime_test` deletes windows and text fields from inside the key, input
+method and close callbacks on Windows, macOS and Wayland, and checks that
+confirmed text and the next composition both arrive. On Wayland it needs no
+display: `wayland_test_server` plays the compositor and the input method. Run
+both under AddressSanitizer to catch every use of something deleted.

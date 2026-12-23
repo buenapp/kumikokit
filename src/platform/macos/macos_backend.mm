@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -90,11 +91,15 @@ uint32_t vk_from_keycode(unsigned short key_code, NSString* unmodified) {
   return 0;
 }
 
-void decode_utf8_chars(NSString* str, bool shift, WindowDelegate& delegate) {
+// Stops when `still_open()` is false: each event may delete the window and
+// the delegate with it.
+template <typename StillOpen>
+void decode_utf8_chars(NSString* str, bool shift, WindowDelegate& delegate,
+                       StillOpen still_open) {
   const char* p = [str UTF8String];
   if (!p) return;
   const char* end = p + strlen(p);
-  while (p < end) {
+  while (p < end && still_open()) {
     uint8_t b0 = static_cast<uint8_t>(*p);
     int len = b0 < 0x80 ? 1 : b0 < 0xC0 ? 0 : b0 < 0xE0 ? 2 : b0 < 0xF0 ? 3 : 4;
     if (len == 0 || p + len > end) {
@@ -121,6 +126,8 @@ class MacWindow;
 @interface KumikoView : NSView <NSTextInputClient>
 - (instancetype)initWithOwner:(kumiko::MacWindow*)owner;
 - (void)detach;
+// NO once the owner has closed or been deleted.
+- (BOOL)attached;
 - (BOOL)performA11yAction:(uint64_t)id
                    action:(kumiko::a11y::Action)action
                     value:(NSString*)value
@@ -190,7 +197,7 @@ class MacWindow final : public Window {
   MacWindow(const WindowDesc& desc, WindowDelegate& delegate)
       : delegate_(delegate) {
 #if !KUMIKOKIT_MACOS_NATIVE_CANVAS
-    canvas_.set_default_font_path(platform::default_ui_font_path());
+    canvas_->set_default_font_path(platform::default_ui_font_path());
 #endif
     w_ = desc.width;
     h_ = desc.height;
@@ -219,7 +226,19 @@ class MacWindow final : public Window {
     ++g.window_count;
   }
 
-  ~MacWindow() override { close(); }
+  ~MacWindow() override {
+    close();
+    // The delegate may delete this window from any callback, with AppKit
+    // still inside a method of these objects. Release them after the event.
+    NSWindow* const win = win_;
+    KumikoView* const view = view_;
+    KumikoWindowDelegate* const delegate_obj = delegate_obj_;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      (void)[win self];
+      (void)[view self];
+      (void)[delegate_obj self];
+    });
+  }
 
   void show() override {
     if (!win_) return;
@@ -294,10 +313,14 @@ class MacWindow final : public Window {
     if (width <= 0 || height <= 0 || scale <= 0) return;
     int width_px = static_cast<int>(width * scale + 0.5f);
     int height_px = static_cast<int>(height * scale + 0.5f);
-    if (!canvas_.attach(width_px, height_px, scale)) return;
-    canvas_.begin_frame();
-    delegate_.on_paint(canvas_);
-    canvas_.end_frame();
+    // Held here because the delegate may delete this window while painting.
+    const auto canvas = canvas_;
+    KumikoView* const view = view_;
+    if (!canvas->attach(width_px, height_px, scale)) return;
+    canvas->begin_frame();
+    delegate_.on_paint(*canvas);
+    canvas->end_frame();
+    if (![view attached]) return;
 
     // Headless CI aid: dump the first presented frame to a file.
     static bool dumped = false;
@@ -305,9 +328,9 @@ class MacWindow final : public Window {
       const char* dump = getenv("KUMIKOKIT_DUMP_FRAME");
       if (dump && *dump) {
 #if KUMIKOKIT_MACOS_NATIVE_CANVAS
-        canvas_.write_png(dump);
+        canvas->write_png(dump);
 #else
-        canvas_.image().write_to_file(dump);
+        canvas->image().write_to_file(dump);
 #endif
         dumped = true;
       }
@@ -320,10 +343,10 @@ class MacWindow final : public Window {
     CGContextTranslateCTM(ctx, 0, height);
     CGContextScaleCTM(ctx, 1, -1);
 #if KUMIKOKIT_MACOS_NATIVE_CANVAS
-    CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), canvas_.image());
+    CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), canvas->image());
 #else
     BLImageData data;
-    bl_image_get_data(&canvas_.image(), &data);
+    bl_image_get_data(&canvas->image(), &data);
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGDataProviderRef provider = CGDataProviderCreateWithData(
         nullptr, data.pixel_data,
@@ -356,9 +379,10 @@ class MacWindow final : public Window {
   void on_backing_change() {
     if (!shown_) return;
     // Points stay the same; physical pixel size changed. Re-layout at the
-    // same logical size so the next paint reallocates the image.
-    delegate_.on_resize(client_size());
+    // same logical size so the next paint reallocates the image. The delegate
+    // goes last because it may delete this window.
     invalidate();
+    delegate_.on_resize(client_size());
   }
 
   void on_mouse(const MouseEvent& e) { delegate_.on_mouse(e); }
@@ -379,12 +403,16 @@ class MacWindow final : public Window {
     bool accel = ([event modifierFlags] & NSEventModifierFlagCommand) != 0;
     uint32_t vk =
         vk_from_keycode([event keyCode], [event charactersIgnoringModifiers]);
+    KumikoView* const view = view_;
     delegate_.on_key(
         {down ? KeyKind::Down : KeyKind::Up, 0, vk, ctrl, alt, shift, accel});
+    // The key-down handler may have closed and deleted this window.
+    if (![view attached]) return;
     // Option-modified characters (é, ç, …) pass through; Command chords
     // and Ctrl chords never produce text.
     if (down && !ctrl && !accel)
-      decode_utf8_chars([event characters], shift, delegate_);
+      decode_utf8_chars([event characters], shift, delegate_,
+                        [view] { return [view attached] == YES; });
   }
 
   bool close_requested() {
@@ -406,9 +434,10 @@ class MacWindow final : public Window {
  private:
   WindowDelegate& delegate_;
 #if KUMIKOKIT_MACOS_NATIVE_CANVAS
-  CGCanvas canvas_;
+  const std::shared_ptr<CGCanvas> canvas_ = std::make_shared<CGCanvas>();
 #else
-  Blend2DCanvas canvas_;
+  const std::shared_ptr<Blend2DCanvas> canvas_ =
+      std::make_shared<Blend2DCanvas>();
 #endif
   NSWindow* win_ = nil;
   KumikoView* view_ = nil;
@@ -617,6 +646,8 @@ class MacWindow final : public Window {
 
 - (void)detach { owner_ = nullptr; }
 
+- (BOOL)attached { return owner_ != nullptr; }
+
 - (BOOL)performA11yAction:(uint64_t)id
                    action:(kumiko::a11y::Action)action
                     value:(NSString*)value
@@ -765,7 +796,8 @@ class MacWindow final : public Window {
   // While a text input is focused, let the input method see the key
   // first; it only consumes events during an active composition.
   if (owner_->ime_target() && [self.inputContext handleEvent:event]) return;
-  owner_->on_key_event(event, true);
+  // The input method may have sent text that made the app close the window.
+  if (owner_) owner_->on_key_event(event, true);
 }
 
 - (void)keyUp:(NSEvent*)event {
@@ -791,7 +823,11 @@ class MacWindow final : public Window {
   NSString* s = [string isKindOfClass:[NSAttributedString class]]
                     ? [string string]
                     : string;
-  if (!ime->ime_composing()) ime->ime_composition_begin();
+  if (!ime->ime_composing()) {
+    ime->ime_composition_begin();
+    // It may have deleted itself or the window.
+    if (!owner_ || owner_->ime_target() != ime) return;
+  }
   kumiko::IMEComposition comp;
   comp.text = [s UTF8String];
   const NSUInteger caret16 =
