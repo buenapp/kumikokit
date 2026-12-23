@@ -178,7 +178,10 @@ notifications (focus/value/state events) are still a follow-up.
   NSPasteboard and BClipboard. Drag-and-drop is API-shaped only.
 * `IMETarget` implements inline preedit/commit composition and caret
   reporting: IMM32 on Win32, `NSTextInputClient` on macOS, `BInputMethod` on
-  Haiku, and `text-input-v3` on Wayland. X11 IME is deferred.
+  Haiku, and `text-input-v3` on Wayland. X11 IME is deferred. Wayland caches
+  the last cursor rectangle sent to text-input-v3 so a `done` event with
+  unchanged state does not trigger another commit loop, and applies a commit
+  and a new preedit from the same batch in order.
 * `kumiko::notify` sends best-effort OS notifications through notification
   helper/daemon APIs on Unix, `osascript` on macOS, `Shell_NotifyIcon` on
   Win32 and `BNotification` on Haiku; headless environments no-op.
@@ -219,7 +222,10 @@ WM-provided decorations; Haiku uses `B_DOCUMENT_WINDOW`.
 ### Wayland
 * `xdg-shell` toplevels, `wl_shm` double-buffered present,
   fractional-scale-v1 + viewport, xkbcommon keyboard, wl_pointer,
-  text-input-v3 commit strings/preedit.
+  text-input-v3 commit strings/preedit. Resizes allocate a new buffer set
+  and retire the previous set until its buffers are released, so a
+  compositor holding the current buffer cannot stall the first frame.
+  An explicitly empty `WAYLAND_DISPLAY` falls back to `wayland-0`.
 * xdg-decoration negotiation with an owner-drawn CSD fallback: title bar,
   close button, frame, resize edges and titlebar drag; compositor-selected
   server-side mode hides the fallback frame without changing content size.

@@ -8,9 +8,9 @@
 // docs/architecture.md). Clipboard lives in wayland_clipboard.cpp.
 //
 // Double buffering: two wl_shm buffers per window, busy state tracked by
-// wl_buffer.release. Resize reallocates lazily at the next repaint once
-// the compositor has released the old generation (no round-trips, no
-// re-entrant dispatch).
+// wl_buffer.release. Resize allocates a new buffer set at the next repaint
+// and retires the old set until the compositor releases its buffers (no
+// round-trips, no re-entrant dispatch).
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -31,8 +31,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -94,6 +96,15 @@ struct WlState {
   uint32_t repeat_key = 0;
   TimerId repeat_timer = 0;
 
+  // Last text-input-v3 cursor rectangle committed to the compositor. A
+  // done event carries no state of its own; only a changed rectangle may
+  // trigger another commit or the protocol loops forever.
+  bool ime_rect_valid = false;
+  int32_t ime_rect_x = 0;
+  int32_t ime_rect_y = 0;
+  int32_t ime_rect_w = 0;
+  int32_t ime_rect_h = 0;
+
   bool init();
   bool connect();
 };
@@ -124,6 +135,42 @@ int create_shm_fd(size_t size) {
   }
   return fd;
 }
+
+// --- Shm buffer sets ------------------------------------------------------
+
+// One shm buffer. The listener data points at the slot, which stays valid
+// until the owning BufferSet is destroyed; a retired set outlives its
+// buffers until the compositor releases them.
+struct BufferSlot {
+  wl_buffer* buffer = nullptr;
+  bool busy = false;
+};
+
+struct BufferSet {
+  wl_shm_pool* pool = nullptr;
+  int fd = -1;
+  uint8_t* data = nullptr;
+  size_t size = 0;
+  int stride = 0;
+  BufferSlot slots[2];
+
+  BufferSet() = default;
+  BufferSet(const BufferSet&) = delete;
+  BufferSet& operator=(const BufferSet&) = delete;
+
+  ~BufferSet() {
+    for (BufferSlot& slot : slots)
+      if (slot.buffer) wl_buffer_destroy(slot.buffer);
+    if (pool) wl_shm_pool_destroy(pool);
+    if (data) munmap(data, size);
+    if (fd >= 0) ::close(fd);
+  }
+};
+
+const wl_buffer_listener kBufferListener = {
+    [](void* data, wl_buffer*) {
+      static_cast<BufferSlot*>(data)->busy = false;
+    }};
 
 // --- WlWindow -------------------------------------------------------------
 
@@ -244,6 +291,7 @@ class WlWindow final : public Window {
   // Stays dirty while the compositor still holds the buffers; their release
   // brings the loop back here.
   void paint_if_dirty() {
+    reap_retired();
     if (!dirty_ || !acquire_buffer()) return;
     dirty_ = false;
     paint();
@@ -293,40 +341,60 @@ class WlWindow final : public Window {
                           static_cast<int>(utf8.size()), ctrl, alt, shift);
   }
 
-  // Applies one text-input-v3 done batch: an optional preedit update and
-  // an optional commit, then pushes the caret rect back to the IM for
-  // candidate-window placement.
+  // Applies one text-input-v3 done batch. Commit and preedit can arrive in
+  // the same batch, so apply both before updating the caret rectangle.
   void ime_apply(const char* preedit, int32_t preedit_begin,
-                 const char* commit) {
-    IMETarget* ime = delegate_.ime_target();
+                 const char* commit, bool has_preedit) {
     if (commit && *commit) {
-      if (ime) {
+      if (IMETarget* ime = delegate_.ime_target())
         ime->ime_composition_commit(commit);
-      } else {
+      else
         on_commit_text(commit);  // no text input focused: synthesize chars
-      }
-    } else if (ime) {
-      if (preedit && *preedit) {
-        IMEComposition comp;
-        comp.text = preedit;
-        comp.caret = preedit_begin >= 0
-                         ? std::min<size_t>(preedit_begin, comp.text.size())
-                         : comp.text.size();
-        if (!ime->ime_composing()) ime->ime_composition_begin();
-        ime->ime_composition_update(comp);
-      } else if (ime->ime_composing()) {
-        ime->ime_composition_cancel();
+    }
+    if (has_preedit) {
+      if (IMETarget* ime = delegate_.ime_target()) {
+        if (preedit && *preedit) {
+          IMEComposition comp;
+          comp.text = preedit;
+          comp.caret = preedit_begin >= 0
+                           ? std::min<size_t>(preedit_begin, comp.text.size())
+                           : comp.text.size();
+          if (!ime->ime_composing()) ime->ime_composition_begin();
+          ime->ime_composition_update(comp);
+        } else if (ime->ime_composing()) {
+          ime->ime_composition_cancel();
+        }
       }
     }
-    if (ime && g.text_input) {
-      const Rect r = ime->ime_caret_rect();
-      const Point origin = content_origin();
-      zwp_text_input_v3_set_cursor_rectangle(
-          g.text_input, static_cast<int32_t>(r.x + origin.x),
-          static_cast<int32_t>(r.y + origin.y), static_cast<int32_t>(r.w),
-          static_cast<int32_t>(r.h));
-      zwp_text_input_v3_commit(g.text_input);
+    update_ime_cursor_rect(true);
+  }
+
+  // Sends the focused field's caret rectangle when it changes. A done event
+  // carrying the same rectangle must not commit again, or every done event
+  // produces another done event and the event loop spins forever.
+  void update_ime_cursor_rect(bool commit_batch) {
+    if (!g.text_input) return;
+    IMETarget* ime = delegate_.ime_target();
+    if (!ime) {
+      g.ime_rect_valid = false;
+      return;
     }
+    const Rect r = ime->ime_caret_rect();
+    const Point origin = content_origin();
+    const int32_t x = static_cast<int32_t>(r.x + origin.x);
+    const int32_t y = static_cast<int32_t>(r.y + origin.y);
+    const int32_t w = static_cast<int32_t>(r.w);
+    const int32_t h = static_cast<int32_t>(r.h);
+    if (g.ime_rect_valid && g.ime_rect_x == x && g.ime_rect_y == y &&
+        g.ime_rect_w == w && g.ime_rect_h == h)
+      return;
+    zwp_text_input_v3_set_cursor_rectangle(g.text_input, x, y, w, h);
+    g.ime_rect_valid = true;
+    g.ime_rect_x = x;
+    g.ime_rect_y = y;
+    g.ime_rect_w = w;
+    g.ime_rect_h = h;
+    if (commit_batch) zwp_text_input_v3_commit(g.text_input);
   }
 
   void ime_cancel() {
@@ -412,12 +480,16 @@ class WlWindow final : public Window {
   }
 
   // Makes a buffer of the current size available in next_buffer_. False
-  // before the first configure and while the compositor holds the buffers.
+  // before the first configure and while the compositor holds both buffers.
   bool acquire_buffer() {
     if (!surface_ || !configured_ || w_px_ <= 0 || h_px_ <= 0) return false;
-    if (need_realloc_ && !buffers_busy()) reallocate();
-    if (need_realloc_ || !buffers_[0]) return false;
-    next_buffer_ = !busy_[1] ? 1 : !busy_[0] ? 0 : -1;
+    if (need_realloc_ || !buffers_) {
+      reallocate();
+      if (need_realloc_ || !buffers_) return false;
+    }
+    next_buffer_ = !buffers_->slots[1].busy ? 1
+                   : !buffers_->slots[0].busy ? 0
+                                              : -1;
     return next_buffer_ >= 0;
   }
 
@@ -443,10 +515,11 @@ class WlWindow final : public Window {
 
     BLImageData data;
     bl_image_get_data(&canvas_.image(), &data);
-    uint8_t* dst = buf_data_[index];
+    const size_t plane = static_cast<size_t>(buffers_->stride) * h_px_;
+    uint8_t* dst = buffers_->data + static_cast<size_t>(index) * plane;
     const uint8_t* src = static_cast<const uint8_t*>(data.pixel_data);
     for (int row = 0; row < h_px_; ++row)
-      memcpy(dst + static_cast<size_t>(row) * stride_,
+      memcpy(dst + static_cast<size_t>(row) * buffers_->stride,
              src + static_cast<size_t>(row) * data.stride,
              static_cast<size_t>(w_px_) * 4);
 
@@ -454,23 +527,14 @@ class WlWindow final : public Window {
     // viewport maps the buffer in fractional mode.
     if (!fractional_mode_ && wl_compositor_get_version(g.compositor) >= 3)
       wl_surface_set_buffer_scale(surface_, static_cast<int32_t>(scale_));
-    wl_surface_attach(surface_, buffers_[index], 0, 0);
+    wl_surface_attach(surface_, buffers_->slots[index].buffer, 0, 0);
     if (wl_compositor_get_version(g.compositor) >= 4)
       wl_surface_damage_buffer(surface_, 0, 0, w_px_, h_px_);
     else
       wl_surface_damage(surface_, 0, 0, w_px_, h_px_);
-    busy_[index] = true;
+    buffers_->slots[index].busy = true;
     wl_surface_commit(surface_);
     wl_display_flush(g.display);
-  }
-
-  void on_buffer_release(wl_buffer* buffer) {
-    for (int i = 0; i < 2; ++i) {
-      if (buffers_[i] == buffer) {
-        busy_[i] = false;
-        break;
-      }
-    }
   }
 
   void apply_pending_size() {
@@ -491,7 +555,9 @@ class WlWindow final : public Window {
   void apply_scale_or_size_change() {
     int new_w = static_cast<int>(logical_w_ * scale_ + 0.5f);
     int new_h = static_cast<int>(logical_h_ * scale_ + 0.5f);
-    if (new_w == w_px_ && new_h == h_px_ && buffers_[0]) return;
+    if (new_w == w_px_ && new_h == h_px_ && buffers_ &&
+        buffers_->slots[0].buffer)
+      return;
     w_px_ = new_w;
     h_px_ = new_h;
     need_realloc_ = true;
@@ -688,47 +754,55 @@ class WlWindow final : public Window {
                               g.xkb_st, name, XKB_STATE_MODS_EFFECTIVE) > 0;
   }
 
-  bool buffers_busy() const { return busy_[0] || busy_[1]; }
-
   void free_buffers() {
+    retired_.clear();
+    buffers_.reset();
+    need_realloc_ = true;
+  }
+
+  // A resize can happen while the compositor still holds the current
+  // buffer, and wlroots does not release it until another buffer is
+  // committed. Allocate the new size first and retire the old set until all
+  // its buffers are released instead of waiting for the current one.
+  void reap_retired() {
+    retired_.erase(
+        std::remove_if(
+            retired_.begin(), retired_.end(),
+            [](const std::unique_ptr<BufferSet>& set) {
+              return !set->slots[0].busy && !set->slots[1].busy;
+            }),
+        retired_.end());
+  }
+
+  std::unique_ptr<BufferSet> create_buffer_set(int w, int h) {
+    auto set = std::make_unique<BufferSet>();
+    set->stride = w * 4;
+    set->size = static_cast<size_t>(set->stride) * h * 2;
+    set->fd = create_shm_fd(set->size);
+    if (set->fd < 0) return nullptr;
+    void* mem = mmap(nullptr, set->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                     set->fd, 0);
+    if (mem == MAP_FAILED) return nullptr;
+    set->data = static_cast<uint8_t*>(mem);
+    set->pool = wl_shm_create_pool(g.shm, set->fd,
+                                   static_cast<int>(set->size));
+    if (!set->pool) return nullptr;
     for (int i = 0; i < 2; ++i) {
-      if (buffers_[i]) wl_buffer_destroy(buffers_[i]);
-      buffers_[i] = nullptr;
-      busy_[i] = false;
+      set->slots[i].buffer = wl_shm_pool_create_buffer(
+          set->pool, static_cast<int>(i * (set->size / 2)), w, h,
+          set->stride, WL_SHM_FORMAT_ARGB8888);
+      if (!set->slots[i].buffer) return nullptr;
+      wl_buffer_add_listener(set->slots[i].buffer, &kBufferListener,
+                             &set->slots[i]);
     }
-    if (pool_) wl_shm_pool_destroy(pool_);
-    pool_ = nullptr;
-    if (buf_data_[0]) munmap(buf_data_[0], buf_size_);
-    buf_data_[0] = buf_data_[1] = nullptr;
-    if (fd_ >= 0) ::close(fd_);
-    fd_ = -1;
-    buf_size_ = 0;
+    return set;
   }
 
   void reallocate() {
-    free_buffers();
-    stride_ = w_px_ * 4;
-    buf_size_ = static_cast<size_t>(stride_) * h_px_ * 2;
-    fd_ = create_shm_fd(buf_size_);
-    if (fd_ < 0) return;
-    void* mem = mmap(nullptr, buf_size_, PROT_READ | PROT_WRITE, MAP_SHARED,
-                     fd_, 0);
-    if (mem == MAP_FAILED) {
-      ::close(fd_);
-      fd_ = -1;
-      return;
-    }
-    buf_data_[0] = static_cast<uint8_t*>(mem);
-    buf_data_[1] =
-        buf_data_[0] + static_cast<size_t>(stride_) * h_px_;
-    pool_ = wl_shm_create_pool(g.shm, fd_, static_cast<int>(buf_size_));
-    static const wl_buffer_listener kBufferListener = {on_buffer_release};
-    for (int i = 0; i < 2; ++i) {
-      buffers_[i] = wl_shm_pool_create_buffer(
-          pool_, static_cast<int>(i * (buf_size_ / 2)), w_px_, h_px_, stride_,
-          WL_SHM_FORMAT_ARGB8888);
-      wl_buffer_add_listener(buffers_[i], &kBufferListener, this);
-    }
+    auto next = create_buffer_set(w_px_, h_px_);
+    if (!next) return;
+    if (buffers_) retired_.push_back(std::move(buffers_));
+    buffers_ = std::move(next);
     need_realloc_ = false;
   }
 
@@ -782,10 +856,6 @@ class WlWindow final : public Window {
     self->invalidate();
   }
 
-  static void on_buffer_release(void* data, wl_buffer* buffer) {
-    static_cast<WlWindow*>(data)->on_buffer_release(buffer);
-  }
-
   WindowDelegate& delegate_;
   Blend2DCanvas canvas_;
 
@@ -810,13 +880,8 @@ class WlWindow final : public Window {
 
   int w_px_ = 0;
   int h_px_ = 0;
-  int stride_ = 0;
-  wl_buffer* buffers_[2] = {nullptr, nullptr};
-  uint8_t* buf_data_[2] = {nullptr, nullptr};
-  wl_shm_pool* pool_ = nullptr;
-  int fd_ = -1;
-  size_t buf_size_ = 0;
-  bool busy_[2] = {false, false};
+  std::unique_ptr<BufferSet> buffers_;
+  std::vector<std::unique_ptr<BufferSet>> retired_;
   bool need_realloc_ = true;
   int next_buffer_ = -1;  // set by acquire_buffer()
   bool dirty_ = false;    // repaint due at the end of this loop iteration
@@ -1025,14 +1090,16 @@ const zwp_text_input_v3_listener kTextInputListener = {
     // enter
     [](void*, zwp_text_input_v3* ti, wl_surface*) {
       zwp_text_input_v3_enable(ti);
+      g.ime_rect_valid = false;
+      if (g.focused) g.focused->update_ime_cursor_rect(false);
       zwp_text_input_v3_commit(ti);
-      if (g.focused) g.focused->ime_apply(nullptr, -1, nullptr);
     },
     // leave
     [](void*, zwp_text_input_v3* ti, wl_surface*) {
       zwp_text_input_v3_disable(ti);
       zwp_text_input_v3_commit(ti);
       g_pending_ime = {};
+      g.ime_rect_valid = false;
       if (g.focused) g.focused->ime_cancel();
     },
     // preedit_string
@@ -1059,7 +1126,8 @@ const zwp_text_input_v3_listener kTextInputListener = {
                                ? g_pending_ime.preedit.c_str()
                                : nullptr,
                            g_pending_ime.preedit_begin,
-                           g_pending_ime.commit.c_str());
+                           g_pending_ime.commit.c_str(),
+                           g_pending_ime.has_preedit);
       g_pending_ime = {};
     },
 };
@@ -1162,6 +1230,7 @@ bool WlState::init() {
   fractional_mgr = nullptr;
   decoration_mgr = nullptr;
   viewporter = nullptr;
+  ime_rect_valid = false;
   output_scales.clear();
   return false;
 }
@@ -1171,7 +1240,12 @@ bool WlState::connect() {
   if (!xkb_ctx) xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
   if (!xkb_ctx) return false;
 
-  display = wl_display_connect(nullptr);
+  // An explicitly empty WAYLAND_DISPLAY must fall back to the default
+  // socket. An unset variable keeps libwayland's own fallback, including
+  // WAYLAND_SOCKET.
+  const char* display_name = std::getenv("WAYLAND_DISPLAY");
+  if (display_name && !*display_name) display_name = "wayland-0";
+  display = wl_display_connect(display_name);
   if (!display) return false;
 
   registry = wl_display_get_registry(display);
