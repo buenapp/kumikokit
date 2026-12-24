@@ -19,6 +19,10 @@ headless test suite.
   and an optional icon provider.
 * **Chrome**: owner-drawn and native menus, submenus, context menus, overlay
   layers, modal dialogs, confirm dialogs and native confirm windows.
+* **File dialogs**: `show_open_file_dialog` (`kumikokit/file_dialog.h`) with
+  async UI-thread callbacks across Win32 (`GetOpenFileNameW`), macOS
+  (`NSOpenPanel`), Haiku (`BFilePanel`) and Unix (zenity or kdialog spawned
+  via fork/exec with a worker thread and `post_to_ui` result delivery).
 * **Theming**: native palettes plus the deterministic `classic_modern_theme()`
   token set and widget styling.
 * **Platform integration**: accessibility snapshot and Win32 UIA / macOS

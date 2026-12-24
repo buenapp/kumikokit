@@ -22,6 +22,7 @@
 #include <MenuBar.h>
 #include <MenuItem.h>
 #include <Message.h>
+#include <OS.h>
 #include <MessageRunner.h>
 #include <Messenger.h>
 #include <SeparatorItem.h>
@@ -50,6 +51,10 @@
 #include "kumikokit/app.h"
 #include "kumikokit/ui/tree_row.h"
 #include "kumikokit/window.h"
+
+namespace kumiko::detail {
+void shutdown_open_file_dialog();
+}
 
 namespace kumiko {
 namespace {
@@ -154,7 +159,9 @@ class KumikoApplication : public BApplication {
   // full port may have dropped the message meant for it.
   void DispatchMessage(BMessage* message, BHandler* handler) override;
   // Asks each window in turn; the first veto keeps the app running.
+  ~KumikoApplication() override;
   bool QuitRequested() override;
+  void Quit() override;
 };
 
 BMessageRunner* g_timer_runner = nullptr;
@@ -691,10 +698,26 @@ void KumikoApplication::DispatchMessage(BMessage* message, BHandler* handler) {
   if (g.quit_pending.exchange(false) && QuitRequested()) Quit();
 }
 
+KumikoApplication::~KumikoApplication() {
+  kumiko::detail::shutdown_open_file_dialog();
+}
+
+void KumikoApplication::Quit() {
+  // Base BApplication::Quit() posts _QUIT_ when called off the looper thread,
+  // so only touch native panels inline when already on the looper thread.
+  if (be_app && find_thread(NULL) == be_app->Thread())
+    kumiko::detail::shutdown_open_file_dialog();
+  BApplication::Quit();
+}
+
 bool KumikoApplication::QuitRequested() {
   for (uint64_t id : window_ids())
     if (HaikuWindow* window = window_for(id))
       if (!window->request_close()) return false;
+  // BApplication::QuitRequested() (_WindowQuitLoop) quits file-panel windows
+  // itself; detach and delete any open file panel wrapper and handler before
+  // the base implementation closes native panel windows. Runs on looper.
+  kumiko::detail::shutdown_open_file_dialog();
   // Windows the app opened through the Be API directly.
   return BApplication::QuitRequested();
 }
@@ -904,6 +927,10 @@ int run() {
   });
   wake_ui();     // serves work queued before run()
   g.app->Run();  // occupies the calling thread until the app quits
+  // Covers quit paths that bypassed QuitRequested() (e.g. direct be_app->Quit()
+  // posting _QUIT_ which sets fTerminating directly) before native windows
+  // are swept by ~BApplication.
+  kumiko::detail::shutdown_open_file_dialog();
   detail::install_loop_hooks({});
   return 0;
 }

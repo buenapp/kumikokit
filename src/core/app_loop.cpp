@@ -11,8 +11,12 @@ namespace kumiko {
 namespace detail {
 
 core::LoopCore& loop_core() {
-  static core::LoopCore core;
-  return core;
+  // Process-lifetime singleton: background threads (e.g. file-dialog helper
+  // workers) can call post_to_ui() during process exit after static
+  // destructors would otherwise have run. Never destroying it keeps the
+  // queue mutex and hooks_ memory valid; the OS reclaims it at process end.
+  static core::LoopCore* core = new core::LoopCore();
+  return *core;
 }
 
 // Called by platform backends once their loop infrastructure exists.

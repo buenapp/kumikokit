@@ -45,7 +45,8 @@ class LoopCore {
   // no-op; a repeating timer may cancel itself from its own callback.
   void cancel_timer(uint64_t id);
 
-  // Any thread. fn runs on the UI thread during run_pending().
+  // Any thread. fn runs on the UI thread during run_pending(). Either queues
+  // fn or throws without queueing it.
   void post(Fn fn);
 
   // UI thread. Runs and clears the posted queue; returns the count run.

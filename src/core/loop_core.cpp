@@ -45,10 +45,16 @@ void LoopCore::post(Fn fn) {
   Fn wake;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    posted_.push_back(std::move(fn));
+    // Copy hook before pushing so any allocation throw happens before the
+    // task is queued: post() throws only when the task was NOT queued.
     wake = hooks_.wake;
+    posted_.push_back(std::move(fn));
   }
-  if (wake) wake();
+  try {
+    if (wake) wake();
+  } catch (...) {
+    // The task is already queued; never let a wake error misreport that.
+  }
 }
 
 size_t LoopCore::run_pending() {

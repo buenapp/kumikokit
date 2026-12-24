@@ -75,10 +75,11 @@ if(WIN32)
     src/platform/win32/win32_notify.cpp
     src/platform/win32/win32_theme.cpp
     src/platform/win32/win32_folder_icon.cpp
+    src/platform/win32/win32_file_dialog.cpp
     src/raster/d2d_canvas.cpp
   )
   target_link_libraries(kumikokit-core PUBLIC
-    uiautomationcore imm32 shell32 d2d1 dwrite)
+    uiautomationcore imm32 shell32 d2d1 dwrite comdlg32)
   target_compile_definitions(kumikokit-core PRIVATE UNICODE _UNICODE
     KUMIKOKIT_WIN32_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_WIN32_NATIVE_CANVAS}>)
   set(KUMIKOKIT_HAVE_BACKEND ON)
@@ -91,6 +92,7 @@ elseif(APPLE)
     src/platform/macos/macos_notify.mm
     src/platform/macos/macos_theme.mm
     src/platform/macos/macos_folder_icon.mm
+    src/platform/macos/macos_file_dialog.mm
     src/raster/cg_canvas.cpp
   )
   target_compile_options(kumikokit-core PRIVATE
@@ -112,11 +114,12 @@ elseif(UNIX AND NOT APPLE)
       src/platform/haiku/haiku_notify.cpp
       src/platform/haiku/haiku_theme.cpp
       src/platform/haiku/haiku_folder_icon.cpp
+      src/platform/haiku/haiku_file_dialog.cpp
       src/raster/haiku_canvas.cpp
     )
     target_compile_definitions(kumikokit-core PRIVATE
       KUMIKOKIT_HAIKU_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_HAIKU_NATIVE_CANVAS}>)
-    target_link_libraries(kumikokit-core PUBLIC be)
+    target_link_libraries(kumikokit-core PUBLIC be tracker)
     set(KUMIKOKIT_PLATFORM_NAME "haiku" CACHE INTERNAL "Selected platform backend")
   else()
     find_package(PkgConfig REQUIRED)
@@ -174,6 +177,7 @@ elseif(UNIX AND NOT APPLE)
         src/platform/unix_common/notify_freedesktop.cpp
         src/platform/unix_common/theme_fallback.cpp
         src/platform/unix_common/freedesktop_folder_icon.cpp
+        src/platform/unix_common/file_dialog_unix.cpp
         ${_wl_gen_sources})
       target_include_directories(kumikokit-core PRIVATE "${KUMIKOKIT_WL_GEN}")
       target_link_libraries(kumikokit-core PUBLIC PkgConfig::WAYLAND)
@@ -188,7 +192,8 @@ elseif(UNIX AND NOT APPLE)
         ${_unix_loop_source}
         src/platform/unix_common/notify_freedesktop.cpp
         src/platform/unix_common/theme_fallback.cpp
-        src/platform/unix_common/freedesktop_folder_icon.cpp)
+        src/platform/unix_common/freedesktop_folder_icon.cpp
+        src/platform/unix_common/file_dialog_unix.cpp)
       target_link_libraries(kumikokit-core PUBLIC PkgConfig::XCB)
       if(XCB_CURSOR_FOUND)
         target_compile_definitions(kumikokit-core PRIVATE
@@ -280,6 +285,17 @@ if(KUMIKOKIT_BUILD_TESTS)
   add_executable(widgets_test tests/widgets_test.cpp)
   target_include_directories(widgets_test PRIVATE src)
   target_link_libraries(widgets_test PRIVATE kumikokit-core)
+  if(KUMIKOKIT_HAVE_BACKEND)
+    add_executable(file_dialog_api_test tests/file_dialog_api_test.cpp)
+    target_link_libraries(file_dialog_api_test PRIVATE kumikokit-core)
+    add_test(NAME file_dialog_api_test COMMAND file_dialog_api_test)
+    if(UNIX AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+      add_executable(file_dialog_unix_test tests/file_dialog_unix_test.cpp)
+      target_link_libraries(file_dialog_unix_test PRIVATE kumikokit-core)
+      add_test(NAME file_dialog_unix_test COMMAND file_dialog_unix_test)
+      set_tests_properties(file_dialog_unix_test PROPERTIES TIMEOUT 60)
+    endif()
+  endif()
   if(KUMIKOKIT_HAVE_BACKEND)
     add_executable(window_lifetime_test tests/window_lifetime_test.cpp)
     target_link_libraries(window_lifetime_test PRIVATE kumikokit-core)

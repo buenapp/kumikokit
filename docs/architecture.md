@@ -190,6 +190,66 @@ notifications (focus/value/state events) are still a follow-up.
   helper/daemon APIs on Unix, `osascript` on macOS, `Shell_NotifyIcon` on
   Win32 and `BNotification` on Haiku; headless environments no-op.
 
+## Native file dialogs
+
+`show_open_file_dialog` (`include/kumikokit/file_dialog.h`) opens a native
+single-file chooser and invokes the caller's callback later on the UI thread
+via `post_to_ui` when the loop executes posted tasks (callbacks still queued
+at loop exit are not guaranteed to run). Only one dialog can be open per
+process at a time, with the slot reserved atomically on entry. Win32 runs
+`GetOpenFileNameW` (`comdlg32`, `OFN_NOCHANGEDIR`; filter patterns separated
+by `;` and `*` for all files; native modal loop inside the call, then the
+callback is posted); macOS uses an `NSOpenPanel` sheet when a parent window
+exists and `beginWithCompletionHandler:` otherwise (advisory `UTType` filters
+with `UTType.data` included so extensionless files stay selectable; an
+empty-pattern group or complex pattern leaves types unrestricted); Haiku
+sends `B_REFS_RECEIVED`/`B_CANCEL` to a single process-lifetime `BHandler`
+target on `be_app` that is never deleted during the run, so Kumiko's
+`DispatchMessage` (which runs `loop_core().run_pending()` before forwarding to
+the already-selected `BHandler*`) can never forward to a freed handler. A
+unique `kk_dialog_token` field in the panel's `BMessage` template is copied by
+`TFilePanel` into both `B_REFS_RECEIVED` and `B_CANCEL`; `MessageReceived` only
+accepts messages whose token equals `current_token` while `busy`, so a trailing
+cancel from dialog 1 cannot cancel dialog 2 even if opened from callback 1. The
+matching message marks `busy = false` and moves the `BFilePanel` pointer into
+`pending_panels` plus posts a task; the task claims (erases) the wrapper from
+`pending_panels` before deleting it and invoking the callback, so ownership of
+every wrapper is always tracked by either `current_panel`, `pending_panels` or
+a local task claim. Shutdown cleanup (invoked in `QuitRequested()` before
+`BApplication::QuitRequested()`'s `_WindowQuitLoop` closes file-panel windows,
+in on-looper `Quit()`, after `BApplication::Run()` returns and in
+`~KumikoApplication()`) atomically claims `current_panel` and all
+`pending_panels` and deletes them on the looper thread, clearing callback and
+leaving queued tasks with nothing to delete or deliver (Haiku filters ignored). Unix backends
+(XCB and Wayland) run one joinable worker thread per dialog that creates the
+`pipe2(O_CLOEXEC)` pipe (fallback `pipe` + checked `fcntl` off Linux/BSD),
+forks and `execv`s `zenity` or `kdialog` without a shell (kdialog filter uses
+`Label (pat1 pat2) | ...` groups matching kdialog's `|` to newline mapping and
+Qt `setNameFilter`, sanitizing label delimiters and skipping patterns with
+`|`, `;`, `\` or parens; zenity labels and patterns likewise exclude `|` in
+the wrong field). Because the worker spawns the child itself and `s.worker`
+is stored under the same mutex before the worker's startup gate opens,
+process exit either blocks launch before fork or finds `s.worker` to join:
+there is never an unpublished child. The worker is the sole caller of `kill`
+and `waitpid` on that PID (`waitpid` `WNOHANG` with EINTR retry, never `kill`
+after a terminal wait error), eliminating cross-thread PID-reuse signals.
+It drains stdout non-blockingly (`poll` + `O_NONBLOCK` with `POLLNVAL` checks,
+bounded passes at 64 KiB retained plus discard of excess) and finishes once
+the direct child is reaped and available bytes drained, so a background
+grandchild holding the pipe open does not block completion. The posted UI
+completion clears `active`, joins the finished worker and then calls the
+callback. An `atexit` handler (registered during static initialization before
+`main` so concurrent first-launch `exit` cannot miss registration) sets
+`shutting_down` and joins the worker;
+workers kill any unreaped child themselves on shutdown and never post once
+shutdown is observed (bounded 1 s shutdown reap budget). `loop_core()` and
+dialog state are heap-allocated process-lifetime singletons, and
+`LoopCore::post` has a strong guarantee (a throw means nothing was queued).
+Helper exit status 0 yields the path with only the single trailing `\n`
+removed (empty path, read failure or output over 64 KiB is reported as
+error), exit status 1 means cancel (empty `path` and empty `error`), and other
+exit codes, signals or `waitpid` failures report `error`.
+
 ## Window decorations
 
 Native decorations are used wherever the platform provides them. Client-side

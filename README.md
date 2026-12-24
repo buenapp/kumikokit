@@ -31,7 +31,10 @@ accessibility seams sit in per-platform backends.
   accents, rounded card dialogs, pixel-snapped controls).
 * **Accessibility & platform integration**: accessibility tree with Win32 UI
   Automation and macOS NSAccessibility bridges, clipboard backends, native
-  notifications and DPI/screen-scale handling. Native folder icons are
+  notifications and DPI/screen-scale handling. `show_open_file_dialog`
+  presents the native file chooser (`GetOpenFileNameW`, `NSOpenPanel`,
+  Haiku `BFilePanel`, or zenity/kdialog on Unix) with an async UI-thread
+  result callback (`kumikokit/file_dialog.h`). Native folder icons are
   available through `NativeTreeIconProvider` (Win32 shell image, macOS
   NSWorkspace, freedesktop themes on Unix, Haiku Tracker icon) with vector
   fallback.

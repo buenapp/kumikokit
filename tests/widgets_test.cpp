@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -919,6 +920,18 @@ void test_loop_core_hooks() {
   core.run_pending();
   core.cancel_timer(id);  // last timer gone: platform timer disarmed
   CHECK(disarms == install_disarms + 1);
+}
+
+void test_loop_core_post_wake_exception() {
+  core::LoopCore core;
+  int ran = 0;
+  core.set_hooks({
+      .arm_timer = [](std::optional<core::LoopCore::Milliseconds>) {},
+      .wake = [] { throw std::bad_alloc(); },
+  });
+  // A wake failure after queueing must not throw (task stays queued).
+  core.post([&] { ++ran; });
+  CHECK(ran == 0 && core.run_pending() == 1 && ran == 1);
 }
 
 // --- M8.1: caret blink driven by the global loop ----------------------------
@@ -3546,6 +3559,7 @@ int main() {
   RUN(test_loop_core_self_cancelling_repeat);
   RUN(test_loop_core_posts_fifo_and_threads);
   RUN(test_loop_core_hooks);
+  RUN(test_loop_core_post_wake_exception);
   RUN(test_caret_blink);
 #ifdef _WIN32
   RUN(test_embed_surface_win32);
