@@ -39,7 +39,121 @@ void in_device_space(BLContext& ctx, Fn&& fn) {
 float g_ui_scale = 1.0f;
 TextMeasurer* g_ui_measurer = nullptr;
 
+// Synthetic oblique shear applied to the upright face when no italic face
+// is installed. Device y grows downward, so a negative x-per-y shear leans
+// ascenders to the right.
+constexpr float kSyntheticSlant = -0.2f;
+
+int role_for(bool bold, bool monospace, bool italic) {
+  if (monospace) {
+    if (bold && italic)
+      return static_cast<int>(platform::FontRole::kMonospaceBoldItalic);
+    if (bold) return static_cast<int>(platform::FontRole::kMonospaceBold);
+    if (italic) return static_cast<int>(platform::FontRole::kMonospaceItalic);
+    return static_cast<int>(platform::FontRole::kMonospace);
+  }
+  if (bold && italic) return static_cast<int>(platform::FontRole::kBoldItalic);
+  if (bold) return static_cast<int>(platform::FontRole::kBold);
+  if (italic) return static_cast<int>(platform::FontRole::kItalic);
+  return static_cast<int>(platform::FontRole::kRegular);
+}
+
+struct FaceCandidate {
+  int role = 0;
+  bool synthetic_italic = false;
+};
+
+// Ordered face choices: the real requested face, then the corresponding
+// upright face with synthetic slant, then progressively simpler faces.
+// The last entry always resolves to the regular face.
+int face_candidates(const FontSpec& font, FaceCandidate* out) {
+  int count = 0;
+  auto add = [&](bool bold, bool mono, bool italic, bool slant) {
+    const int role = role_for(bold, mono, italic);
+    for (int i = 0; i < count; ++i)
+      if (out[i].role == role && out[i].synthetic_italic == slant) return;
+    out[count++] = FaceCandidate{role, slant};
+  };
+  add(font.bold, font.monospace, font.italic, false);
+  if (font.italic) add(font.bold, font.monospace, false, true);
+  if (font.bold) add(false, font.monospace, font.italic, false);
+  if (font.bold && font.italic)
+    add(false, font.monospace, false, true);
+  if (font.monospace) {
+    add(font.bold, false, font.italic, false);
+    if (font.italic) add(font.bold, false, false, true);
+    if (font.bold) add(false, false, font.italic, false);
+    if (font.bold && font.italic) add(false, false, false, true);
+  }
+  if (font.italic)
+    add(false, false, false, true);
+  else
+    add(false, false, false, false);
+  return count;
+}
+
+bool role_is_bold(int role) {
+  const auto r = static_cast<platform::FontRole>(role);
+  return r == platform::FontRole::kBold ||
+         r == platform::FontRole::kBoldItalic ||
+         r == platform::FontRole::kMonospaceBold ||
+         r == platform::FontRole::kMonospaceBoldItalic;
+}
+
+bool role_is_italic(int role) {
+  const auto r = static_cast<platform::FontRole>(role);
+  return r == platform::FontRole::kItalic ||
+         r == platform::FontRole::kBoldItalic ||
+         r == platform::FontRole::kMonospaceItalic ||
+         r == platform::FontRole::kMonospaceBoldItalic;
+}
+
+bool load_role_face(BLFontFace& face, int role) {
+  BLFontData data;
+  if (data.create_from_file(platform::ui_font_path(
+          static_cast<platform::FontRole>(role)).c_str()) != BL_SUCCESS)
+    return false;
+  return raster::create_face_for_style(face, data, role_is_bold(role),
+                                        role_is_italic(role));
+}
+
 }  // namespace
+
+namespace raster {
+
+bool create_face_for_style(BLFontFace& face, const BLFontData& data,
+                           bool bold, bool italic) {
+  if (!data.is_valid()) return false;
+  uint32_t chosen = 0;
+  if (data.is_collection()) {
+    bool found = false;
+    uint32_t best_distance = 0;
+    const uint32_t target =
+        bold ? static_cast<uint32_t>(BL_FONT_WEIGHT_BOLD)
+             : static_cast<uint32_t>(BL_FONT_WEIGHT_NORMAL);
+    for (uint32_t i = 0; i < data.face_count(); ++i) {
+      BLFontFace candidate;
+      if (candidate.create_from_data(data, i) != BL_SUCCESS) continue;
+      const bool candidate_italic =
+          candidate.style() != BL_FONT_STYLE_NORMAL;
+      const bool candidate_bold =
+          candidate.weight() >= BL_FONT_WEIGHT_SEMI_BOLD;
+      if (candidate_italic != italic || candidate_bold != bold) continue;
+      const uint32_t weight = candidate.weight();
+      const uint32_t distance =
+          weight > target ? weight - target : target - weight;
+      if (!found || distance < best_distance) {
+        found = true;
+        chosen = i;
+        best_distance = distance;
+      }
+    }
+    if (!found) return false;
+  }
+  return face.create_from_data(data, chosen) == BL_SUCCESS;
+}
+
+}  // namespace raster
 
 void set_ui_scale(float scale) {
   g_ui_scale = scale > 0 ? scale : 1.0f;
@@ -51,8 +165,14 @@ Blend2DCanvas::Blend2DCanvas() = default;
 Blend2DCanvas::~Blend2DCanvas() { end_frame(); }
 
 bool Blend2DCanvas::set_default_font_path(std::string path) {
-  face_ok_ = face_.create_from_file(path.c_str()) == BL_SUCCESS;
-  return face_ok_;
+  const int role = static_cast<int>(platform::FontRole::kRegular);
+  faces_[role].emplace();
+  face_tried_[role] = true;
+  BLFontData data;
+  face_ok_[role] =
+      data.create_from_file(path.c_str()) == BL_SUCCESS &&
+      raster::create_face_for_style(*faces_[role], data, false, false);
+  return face_ok_[role];
 }
 
 bool Blend2DCanvas::attach(int width_px, int height_px, float scale) {
@@ -86,32 +206,37 @@ void Blend2DCanvas::end_frame() {
   }
 }
 
-const BLFontFace* Blend2DCanvas::face_for(const FontSpec& font) {
-  if (font.monospace) {
-    if (!mono_face_) {
-      mono_face_.emplace();
-      mono_ok_ = mono_face_->create_from_file(
-                     platform::ui_font_path(platform::FontRole::kMonospace)
-                         .c_str()) == BL_SUCCESS;
+const BLFontFace* Blend2DCanvas::face_for(const FontSpec& font,
+                                          bool* synthetic_italic) {
+  if (synthetic_italic) *synthetic_italic = false;
+  auto load = [&](int role) -> const BLFontFace* {
+    if (!face_tried_[role]) {
+      face_tried_[role] = true;
+      faces_[role].emplace();
+      face_ok_[role] = load_role_face(*faces_[role], role);
     }
-    if (mono_ok_) return &*mono_face_;
-  }
-  if (font.bold) {
-    if (!bold_face_) {
-      bold_face_.emplace();
-      bold_ok_ = bold_face_->create_from_file(
-                     platform::ui_font_path(platform::FontRole::kBold)
-                         .c_str()) == BL_SUCCESS;
+    return face_ok_[role] ? &*faces_[role] : nullptr;
+  };
+  FaceCandidate candidates[12];
+  const int count = face_candidates(font, candidates);
+  for (int i = 0; i < count; ++i) {
+    const FaceCandidate& candidate = candidates[i];
+    if (const BLFontFace* face = load(candidate.role)) {
+      if (synthetic_italic)
+        *synthetic_italic = candidate.synthetic_italic;
+      return face;
     }
-    if (bold_ok_) return &*bold_face_;
   }
-  return face_ok_ ? &face_ : nullptr;
+  return nullptr;
 }
 
-BLFont Blend2DCanvas::font_for(const FontSpec& font, double scale) {
-  BLFont out;
-  if (const BLFontFace* face = face_for(font))
-    out.create_from_face(*face, raster::device_font_size(font.size, scale));
+Blend2DCanvas::PreparedFont Blend2DCanvas::font_for(const FontSpec& font,
+                                                    double scale) {
+  PreparedFont out;
+  bool synthetic = false;
+  if (const BLFontFace* face = face_for(font, &synthetic))
+    out.font.create_from_face(*face, raster::device_font_size(font.size, scale));
+  out.synthetic_italic = synthetic;
   return out;
 }
 
@@ -225,34 +350,40 @@ void Blend2DCanvas::stroke_line(Point a, Point b, Color c, float width) {
 void Blend2DCanvas::draw_text(std::string_view utf8, Point origin,
                               const FontSpec& font, Color c) {
   const raster::DeviceSpace d = device_space(*ctx_);
-  BLFont blfont = font_for(font, d.scale());
-  if (!blfont.is_valid()) return;
+  const PreparedFont prepared = font_for(font, d.scale());
+  if (!prepared.font.is_valid()) return;
   // Baseline on a whole pixel keeps glyph stems from smearing.
   const double x = std::round(d.x(origin.x, origin.y));
   const double y = std::round(d.y(origin.x, origin.y));
   in_device_space(*ctx_, [&] {
     ctx_->set_fill_style(to_bl(c));
-    ctx_->fill_utf8_text(BLPoint(x, y), blfont, utf8.data(), utf8.size());
+    if (prepared.synthetic_italic) {
+      const double slant = kSyntheticSlant;
+      ctx_->set_transform(
+          BLMatrix2D(1.0, 0.0, slant, 1.0, -slant * y, 0.0));
+    }
+    ctx_->fill_utf8_text(BLPoint(x, y), prepared.font, utf8.data(),
+                         utf8.size());
   });
 }
 
 float Blend2DCanvas::measure_text(std::string_view utf8,
                                   const FontSpec& font) {
-  BLFont blfont = font_for(font, scale_);
-  if (!blfont.is_valid()) return 0;
+  const PreparedFont prepared = font_for(font, scale_);
+  if (!prepared.font.is_valid()) return 0;
   BLGlyphBuffer gb;
   gb.set_utf8_text(reinterpret_cast<const uint8_t*>(utf8.data()),
                    utf8.size());
-  blfont.shape(gb);
+  prepared.font.shape(gb);
   BLTextMetrics tm;
-  blfont.get_text_metrics(gb, tm);
+  prepared.font.get_text_metrics(gb, tm);
   return static_cast<float>(tm.advance.x) / scale_;
 }
 
 float Blend2DCanvas::line_height(const FontSpec& font) {
-  BLFont blfont = font_for(font, scale_);
-  if (!blfont.is_valid()) return font.size * 1.2f;
-  BLFontMetrics fm = blfont.metrics();
+  const PreparedFont prepared = font_for(font, scale_);
+  if (!prepared.font.is_valid()) return font.size * 1.2f;
+  BLFontMetrics fm = prepared.font.metrics();
   return static_cast<float>(
              std::round(fm.ascent + fm.descent + fm.line_gap)) /
          scale_;
@@ -307,25 +438,29 @@ namespace {
 // widgets have no Canvas outside paint frames. Deliberately leaked: a
 // static-storage BLFontFace crashes create_from_file on win32 (BL_STATIC),
 // so faces are heap-allocated on first use and never destroyed.
-const BLFontFace* measure_face(const FontSpec& font) {
-  platform::FontRole role = platform::FontRole::kRegular;
-  if (font.monospace)
-    role = platform::FontRole::kMonospace;
-  else if (font.bold)
-    role = platform::FontRole::kBold;
-  static BLFontFace* faces[3] = {nullptr, nullptr, nullptr};
-  static bool tried[3] = {false, false, false};
-  const int i = static_cast<int>(role);
-  if (!tried[i]) {
-    tried[i] = true;
+const BLFontFace* measure_face_role(int role) {
+  static BLFontFace* faces[8] = {nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, nullptr, nullptr, nullptr};
+  static bool tried[8] = {false, false, false, false,
+                          false, false, false, false};
+  if (!tried[role]) {
+    tried[role] = true;
     auto* face = new BLFontFace();
-    if (face->create_from_file(
-            kumiko::platform::ui_font_path(role).c_str()) == BL_SUCCESS)
-      faces[i] = face;
+    if (load_role_face(*face, role))
+      faces[role] = face;
     else
       delete face;
   }
-  return faces[i];
+  return faces[role];
+}
+
+const BLFontFace* measure_face(const FontSpec& font) {
+  FaceCandidate candidates[12];
+  const int count = face_candidates(font, candidates);
+  for (int i = 0; i < count; ++i)
+    if (const BLFontFace* face = measure_face_role(candidates[i].role))
+      return face;
+  return nullptr;
 }
 
 // Metrics use the same whole-pixel font size painting uses, so layout,

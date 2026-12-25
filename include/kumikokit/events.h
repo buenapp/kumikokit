@@ -42,6 +42,8 @@ enum Key : uint32_t {
   kKeyRight,
   kKeyHome,
   kKeyEnd,
+  kKeyPageUp,
+  kKeyPageDown,
   kKeyTab,
   kKeySpace,
   kKeyUp,

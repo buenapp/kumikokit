@@ -41,7 +41,9 @@ add_library(kumikokit-core STATIC
   src/ui/widget.cpp
   src/ui/button.cpp
   src/ui/icon_button.cpp
+  src/ui/text_edit.cpp
   src/ui/textfield.cpp
+  src/ui/textarea.cpp
   src/ui/theme.cpp
   src/ui/scrollview.cpp
   src/ui/listview.cpp

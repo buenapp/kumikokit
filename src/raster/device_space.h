@@ -28,6 +28,13 @@ struct DeviceSpace {
   double x(double lx, double) const { return sx * lx + tx; }
   double y(double, double ly) const { return sy * ly + ty; }
 
+  // Applies one view translation with the same whole-device-pixel rounding
+  // the canvases use while painting the view tree.
+  void translate(Point d) {
+    tx += std::round(sx * d.x);
+    ty += std::round(sy * d.y);
+  }
+
   // Edges snap to the nearest pixel: a fill on a fractional edge covers
   // two rows at partial coverage and reads as a blurred edge.
   PixelRect snap(const Rect& r) const {

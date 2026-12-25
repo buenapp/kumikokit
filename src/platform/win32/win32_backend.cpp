@@ -124,6 +124,8 @@ uint32_t map_vk(WPARAM vk) {
     case VK_RIGHT: return kKeyRight;
     case VK_HOME: return kKeyHome;
     case VK_END: return kKeyEnd;
+    case VK_PRIOR: return kKeyPageUp;
+    case VK_NEXT: return kKeyPageDown;
     case VK_TAB: return kKeyTab;
     case VK_SPACE: return kKeySpace;
     case VK_UP: return kKeyUp;
@@ -760,8 +762,18 @@ std::string platform::ui_font_path(platform::FontRole role) {
   char windir[MAX_PATH];
   GetWindowsDirectoryA(windir, MAX_PATH);
   const char* file = "segoeui.ttf";
-  if (role == platform::FontRole::kBold) file = "segoeuib.ttf";
-  if (role == platform::FontRole::kMonospace) file = "consola.ttf";
+  switch (role) {
+    case platform::FontRole::kRegular: file = "segoeui.ttf"; break;
+    case platform::FontRole::kBold: file = "segoeuib.ttf"; break;
+    case platform::FontRole::kMonospace: file = "consola.ttf"; break;
+    case platform::FontRole::kItalic: file = "segoeuii.ttf"; break;
+    case platform::FontRole::kBoldItalic: file = "segoeuiz.ttf"; break;
+    case platform::FontRole::kMonospaceBold: file = "consolab.ttf"; break;
+    case platform::FontRole::kMonospaceItalic: file = "consolai.ttf"; break;
+    case platform::FontRole::kMonospaceBoldItalic:
+      file = "consolaz.ttf";
+      break;
+  }
   return std::string(windir) + "\\Fonts\\" + file;
 }
 

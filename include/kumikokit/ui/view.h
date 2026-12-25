@@ -68,6 +68,23 @@ class View {
   virtual float preferred_height_for_width(float /*width*/) const {
     return -1;
   }
+  // Called by a parent ScrollView after choosing a content width, before it
+  // sizes and positions the content. May measure rows near the viewport for
+  // that width and return the resulting height.
+  virtual float prepare_height_for_width(float width,
+                                         float /*viewport_height*/) const {
+    return preferred_height_for_width(width);
+  }
+
+  // True when a parent ScrollView should keep this view pinned to the
+  // bottom across viewport size changes while it was already at the bottom.
+  virtual bool keeps_scroll_at_bottom() const { return false; }
+
+  // Called once by a parent ScrollView before it probes preferred heights
+  // for a new viewport size. Content can capture its previous layout
+  // viewport and scroll anchor here.
+  virtual void prepare_scroll_viewport(Size /*old_viewport*/,
+                                       Size /*new_viewport*/) {}
 
   // Painting --------------------------------------------------------------
 

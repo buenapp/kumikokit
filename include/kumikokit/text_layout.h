@@ -13,7 +13,7 @@ namespace kumiko::text {
 
 // Styled input run. Layout keeps the caller's strings alive internally
 // (it copies them), so fragments' string_views stay valid until the next
-// set_runs.
+// set_runs and across copying or moving the Layout.
 struct Style {
   FontSpec font{13};
   Color color{0, 0, 0, 255};
@@ -36,6 +36,8 @@ struct Fragment {
   Rect bounds;  // layout-local, y at line top
   uint32_t glyph_start = 0;
   uint32_t glyph_count = 0;
+  uint32_t text_offset = 0;  // offset into Layout::text()
+  uint32_t run = 0;          // source run index for href
 };
 
 struct Line {
@@ -50,6 +52,13 @@ struct Line {
 // raster layer's UI font faces, so layout() runs outside paint frames.
 class Layout {
  public:
+  Layout() = default;
+  Layout(const Layout& other);
+  Layout& operator=(const Layout& other);
+  Layout(Layout&& other) noexcept;
+  Layout& operator=(Layout&& other) noexcept;
+  ~Layout() = default;
+
   void set_base_style(FontSpec font, Color color);
   const FontSpec& base_font() const { return base_font_; }
   Color base_color() const { return base_color_; }
@@ -83,6 +92,8 @@ class Layout {
     uint32_t byte_len;
     uint32_t run;
   };
+
+  void rebind_views();
 
   FontSpec base_font_{13};
   Color base_color_{0, 0, 0, 255};

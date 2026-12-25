@@ -9,7 +9,7 @@
 namespace kumiko {
 
 // Static text: single-line by default, optionally word-wrapped. The theme
-// text color applies unless overridden; FontSpec carries size/bold/mono.
+// text color applies unless overridden; FontSpec carries size/bold/mono/italic.
 class Label : public View {
  public:
   explicit Label(std::string text = {});

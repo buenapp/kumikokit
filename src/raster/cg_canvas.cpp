@@ -11,6 +11,8 @@ namespace kumiko {
 
 namespace {
 
+constexpr CGFloat kSyntheticSlant = 0.2;
+
 CGRect to_cg(const raster::PixelRect& p) {
   return CGRectMake(p.x0, p.y0, p.w(), p.h());
 }
@@ -152,18 +154,39 @@ const CGCanvas::TextFont* CGCanvas::font_for(const FontSpec& font) {
   // Metrics use the same whole-pixel font size painting uses, so layout,
   // hit-testing and carets agree with the glyphs that get drawn.
   const float px = raster::device_font_size(font.size, scale_);
-  const auto key =
-      std::make_tuple(static_cast<int>(px), font.bold, font.monospace);
+  const auto key = std::make_tuple(static_cast<int>(px), font.bold,
+                                   font.monospace, font.italic);
   auto it = fonts_.find(key);
   if (it != fonts_.end()) return &it->second;
 
   CTFontUIFontType type = kCTFontUIFontSystem;
   if (!font.monospace && font.bold) type = kCTFontUIFontEmphasizedSystem;
+  CTFontRef base = font.monospace
+                       ? CTFontCreateWithName(CFSTR("Menlo"), px, nullptr)
+                       : CTFontCreateUIFontForLanguage(type, px, nullptr);
+  if (!base) return nullptr;
   TextFont tf;
-  tf.font = font.monospace
-                ? CTFontCreateWithName(CFSTR("Menlo"), px, nullptr)
-                : CTFontCreateUIFontForLanguage(type, px, nullptr);
-  if (!tf.font) return nullptr;
+  tf.font = base;
+  if (font.monospace && font.bold) {
+    CTFontRef bold = CTFontCreateCopyWithSymbolicTraits(
+        tf.font, px, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
+    if (bold) {
+      CFRelease(tf.font);
+      tf.font = bold;
+    }
+  }
+  if (font.italic) {
+    CTFontRef italic = CTFontCreateCopyWithSymbolicTraits(
+        tf.font, px, nullptr, kCTFontItalicTrait, kCTFontItalicTrait);
+    if (italic &&
+        (CTFontGetSymbolicTraits(italic) & kCTFontItalicTrait) != 0) {
+      CFRelease(tf.font);
+      tf.font = italic;
+    } else {
+      if (italic) CFRelease(italic);
+      tf.synthetic_italic = true;
+    }
+  }
   tf.line_height_px = static_cast<float>(
       std::round(CTFontGetAscent(tf.font) + CTFontGetDescent(tf.font) +
                  CTFontGetLeading(tf.font)));
@@ -293,7 +316,10 @@ void CGCanvas::draw_text(std::string_view utf8, Point origin,
   CGContextSaveGState(ctx_);
   CGContextTranslateCTM(ctx_, x, y);
   CGContextScaleCTM(ctx_, 1, -1);
-  CGContextSetTextMatrix(ctx_, CGAffineTransformIdentity);
+  CGContextSetTextMatrix(
+      ctx_, tf->synthetic_italic
+                ? CGAffineTransformMake(1, 0, kSyntheticSlant, 1, 0, 0)
+                : CGAffineTransformIdentity);
   CTLineDraw(line, ctx_);
   CGContextRestoreGState(ctx_);
   CFRelease(line);

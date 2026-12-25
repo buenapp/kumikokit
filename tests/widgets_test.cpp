@@ -4,15 +4,19 @@
 // TextField::index_at depends on real font metrics, so mouse-position tests
 // stick to coordinates guaranteed to map to the text extremes.
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,6 +45,8 @@
 #include "kumikokit/ui/slider.h"
 #include "kumikokit/ui/switch.h"
 #include "kumikokit/ui/tabs.h"
+#include "kumikokit/ui/text_edit.h"
+#include "kumikokit/ui/textarea.h"
 #include "kumikokit/ui/label.h"
 #include "kumikokit/ui/listview.h"
 #include "kumikokit/ui/dialog.h"
@@ -55,8 +61,16 @@
 #include "kumikokit/ui/widget.h"
 #include "platform/folder_icon.h"
 #include "platform/unix_common/xsettings_parse.h"
+#include "raster/blend2d_canvas.h"
+#include "raster/text_clusters.h"
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -82,22 +96,45 @@ class NullCanvas final : public Canvas {
   int saves = 0, restores = 0, clips = 0, unclips = 0, strokes = 0;
   int vertical_strokes = 0;
   int rounded_rects = 0;
+  int fills = 0;
   std::vector<Rect> rounded_bounds;
+  std::vector<Color> fill_colors;
+  std::vector<Color> rounded_colors;
+  std::vector<Color> line_colors;
+  std::vector<Color> text_colors;
+  std::vector<std::pair<Color, Color>> gradient_colors;
   int images = 0;
   Rect last_image_dest;
-  void fill_rect(const Rect&, Color) override {}
-  void stroke_rect(const Rect&, Color, float) override {}
-  void fill_rounded_rect(const Rect& r, float, Color) override {
+  void fill_rect(const Rect&, Color c) override {
+    ++fills;
+    fill_colors.push_back(c);
+  }
+  void stroke_rect(const Rect&, Color c, float) override {
+    line_colors.push_back(c);
+  }
+  void fill_rounded_rect(const Rect& r, float, Color c) override {
     ++rounded_rects;
     rounded_bounds.push_back(r);
+    rounded_colors.push_back(c);
   }
-  void stroke_line(Point a, Point b, Color, float) override {
+  void fill_rounded_rect_gradient(const Rect& r, float, Color top,
+                                  Color bottom) override {
+    ++rounded_rects;
+    rounded_bounds.push_back(r);
+    gradient_colors.emplace_back(top, bottom);
+  }
+  void stroke_line(Point a, Point b, Color c, float) override {
     ++strokes;
+    line_colors.push_back(c);
     if (a.x == b.x) ++vertical_strokes;
   }
   std::vector<std::string> texts;
-  void draw_text(std::string_view s, Point, const FontSpec&, Color) override {
+  std::vector<Point> text_positions;
+  void draw_text(std::string_view s, Point origin, const FontSpec&,
+                 Color c) override {
     texts.emplace_back(s);
+    text_positions.push_back(origin);
+    text_colors.push_back(c);
   }
   float measure_text(std::string_view s, const FontSpec& font) override {
     return s.size() * font.size * 0.5f;
@@ -128,6 +165,19 @@ class ProbeView final : public View {
   void on_paint(Canvas&) override { ++paints; }
 };
 
+class SolidFillView final : public View {
+ public:
+  explicit SolidFillView(Color color) : color_(color) {}
+  void set_color(Color color) { color_ = color; }
+  void on_paint(Canvas& canvas) override {
+    const Size s = size();
+    canvas.fill_rect({0, 0, s.w, s.h}, color_);
+  }
+
+ private:
+  Color color_;
+};
+
 MouseEvent mouse(MouseKind kind, float x, float y,
                  MouseButton btn = MouseButton::None) {
   return {kind, {x, y}, btn, 0};
@@ -139,6 +189,9 @@ KeyEvent key_down(uint32_t vk, bool ctrl = false, bool shift = false,
 }
 
 KeyEvent char_key(char32_t ch) { return {KeyKind::Char, ch, 0, false, false, false}; }
+KeyEvent key_alt(uint32_t vk, bool shift = false) {
+  return {KeyKind::Down, 0, vk, false, true, shift, false};
+}
 
 // --- View tree: hierarchy, hit-testing, paint dispatch -------------------
 
@@ -491,6 +544,1616 @@ void test_textfield_mouse_selection() {
   f.root.dispatch_mouse(mouse(MouseKind::Up, -50, 20, MouseButton::Left));
   CHECK(tf.selection().begin == 0);
   CHECK(tf.selection().end == tf.text().size());
+}
+
+void test_text_edit_model() {
+  TextEditModel model;
+  CHECK(model.text().empty());
+  CHECK(model.caret() == 0 && model.anchor() == 0);
+  CHECK(model.insert_text("abc", true));
+  CHECK(model.text() == "abc" && model.caret() == 3);
+  CHECK(model.undo());
+  CHECK(model.text().empty());
+  CHECK(!model.can_undo());
+  CHECK(model.can_redo());
+  CHECK(model.redo());
+  CHECK(model.text() == "abc");
+
+  // Consecutive typing coalesces; caret movement breaks the group.
+  model.set_text("");
+  model.insert_text("a", true);
+  model.insert_text("b", true);
+  model.insert_text("c", true);
+  CHECK(model.text() == "abc");
+  CHECK(model.undo());
+  CHECK(model.text().empty());
+  model.set_text("");
+  model.insert_text("a", true);
+  model.insert_text("b", true);
+  model.set_caret(1);
+  model.insert_text("X", true);
+  CHECK(model.text() == "aXb");
+  CHECK(model.undo());
+  CHECK(model.text() == "ab");
+
+  // Consecutive backspace coalesces.
+  model.set_text("abcd");
+  model.set_caret(4);
+  CHECK(model.backspace());
+  CHECK(model.backspace());
+  CHECK(model.text() == "ab");
+  CHECK(model.undo());
+  CHECK(model.text() == "abcd");
+
+  // Bounded history.
+  model.set_text("");
+  for (int i = 0; i < 300; ++i) model.insert_text("x", false);
+  size_t undos = 0;
+  while (model.can_undo() && model.undo()) ++undos;
+  CHECK(undos > 0 && undos <= 128);
+
+  // Grapheme, word and hard-line helpers.
+  const std::string combining = "e\xCC\x81";
+  model.set_text(combining);
+  CHECK(model.next_grapheme(0) == combining.size());
+  CHECK(model.prev_grapheme(combining.size()) == 0);
+  const std::string family = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9";
+  model.set_text(family);
+  CHECK(model.next_grapheme(0) == family.size());
+  CHECK(model.prev_grapheme(family.size()) == 0);
+  const std::string bad = "a\xFF" "b";
+  model.set_text(bad);
+  CHECK(model.next_grapheme(0) == 1);
+  CHECK(model.next_grapheme(1) == 2);
+  CHECK(model.next_grapheme(2) == 3);
+  model.set_text("one two\nthree");
+  CHECK(model.next_word(0) == 4);
+  CHECK(model.prev_word(5) == 4);
+  CHECK(model.prev_word(4) == 0);
+  CHECK(model.line_start(8) == 8);
+  CHECK(model.line_end(0) == 7);
+  CHECK(model.line_start(3) == 0);
+  CHECK(model.line_end(8) == 13);
+}
+
+struct TextAreaFixture {
+  RootView root;
+  TextArea* area = nullptr;
+  FakeClipboard clip;
+
+  TextAreaFixture() {
+    root.set_size({400, 300});
+    area = root.add_child(std::make_unique<TextArea>());
+    area->set_bounds({0, 0, 300, 150});
+    area->set_clipboard(&clip);
+    root.set_focus(area);
+  }
+};
+
+void test_text_area_editing_and_history() {
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  CHECK(area.text().empty());
+  CHECK(area.caret() == 0);
+  CHECK(area.selection().begin == 0 && area.selection().end == 0);
+
+  for (char ch : std::string("abc")) {
+    f.root.dispatch_key(char_key(static_cast<unsigned char>(ch)));
+  }
+  CHECK(area.text() == "abc");
+  CHECK(area.caret() == 3);
+  f.root.dispatch_key(key_down(kKeyEnter));
+  CHECK(area.text() == "abc\n");
+  f.root.dispatch_key(char_key('d'));
+  CHECK(area.text() == "abc\nd");
+
+  // Paste normalizes CRLF and CR to LF.
+  f.clip.data = "one\r\ntwo\rthree\n";
+  f.root.dispatch_key(key_down('V', false, false, true));
+  CHECK(area.text() == "abc\ndone\ntwo\nthree\n");
+  CHECK(area.caret() == area.text().size());
+
+  // Selection, copy, cut, select all.
+  f.root.dispatch_key(key_down('A', false, false, true));
+  CHECK(area.selection().begin == 0 &&
+        area.selection().end == area.text().size());
+  f.root.dispatch_key(key_down('C', false, false, true));
+  CHECK(f.clip.data == area.text());
+  f.root.dispatch_key(key_down('X', false, false, true));
+  CHECK(area.text().empty());
+  f.clip.data = "xy";
+  f.root.dispatch_key(key_down('V', false, false, true));
+  CHECK(area.text() == "xy");
+
+  // Enter / Shift+Enter behavior is selectable and submit keeps text.
+  std::string submitted;
+  std::string text_at_submit;
+  area.set_on_submit([&](const std::string& t) {
+    submitted = t;
+    text_at_submit = area.text();
+  });
+  area.set_submit_on_enter(false);
+  f.root.dispatch_key(key_down(kKeyEnter, false, false, false));
+  CHECK(submitted.empty());
+  CHECK(area.text() == "xy\n");
+  f.root.dispatch_key(key_down(kKeyEnter, false, true, false));
+  CHECK(submitted == "xy\n");
+  CHECK(text_at_submit == "xy\n");
+  CHECK(area.text() == "xy\n");
+
+  area.set_submit_on_enter(true);
+  submitted.clear();
+  f.root.dispatch_key(key_down(kKeyEnter, false, true, false));
+  CHECK(submitted.empty());
+  CHECK(area.text() == "xy\n\n");
+  f.root.dispatch_key(key_down(kKeyEnter, false, false, false));
+  CHECK(submitted == "xy\n\n");
+  CHECK(area.text() == "xy\n\n");
+
+  // Undo/redo with grouped typing.
+  area.set_text("");
+  for (char ch : std::string("abc")) {
+    f.root.dispatch_key(char_key(static_cast<unsigned char>(ch)));
+  }
+  CHECK(area.text() == "abc");
+  f.root.dispatch_key(key_down('Z', false, false, true));
+  CHECK(area.text().empty());
+  f.root.dispatch_key(key_down('Y', false, false, true));
+  CHECK(area.text() == "abc");
+
+  f.root.dispatch_key(key_down('Z', false, false, true));
+  f.root.dispatch_key(char_key('a'));
+  f.root.dispatch_key(char_key('b'));
+  f.root.dispatch_key(key_down(kKeyLeft));
+  f.root.dispatch_key(char_key('X'));
+  CHECK(area.text() == "aXb");
+  f.root.dispatch_key(key_down('Z', false, false, true));
+  CHECK(area.text() == "ab");
+
+  // Key hook sees keys before the control and can consume them.
+  area.set_text("ab\ncd");
+  f.root.dispatch_key(key_down(kKeyHome, false, false, true));
+  f.root.dispatch_key(key_down(kKeyRight));
+  f.root.dispatch_key(key_down(kKeyRight));
+  CHECK(area.caret() == 2);
+  int seen = 0;
+  bool consume = true;
+  area.set_key_hook([&](const KeyEvent& e) {
+    ++seen;
+    if (e.kind == KeyKind::Down && (e.vk == kKeyUp || e.vk == kKeyTab ||
+                                    e.vk == kKeyEscape)) {
+      return consume;
+    }
+    if (e.kind == KeyKind::Down && e.vk == kKeyEnter) return consume;
+    return false;
+  });
+  f.root.dispatch_key(key_down(kKeyUp));
+  CHECK(area.caret() == 2);
+  f.root.dispatch_key(key_down(kKeyTab));
+  CHECK(f.root.focused() == &area);
+  f.root.dispatch_key(key_down(kKeyEnter));
+  CHECK(area.text() == "ab\ncd");
+  consume = false;
+  f.root.dispatch_key(key_down(kKeyUp));
+  CHECK(area.caret() < 2);
+  area.set_key_hook({});
+  CHECK(seen >= 3);
+}
+
+void test_text_area_replace_and_set_caret() {
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  area.set_bounds({0, 0, 200, 60});
+  area.set_min_lines(1);
+  area.set_max_lines(3);
+  int changes = 0;
+  std::string changed;
+  area.set_on_changed([&](const std::string& text) {
+    ++changes;
+    changed = text;
+  });
+
+  area.set_text("hello world");
+  CHECK(area.caret() == area.text().size());
+  CHECK(area.selection().begin == area.text().size() &&
+        area.selection().end == area.text().size());
+
+  changes = 0;
+  CHECK(area.replace({0, 4}, "HI"));
+  CHECK(area.text() == "HIo world");
+  CHECK(area.caret() == 2);
+  CHECK(area.selection().begin == 2 && area.selection().end == 2);
+  CHECK(changes == 1);
+  CHECK(changed == "HIo world");
+  area.undo();
+  CHECK(area.text() == "hello world");
+  CHECK(area.caret() == area.text().size());
+  area.redo();
+  CHECK(area.text() == "HIo world");
+  CHECK(area.caret() == 2);
+
+  area.set_caret(0);
+  changes = 0;
+  CHECK(area.replace({0, 0}, "a\r\nb\rc"));
+  CHECK(area.text() == "a\nb\ncHIo world");
+  CHECK(area.caret() == 5);
+  CHECK(changes == 1);
+  CHECK(changed == "a\nb\ncHIo world");
+
+  area.set_text("abc");
+  changes = 0;
+  CHECK(area.replace({3, 1}, "X"));
+  CHECK(area.text() == "aX");
+  CHECK(area.caret() == 2);
+  CHECK(changes == 1);
+
+  area.set_text("abc");
+  CHECK(area.replace({99, 100}, "!"));
+  CHECK(area.text() == "abc!");
+  CHECK(area.caret() == 4);
+
+  area.set_text("a\xC3\xA9" "b");
+  CHECK(area.replace({2, 3}, "e"));
+  CHECK(area.text() == "aeb");
+  CHECK(area.caret() == 2);
+
+  area.set_text("abc");
+  changes = 0;
+  CHECK(!area.replace({1, 1}, ""));
+  CHECK(area.text() == "abc");
+  CHECK(changes == 0);
+
+  area.set_text("abcd");
+  changes = 0;
+  CHECK(area.replace({1, 3}, ""));
+  CHECK(area.text() == "ad");
+  CHECK(area.caret() == 1);
+  CHECK(changes == 1);
+  area.undo();
+  CHECK(area.text() == "abcd");
+  CHECK(area.caret() == 4);
+
+  area.set_text("hello");
+  changes = 0;
+  area.set_caret(5);
+  area.ime_composition_begin();
+  IMEComposition comp;
+  comp.text = "ni";
+  comp.caret = 2;
+  area.ime_composition_update(comp);
+  CHECK(area.ime_composing());
+  CHECK(area.replace({0, 5}, "bye"));
+  CHECK(!area.ime_composing());
+  CHECK(area.text() == "bye");
+  CHECK(area.caret() == 3);
+  CHECK(changes == 1);
+  area.undo();
+  CHECK(area.text() == "hello");
+
+  area.set_text("ab");
+  area.set_caret(2);
+  f.root.dispatch_key(char_key('c'));
+  f.root.dispatch_key(char_key('d'));
+  CHECK(area.text() == "abcd");
+  CHECK(area.replace({0, 1}, "Z"));
+  CHECK(area.text() == "Zbcd");
+  area.undo();
+  CHECK(area.text() == "abcd");
+  area.undo();
+  CHECK(area.text() == "ab");
+
+  area.set_text("start");
+  area.set_caret(0);
+  CHECK(area.scroll_offset() == 0);
+  CHECK(area.replace({0, 0}, "\n\n\n\n\n\n\n\n\n\nEND"));
+  CHECK(area.caret() > 0);
+  CHECK(area.scroll_offset() > 0);
+  const Rect caret_rect = area.ime_caret_rect();
+  CHECK(caret_rect.y >= -1.0f);
+  CHECK(caret_rect.y + caret_rect.h <= area.size().h + 1.0f);
+
+  changes = 0;
+  area.set_text("one\ntwo\nthree\nfour\nfive");
+  CHECK(area.caret() == area.text().size());
+  area.set_caret(0);
+  CHECK(area.caret() == 0);
+  CHECK(area.selection().begin == 0 && area.selection().end == 0);
+  CHECK(area.scroll_offset() == 0);
+  CHECK(changes == 0);
+  area.set_caret(area.text().size());
+  CHECK(area.caret() == area.text().size());
+  CHECK(area.scroll_offset() > 0);
+  CHECK(changes == 0);
+  area.set_caret(2, true);
+  CHECK(area.caret() == 2);
+  CHECK(area.selection().begin == 2 &&
+        area.selection().end == area.text().size());
+  CHECK(changes == 0);
+  area.set_caret(999);
+  CHECK(area.caret() == area.text().size());
+  CHECK(area.selection().begin == area.text().size() &&
+        area.selection().end == area.text().size());
+
+  area.set_text("e\xCC\x81x");
+  area.set_caret(2);
+  CHECK(area.caret() == 0);
+  area.set_caret(3);
+  CHECK(area.caret() == 3);
+}
+
+void test_text_field_replace_set_caret_and_set_text_caret() {
+  RootView root;
+  root.set_size({300, 100});
+  auto* field = root.add_child(std::make_unique<TextField>());
+  field->set_bounds({0, 0, 120, 30});
+  root.set_focus(field);
+  int changes = 0;
+  std::string changed;
+  field->set_on_changed([&](const std::string& text) {
+    ++changes;
+    changed = text;
+  });
+
+  field->set_text("hello world");
+  CHECK(field->caret() == field->text().size());
+  CHECK(field->selection().begin == field->text().size() &&
+        field->selection().end == field->text().size());
+
+  changes = 0;
+  CHECK(field->replace({0, 5}, "hi"));
+  CHECK(field->text() == "hi world");
+  CHECK(field->caret() == 2);
+  CHECK(field->selection().begin == 2 && field->selection().end == 2);
+  CHECK(changes == 1);
+  CHECK(changed == "hi world");
+  root.dispatch_key(key_down('Z', false, false, true));
+  CHECK(field->text() == "hello world");
+  root.dispatch_key(key_down('Z', false, true, true));
+  CHECK(field->text() == "hi world");
+  CHECK(field->caret() == 2);
+
+  changes = 0;
+  field->set_caret(3);
+  CHECK(field->caret() == 3);
+  CHECK(field->selection().begin == 3 && field->selection().end == 3);
+  field->set_caret(0, true);
+  CHECK(field->caret() == 0);
+  CHECK(field->selection().begin == 0 && field->selection().end == 3);
+  CHECK(changes == 0);
+  field->set_caret(999);
+  CHECK(field->caret() == field->text().size());
+  CHECK(field->selection().begin == field->text().size() &&
+        field->selection().end == field->text().size());
+  CHECK(changes == 0);
+
+  field->set_text("e\xCC\x81x");
+  field->set_caret(2);
+  CHECK(field->caret() == 0);
+  field->set_caret(3);
+  CHECK(field->caret() == 3);
+
+  field->set_text("hello");
+  changes = 0;
+  field->set_caret(5);
+  field->ime_composition_begin();
+  IMEComposition comp;
+  comp.text = "ni";
+  comp.caret = 2;
+  field->ime_composition_update(comp);
+  CHECK(field->ime_composing());
+  CHECK(field->replace({0, 5}, "bye"));
+  CHECK(!field->ime_composing());
+  CHECK(field->text() == "bye");
+  CHECK(field->caret() == 3);
+  CHECK(changes == 1);
+
+  field->set_text("abcdef");
+  field->set_caret(2, true);
+  field->set_text("xy");
+  CHECK(field->caret() == 2);
+  CHECK(field->selection().begin == 2 && field->selection().end == 2);
+  changes = 0;
+  CHECK(!field->replace({1, 1}, ""));
+  CHECK(changes == 0);
+}
+
+void test_text_area_utf8_and_navigation() {
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+
+  // Combining mark cluster.
+  const std::string combining = "e\xCC\x81";
+  area.set_text(combining);
+  f.root.dispatch_key(key_down(kKeyEnd));
+  CHECK(area.caret() == combining.size());
+  f.root.dispatch_key(key_down(kKeyLeft));
+  CHECK(area.caret() == 0);
+  f.root.dispatch_key(key_down(kKeyRight));
+  CHECK(area.caret() == combining.size());
+  f.root.dispatch_key(key_down(kKeyBackspace));
+  CHECK(area.text().empty());
+
+  // ZWJ emoji cluster.
+  const std::string family = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9";
+  area.set_text(family);
+  f.root.dispatch_key(key_down(kKeyEnd));
+  CHECK(area.caret() == family.size());
+  f.root.dispatch_key(key_down(kKeyLeft));
+  CHECK(area.caret() == 0);
+  f.root.dispatch_key(key_down(kKeyRight));
+  CHECK(area.caret() == family.size());
+  f.root.dispatch_key(key_down(kKeyBackspace));
+  CHECK(area.text().empty());
+
+  // Invalid UTF-8 byte behaves as a one-byte cluster.
+  const std::string bad = "a\xFF" "b";
+  area.set_text(bad);
+  f.root.dispatch_key(key_down(kKeyHome));
+  f.root.dispatch_key(key_down(kKeyRight));
+  CHECK(area.caret() == 1);
+  f.root.dispatch_key(key_down(kKeyRight));
+  CHECK(area.caret() == 2);
+  f.root.dispatch_key(key_down(kKeyBackspace));
+  CHECK(area.text() == "ab");
+
+  // Empty line, many lines, trailing newline and word movement.
+  area.set_text("one two\n\nthree\n");
+  f.root.dispatch_key(key_down(kKeyHome, false, false, true));
+  CHECK(area.caret() == 0);
+  f.root.dispatch_key(key_down(kKeyRight, false, false, false));
+  f.root.dispatch_key(key_alt(kKeyRight));
+  CHECK(area.caret() == 4);  // start of "two"
+  f.root.dispatch_key(key_alt(kKeyLeft));
+  CHECK(area.caret() == 0);
+  f.root.dispatch_key(key_down(kKeyEnd));
+  CHECK(area.caret() == 7);  // end of first visual line caption
+  f.root.dispatch_key(key_down(kKeyRight));
+  CHECK(area.caret() == 8);  // after newline, empty line
+  f.root.dispatch_key(key_down(kKeyDown));
+  CHECK(area.caret() == 9);  // start of "three"
+  f.root.dispatch_key(key_down(kKeyEnd));
+  CHECK(area.caret() == 14);
+  f.root.dispatch_key(key_down(kKeyRight));
+  f.root.dispatch_key(key_down(kKeyRight));
+  CHECK(area.caret() == area.text().size());
+  f.root.dispatch_key(key_down(kKeyDown));
+  CHECK(area.caret() == area.text().size());
+  f.root.dispatch_key(key_down(kKeyUp));
+  CHECK(area.caret() == 9);
+
+  // Document start/end with the platform accel modifier.
+  f.root.dispatch_key(key_down(kKeyHome, false, false, true));
+  CHECK(area.caret() == 0);
+  f.root.dispatch_key(key_down(kKeyEnd, false, false, true));
+  CHECK(area.caret() == area.text().size());
+
+  // Shift extends selection over grapheme and line movements.
+  area.set_text("abc\ndef");
+  f.root.dispatch_key(key_down(kKeyHome, false, false, true));
+  f.root.dispatch_key(key_down(kKeyRight, false, true));
+  f.root.dispatch_key(key_down(kKeyRight, false, true));
+  CHECK(area.selection().begin == 0 && area.selection().end == 2);
+  f.root.dispatch_key(key_down(kKeyDown, false, true));
+  CHECK(area.selection().begin == 0 &&
+        area.selection().end >= area.text().size() - 1);
+
+  // Up/Down preserve horizontal position across empty lines and ends.
+  area.set_text("abcd\n\nxy");
+  f.root.dispatch_key(key_down(kKeyHome, false, false, true));
+  f.root.dispatch_key(key_down(kKeyRight));
+  f.root.dispatch_key(key_down(kKeyRight));
+  CHECK(area.caret() == 2);
+  f.root.dispatch_key(key_down(kKeyDown));
+  CHECK(area.caret() == 5);  // empty line
+  f.root.dispatch_key(key_down(kKeyDown));
+  CHECK(area.caret() == 8);  // "xy" end clamped to x of column 2
+  f.root.dispatch_key(key_down(kKeyUp));
+  CHECK(area.caret() == 5);
+  f.root.dispatch_key(key_down(kKeyUp));
+  CHECK(area.caret() == 2);
+  f.root.dispatch_key(key_down(kKeyDown, false, false, true));
+  CHECK(area.caret() == area.text().size());
+  f.root.dispatch_key(key_down(kKeyUp, false, false, true));
+  CHECK(area.caret() == 0);
+
+  // Page movement uses the viewport height without crashing at ends.
+  area.set_bounds({0, 0, 300, 60});
+  std::string many;
+  for (int i = 0; i < 60; ++i) many += "line " + std::to_string(i) + "\n";
+  area.set_text(many);
+  f.root.dispatch_key(key_down(kKeyHome, false, false, true));
+  CHECK(area.caret() == 0);
+  f.root.dispatch_key(key_down(kKeyPageDown));
+  CHECK(area.caret() > 0);
+  const size_t after_page = area.caret();
+  f.root.dispatch_key(key_down(kKeyPageDown));
+  CHECK(area.caret() > after_page);
+  f.root.dispatch_key(key_down(kKeyPageUp));
+  CHECK(area.caret() < area.text().size());
+}
+
+void test_text_area_mouse_selection_and_scroll() {
+  RootView root;
+  root.set_size({400, 300});
+  auto* area = root.add_child(std::make_unique<TextArea>());
+  area->set_bounds({0, 0, 300, 120});
+  FakeClipboard clip;
+  area->set_clipboard(&clip);
+
+  // Clicking an empty control focuses it and places the caret.
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 20, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 20, MouseButton::Left));
+  CHECK(root.focused() == area);
+  CHECK(area->caret() == 0);
+  NullCanvas canvas;
+  area->on_paint(canvas);
+  CHECK(canvas.texts.empty());  // no placeholder set
+
+  area->set_placeholder("Write here");
+  area->on_paint(canvas);
+  bool placeholder_drawn = false;
+  for (const auto& t : canvas.texts)
+    if (t.find("Write here") != std::string::npos) placeholder_drawn = true;
+  CHECK(placeholder_drawn);
+
+  area->set_enabled(false);
+  root.dispatch_key(char_key('x'));
+  CHECK(area->text().empty());
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 20, MouseButton::Left));
+  CHECK(area->text().empty());
+  root.set_focus(area);
+  area->set_enabled(true);
+
+  // Click, drag selection, double click word, triple click line.
+  const FontSpec font{13};
+  const float lh = ui_line_height(font);
+  area->set_text("alpha beta gamma\nsecond line");
+  const float beta_x =
+      10.0f + measure_ui_text("alpha ", font) + 2.0f;
+  const float y = 6.0f + lh * 0.5f;
+  root.dispatch_mouse(mouse(MouseKind::Down, beta_x, y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Down, beta_x, y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
+  CHECK(area->selection().begin == 6 && area->selection().end == 10);
+  const std::string text = area->text();
+  CHECK(text.substr(area->selection().begin,
+                    area->selection().end - area->selection().begin) ==
+        "beta");
+
+  const float line2_y = 6.0f + lh * 1.5f;
+  root.dispatch_mouse(mouse(MouseKind::Down, 30.0f, line2_y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 30.0f, line2_y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Down, 30.0f, line2_y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 30.0f, line2_y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Down, 30.0f, line2_y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 30.0f, line2_y, MouseButton::Left));
+  CHECK(area->selection().begin == 17 &&
+        area->selection().end == text.size());
+
+  root.dispatch_mouse(mouse(MouseKind::Down, 10.0f, y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 10.0f, y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Down, 10.0f, y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 10.0f, y, MouseButton::Left));
+  CHECK(area->selection().begin == 0 && area->selection().end == 5);
+
+  // Drag past the bottom edge selects further and scrolls.
+  std::string lines;
+  for (int i = 0; i < 40; ++i) lines += "line " + std::to_string(i) + "\n";
+  area->set_text(lines);
+  root.dispatch_mouse(mouse(MouseKind::Down, 10, y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Move, 10, 400));
+  CHECK(area->scroll_offset() > 0);
+  CHECK(area->caret() > 0);
+  root.dispatch_mouse(mouse(MouseKind::Up, 10, 400, MouseButton::Left));
+
+  // Wheel scrolls vertically and clamps at the top.
+  area->set_bounds({0, 0, 300, 80});
+  root.dispatch_mouse({MouseKind::Wheel, {50, 40}, MouseButton::None, -3});
+  CHECK(area->scroll_offset() > 0);
+  root.dispatch_mouse({MouseKind::Wheel, {50, 40}, MouseButton::None, 99});
+  CHECK(area->scroll_offset() == 0);
+
+  // a11y exposes role, value, selection and SetValue action.
+  area->set_text("hello");
+  area->select_all();
+  a11y::Node tree = a11y::snapshot(root);
+  const a11y::Node* node = nullptr;
+  for (const auto& child : tree.children)
+    if (child.role == a11y::Role::TextField) node = &child;
+  CHECK(node != nullptr);
+  if (node) {
+    CHECK(node->value == "hello");
+    CHECK(node->has_text_selection && node->selection_start == 0 &&
+          node->selection_end == 5);
+    CHECK(a11y::has_action(node->actions, a11y::Action::SetValue));
+  }
+  CHECK(a11y::perform(root, area->a11y_id(), a11y::Action::SetValue,
+                      "changed", 0));
+  CHECK(area->text() == "changed");
+}
+
+void test_text_area_growth_wrap_ime_and_cost() {
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  area.set_min_lines(1);
+  area.set_max_lines(3);
+  const float lh = ui_line_height(FontSpec{13});
+  const float one_line = lh + 12.0f;
+  CHECK(std::abs(area.preferred_height_for_width(200) - one_line) < 0.6f);
+  area.set_text("one\ntwo");
+  CHECK(std::abs(area.preferred_height_for_width(200) - (2 * lh + 12.0f)) <
+        0.6f);
+  area.set_text("a\r\nb\rc");
+  CHECK(area.text() == "a\nb\nc");
+  CHECK(std::abs(area.preferred_height_for_width(200) - (3 * lh + 12.0f)) <
+        0.6f);
+  std::string ten_lines;
+  for (int i = 0; i < 10; ++i) ten_lines += "line\n";
+  area.set_text(ten_lines);
+  CHECK(std::abs(area.preferred_height_for_width(200) - (3 * lh + 12.0f)) <
+        0.6f);
+
+  // Soft wrap increases preferred height on a narrow width.
+  area.set_min_lines(1);
+  area.set_max_lines(20);
+  area.set_text(std::string(120, 'w'));
+  const float narrow = area.preferred_height_for_width(80);
+  const float wide = area.preferred_height_for_width(1000);
+  CHECK(narrow > wide);
+
+  // Caret scrolling keeps the caret visible inside the capped height.
+  area.set_max_lines(3);
+  area.set_bounds({0, 0, 200, 3 * lh + 12.0f});
+  area.set_text(ten_lines);
+  f.root.dispatch_key(key_down(kKeyEnd, false, false, true));
+  CHECK(area.scroll_offset() > 0);
+
+  // IME composition is drawn inline and reported to the platform.
+  area.set_text("ab");
+  f.root.dispatch_key(key_down(kKeyHome));
+  area.ime_composition_begin();
+  IMEComposition comp;
+  comp.text = "ni";
+  comp.caret = 2;
+  comp.spans.push_back({0, 2, true});
+  area.ime_composition_update(comp);
+  CHECK(area.ime_composing());
+  CHECK(area.ime_composition().text == "ni");
+  Rect caret_rect = area.ime_caret_rect();
+  CHECK(caret_rect.w == 1 && caret_rect.h > 0);
+  CHECK(area.ime_rect_at(0).x <= area.ime_rect_at(1).x);
+  CHECK(area.ime_rect_at(1).x <= caret_rect.x);
+  NullCanvas canvas;
+  f.root.dispatch_paint(canvas);
+  std::string drawn;
+  for (const auto& t : canvas.texts) drawn += t;
+  CHECK(drawn.find("ni") != std::string::npos);
+  CHECK(canvas.strokes > 0);
+  area.ime_composition_commit("N");
+  CHECK(!area.ime_composing());
+  CHECK(area.text() == "Nab");
+  area.ime_composition_begin();
+  area.ime_composition_update(comp);
+  area.ime_composition_cancel();
+  CHECK(!area.ime_composing());
+  CHECK(area.text() == "Nab");
+
+  // Cost counters on 100,000 bytes: typing lays out one line, pasting is
+  // linear in the pasted text.
+  std::string big;
+  big.reserve(100000);
+  for (int i = 0; i < 10000; ++i) {
+    big += "abcdefghi";
+    if (i + 1 < 10000) big += '\n';
+    else big += 'z';
+  }
+  CHECK(big.size() == 100000);
+  area.set_bounds({0, 0, 400, 300});
+  area.set_text(big);
+  CHECK(area.text().size() == 100000);
+  area.reset_layout_counters();
+  f.root.dispatch_key(char_key('X'));
+  CHECK(area.text().size() == 100001);
+  CHECK(area.line_layouts() == 1);
+  CHECK(area.layout_bytes() <= 16);
+  area.reset_layout_counters();
+  for (int i = 0; i < 5; ++i) f.root.dispatch_key(key_down(kKeyDown));
+  area.reset_layout_counters();
+  f.root.dispatch_key(char_key('Y'));
+  CHECK(area.line_layouts() == 1);
+  CHECK(area.layout_bytes() <= 16);
+
+  std::string pasted;
+  pasted.reserve(100000);
+  for (int i = 0; i < 10000; ++i) pasted += "012345678\n";
+  CHECK(pasted.size() == 100000);
+  f.clip.data = pasted;
+  f.root.dispatch_key(key_down(kKeyEnd, false, false, true));
+  area.reset_layout_counters();
+  f.root.dispatch_key(key_down('V', false, false, true));
+  CHECK(area.text().size() == 200002);
+  CHECK(area.line_layouts() <= 10002);
+  CHECK(area.layout_bytes() >= 100000);
+  CHECK(area.layout_bytes() <= 100020);
+}
+
+void test_text_layout_move_copy() {
+  const FontSpec font{13};
+  text::Layout original;
+  original.set_base_style(font, colors::kBlack);
+  original.set_runs(
+      {{"ab", {font, colors::kBlack, true, "x"}}});
+  original.layout(100);
+  CHECK(original.fragments().size() == 1);
+  if (original.fragments().size() != 1) return;
+  CHECK(original.fragments()[0].text == "ab");
+  CHECK(original.fragments()[0].href == "x");
+
+  text::Layout moved(std::move(original));
+  CHECK(moved.fragments().size() == 1);
+  CHECK(moved.fragments()[0].text == "ab");
+  CHECK(moved.fragments()[0].href == "x");
+
+  text::Layout copied(moved);
+  CHECK(copied.fragments().size() == 1);
+  CHECK(copied.fragments()[0].text == "ab");
+  CHECK(copied.fragments()[0].href == "x");
+
+  text::Layout assigned;
+  assigned = copied;
+  CHECK(assigned.fragments().size() == 1);
+  CHECK(assigned.fragments()[0].text == "ab");
+  CHECK(assigned.fragments()[0].href == "x");
+
+  text::Layout move_assigned;
+  move_assigned = std::move(assigned);
+  CHECK(move_assigned.fragments().size() == 1);
+  CHECK(move_assigned.fragments()[0].text == "ab");
+  CHECK(move_assigned.fragments()[0].href == "x");
+}
+
+void test_text_edit_efficiency_and_word_range() {
+  TextEditModel model;
+  const std::string big(8000, 'a');
+  model.set_text(big);
+  model.set_caret(big.size());
+  model.reset_scan_steps();
+  CHECK(model.prev_grapheme(big.size()) == big.size() - 1);
+  CHECK(model.scan_steps() < 64);
+  model.reset_scan_steps();
+  CHECK(model.clamp_boundary(big.size() / 2) == big.size() / 2);
+  CHECK(model.scan_steps() < 64);
+  model.reset_scan_steps();
+  CHECK(model.next_grapheme(0) == 1);
+  CHECK(model.scan_steps() < 64);
+  model.reset_scan_steps();
+  CHECK(model.prev_word(big.size()) == 0);
+  CHECK(model.scan_steps() < big.size() * 30);
+  model.reset_scan_steps();
+  CHECK(model.next_word(0) == big.size());
+  CHECK(model.scan_steps() < big.size() * 30);
+
+  model.set_text("word " + big);
+  model.reset_scan_steps();
+  const TextEditModel::Range word = model.word_range(5 + 4000);
+  CHECK(word.begin == 5 && word.end == 5 + big.size());
+  CHECK(model.scan_steps() < big.size() * 30);
+  model.set_text("alpha beta");
+  const TextEditModel::Range beta = model.word_range(7);
+  CHECK(beta.begin == 6 && beta.end == 10);
+
+  {
+    TextAreaFixture f;
+    f.area->set_bounds({0, 0, 300, 150});
+    f.area->set_text(std::string(8000, 'a'));
+    f.area->reset_scan_steps();
+    f.root.dispatch_mouse(mouse(MouseKind::Down, 40, 15, MouseButton::Left));
+    f.root.dispatch_mouse(mouse(MouseKind::Up, 40, 15, MouseButton::Left));
+    f.root.dispatch_mouse(mouse(MouseKind::Down, 40, 15, MouseButton::Left));
+    f.root.dispatch_mouse(mouse(MouseKind::Up, 40, 15, MouseButton::Left));
+    CHECK(f.area->selection().begin == 0 &&
+          f.area->selection().end == 8000);
+    CHECK(f.area->scan_steps() < 8000 * 30);
+    f.area->set_text(std::string(8000, 'a'));
+    f.root.dispatch_key(key_down(kKeyEnd, false, false, true));
+    f.area->reset_scan_steps();
+    f.root.dispatch_key(key_down(kKeyLeft, true));
+    CHECK(f.area->caret() == 0);
+    CHECK(f.area->scan_steps() < 8000 * 30);
+  }
+
+  // Word boundaries end an undo group for consecutive typing.
+  model.set_text("");
+  const std::string phrase = "one two three. four five six";
+  for (char ch : phrase)
+    model.insert_text(std::string_view(&ch, 1), true);
+  CHECK(model.text() == phrase);
+  CHECK(model.undo());
+  CHECK(model.text() == "one two three. four five ");
+  CHECK(model.undo());
+  CHECK(model.text() == "one two three. four ");
+}
+
+void test_text_edit_grapheme_boundaries_match_layout() {
+  const std::string z_zwj_flags =
+      "Z\xE2\x80\x8D\xF0\x9F\x87\xB8\xF0\x9F\x87\xBA";
+  const std::string flag_selector_flag =
+      "\xF0\x9F\x87\xBA\xEF\xB8\x8F\xF0\x9F\x87\xB8";
+  const std::string accent_zwj_bad = "\xCC\x81\xE2\x80\x8D\x80";
+  {
+    TextEditModel model;
+    model.set_text(z_zwj_flags);
+    CHECK((text::utf8::cluster_lengths(z_zwj_flags) ==
+           std::vector<uint32_t>{8, 4}));
+    CHECK(model.next_grapheme(0) == 8);
+    CHECK(model.next_grapheme(8) == 12);
+    CHECK(model.prev_grapheme(12) == 8);
+    CHECK(model.prev_grapheme(11) == 8);
+    CHECK(model.prev_grapheme(8) == 0);
+    CHECK(model.clamp_boundary(7) == 0);
+    CHECK(model.clamp_boundary(8) == 8);
+    CHECK(model.clamp_boundary(11) == 8);
+  }
+  {
+    TextEditModel model;
+    model.set_text(flag_selector_flag);
+    CHECK((text::utf8::cluster_lengths(flag_selector_flag) ==
+           std::vector<uint32_t>{11}));
+    CHECK(model.next_grapheme(0) == 11);
+    CHECK(model.prev_grapheme(11) == 0);
+    CHECK(model.clamp_boundary(10) == 0);
+  }
+  {
+    TextEditModel model;
+    model.set_text(accent_zwj_bad);
+    CHECK((text::utf8::cluster_lengths(accent_zwj_bad) ==
+           std::vector<uint32_t>{6}));
+    CHECK(model.next_grapheme(0) == 6);
+    CHECK(model.prev_grapheme(6) == 0);
+    CHECK(model.clamp_boundary(5) == 0);
+  }
+
+  const std::vector<std::string> atoms = {
+      "a", "Z", " ", "\n", "\r", ".", "\xC3\xA9", "\xCC\x81",
+      "\xE2\x80\x8D", "\xEF\xB8\x8F", "\xF0\x9F\x87\xBA",
+      "\xF0\x9F\x87\xB8", "\xF0\x9F\x91\xA9", "\xF0\x9F\x8F\xBD",
+      "\x80", "\xF0\x9F", "\xE2"};
+  std::mt19937 rng(7);
+  int stuck = 0, bad_next = 0, bad_prev = 0, bad_clamp = 0;
+  for (int n = 0; n < 20000; ++n) {
+    std::string s;
+    for (int k = 1 + int(rng() % 9); k > 0; --k)
+      s += atoms[rng() % atoms.size()];
+    TextEditModel model;
+    model.set_text(s);
+    const std::vector<uint32_t> lengths = text::utf8::cluster_lengths(s);
+    std::vector<size_t> bounds{0};
+    for (uint32_t len : lengths) bounds.push_back(bounds.back() + len);
+    if (bounds.back() != s.size()) {
+      ++bad_next;
+      continue;
+    }
+    size_t walk = 0;
+    size_t index = 1;
+    while (walk < s.size()) {
+      const size_t next = model.next_grapheme(walk);
+      if (next <= walk) {
+        ++stuck;
+        break;
+      }
+      if (index >= bounds.size() || next != bounds[index]) ++bad_next;
+      walk = next;
+      ++index;
+    }
+    for (size_t i = 1; i < bounds.size(); ++i) {
+      if (model.prev_grapheme(bounds[i]) != bounds[i - 1]) ++bad_prev;
+    }
+    for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+      for (size_t p = bounds[i]; p < bounds[i + 1]; ++p) {
+        if (model.clamp_boundary(p) != bounds[i]) ++bad_clamp;
+        if (model.next_grapheme(p) <= p) ++stuck;
+        const size_t want_prev =
+            p == bounds[i] ? (i == 0 ? 0 : bounds[i - 1]) : bounds[i];
+        if (model.prev_grapheme(p) != want_prev) ++bad_prev;
+      }
+      if (model.next_grapheme(bounds[i]) != bounds[i + 1]) ++bad_next;
+    }
+  }
+  CHECK(stuck == 0);
+  CHECK(bad_next == 0);
+  CHECK(bad_prev == 0);
+  CHECK(bad_clamp == 0);
+}
+
+void test_text_edit_grapheme_word_cost() {
+  const std::pair<const char*, std::string> kinds[] = {
+      {"letters", "a"},
+      {"flags", "\xF0\x9F\x87\xBA"},
+      {"joiners", "\xE2\x80\x8D"},
+      {"accents", "\xCC\x81"}};
+  const size_t sizes[] = {1000, 2000, 4000};
+  for (const auto& [name, unit] : kinds) {
+    (void)name;
+    size_t prev_steps[3] = {};
+    size_t next_steps[3] = {};
+    for (size_t si = 0; si < 3; ++si) {
+      std::string s = "a";
+      for (size_t i = 0; i < sizes[si]; ++i) s += unit;
+      TextEditModel model;
+      model.set_text(s);
+      model.reset_scan_steps();
+      CHECK(model.prev_word(s.size()) == 0);
+      prev_steps[si] = model.scan_steps();
+      model.reset_scan_steps();
+      CHECK(model.next_word(0) == s.size());
+      next_steps[si] = model.scan_steps();
+      CHECK(prev_steps[si] < s.size() * 30);
+      CHECK(next_steps[si] < s.size() * 30);
+    }
+    CHECK(prev_steps[1] <= prev_steps[0] * 2 + 64);
+    CHECK(prev_steps[2] <= prev_steps[1] * 2 + 64);
+    CHECK(next_steps[1] <= next_steps[0] * 2 + 64);
+    CHECK(next_steps[2] <= next_steps[1] * 2 + 64);
+  }
+}
+
+void test_text_edit_midcluster_backspace() {
+  const std::string us_u = "\xF0\x9F\x87\xBA";
+  const std::string us_s = "\xF0\x9F\x87\xB8";
+  const std::string zwj = "\xE2\x80\x8D";
+  struct Case {
+    const char* name;
+    std::string before;
+    std::string after;
+    std::string typed;
+    std::string expected;
+  };
+  const std::vector<Case> cases = {
+      {"flag half", "ab", us_s, us_u, "ab" + us_s},
+      {"flag before flag", "ab", us_u + us_s, us_u, "ab" + us_u + us_s},
+      {"joiner", "ab", "cd", zwj, "acd"},
+      {"cr before lf", "ab", "\ncd", "\r", "ab\ncd"}};
+  for (const Case& tc : cases) {
+    (void)tc.name;
+    TextEditModel model;
+    model.set_text(tc.before + tc.after);
+    model.set_selection(tc.before.size(), tc.before.size());
+    CHECK(model.caret() == tc.before.size());
+    CHECK(model.insert_text(tc.typed, true));
+    const std::string joined = model.text();
+    const size_t joined_caret = model.caret();
+    CHECK(model.clamp_boundary(joined_caret) < joined_caret);
+    CHECK(model.backspace());
+    CHECK(model.text() == tc.expected);
+    CHECK(model.undo());
+    CHECK(model.text() == joined);
+    CHECK(model.caret() == joined_caret);
+  }
+
+  // Delete forward from inside a cluster keeps stopping at its end.
+  {
+    TextEditModel model;
+    model.set_text("abcd");
+    model.set_selection(2, 2);
+    CHECK(model.insert_text(zwj, true));
+    CHECK(model.caret() == 5);
+    CHECK(model.delete_forward());
+    CHECK(model.text() == "ab" + zwj + "d");
+  }
+
+  // An erase that joins two clusters leaves the caret inside the pair.
+  {
+    TextEditModel model;
+    model.set_text(us_u + "x" + us_s);
+    model.set_caret(us_u.size());
+    CHECK(model.delete_forward());
+    CHECK(model.text() == us_u + us_s);
+    const size_t joined_caret = model.caret();
+    CHECK(joined_caret == us_u.size());
+    CHECK(model.clamp_boundary(joined_caret) < joined_caret);
+    CHECK(model.backspace());
+    CHECK(model.text() == us_s);
+    CHECK(model.undo());
+    CHECK(model.text() == us_u + us_s);
+    CHECK(model.caret() == joined_caret);
+  }
+
+  // Word movement starts from the boundary immediately left of the position.
+  {
+    TextEditModel model;
+    model.set_text("x a\xCC\x81" "b");
+    CHECK(model.prev_grapheme(3) == 2);
+    CHECK(model.prev_word(3) == 2);
+    CHECK(model.prev_word(2) == 0);
+  }
+
+  // Random strings: prev_grapheme is the closest boundary strictly below pos.
+  const std::vector<std::string> atoms = {
+      "a", "Z", " ", "\n", "\r", ".", "\xC3\xA9", "\xCC\x81",
+      "\xE2\x80\x8D", "\xEF\xB8\x8F", "\xF0\x9F\x87\xBA",
+      "\xF0\x9F\x87\xB8", "\xF0\x9F\x91\xA9", "\xF0\x9F\x8F\xBD",
+      "\x80", "\xF0\x9F", "\xE2"};
+  std::mt19937 rng(11);
+  int bad_prev = 0, bad_boundary = 0;
+  for (int n = 0; n < 20000; ++n) {
+    std::string s;
+    for (int k = 1 + int(rng() % 9); k > 0; --k)
+      s += atoms[rng() % atoms.size()];
+    TextEditModel model;
+    model.set_text(s);
+    if (model.prev_grapheme(0) != 0) ++bad_prev;
+    std::vector<size_t> bounds{0};
+    for (uint32_t len : text::utf8::cluster_lengths(s))
+      bounds.push_back(bounds.back() + len);
+    for (size_t pos = 1; pos <= s.size(); ++pos) {
+      const size_t prev = model.prev_grapheme(pos);
+      if (prev >= pos || !std::binary_search(bounds.begin(), bounds.end(), prev))
+        ++bad_prev;
+      const auto next = std::upper_bound(bounds.begin(), bounds.end(), prev);
+      if (next == bounds.end() || *next < pos) ++bad_boundary;
+    }
+  }
+  CHECK(bad_prev == 0);
+  CHECK(bad_boundary == 0);
+
+  // Callers handle a caret inside a cluster: Left, Shift+Left and Ctrl+Left.
+  const std::string half_flag = "ab" + us_s;
+  {
+    TextAreaFixture f;
+    auto place_midcluster = [&](const std::string& initial, size_t at,
+                                const std::string& typed) {
+      f.area->set_text(initial);
+      f.root.dispatch_key(key_down(kKeyHome, true));
+      for (size_t i = 0; i < at; ++i)
+        f.root.dispatch_key(key_down(kKeyRight));
+      CHECK(f.area->caret() == at);
+      f.area->ime_composition_commit(typed);
+    };
+    place_midcluster(half_flag, 2, us_u);
+    CHECK(f.area->caret() == 6);
+    f.root.dispatch_key(key_down(kKeyLeft));
+    CHECK(f.area->caret() == 2);
+
+    place_midcluster(half_flag, 2, us_u);
+    CHECK(f.area->caret() == 6);
+    f.root.dispatch_key(key_down(kKeyLeft, false, true));
+    CHECK(f.area->caret() == 2);
+    CHECK(f.area->selection().begin == 2 && f.area->selection().end == 6);
+
+    place_midcluster("x " + us_s, 2, us_u);
+    CHECK(f.area->caret() == 6);
+    f.root.dispatch_key(key_down(kKeyLeft, true));
+    CHECK(f.area->caret() == 2);
+
+    place_midcluster(half_flag, 2, us_u);
+    CHECK(f.area->caret() == 6);
+    f.root.dispatch_key(key_down(kKeyBackspace));
+    CHECK(f.area->text() == half_flag);
+    f.root.dispatch_key(key_down('Z', false, false, true));
+    CHECK(f.area->text() == "ab" + us_u + us_s);
+    CHECK(f.area->caret() == 6);
+  }
+  {
+    RootView root;
+    root.set_size({300, 100});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({0, 0, 200, 30});
+    root.set_focus(field);
+    field->set_text(half_flag);
+    root.dispatch_key(key_down(kKeyHome));
+    root.dispatch_key(key_down(kKeyRight));
+    root.dispatch_key(key_down(kKeyRight));
+    CHECK(field->caret() == 2);
+    field->ime_composition_commit(us_u);
+    CHECK(field->caret() == 6);
+    root.dispatch_key(key_down(kKeyLeft));
+    CHECK(field->caret() == 2);
+
+    field->set_text(half_flag);
+    root.dispatch_key(key_down(kKeyHome));
+    root.dispatch_key(key_down(kKeyRight));
+    root.dispatch_key(key_down(kKeyRight));
+    field->ime_composition_commit(us_u);
+    CHECK(field->caret() == 6);
+    root.dispatch_key(key_down(kKeyLeft, false, true));
+    CHECK(field->caret() == 2);
+    CHECK(field->selection().begin == 2 && field->selection().end == 6);
+  }
+}
+
+void test_text_area_wrap_caret_side() {
+  {
+    TextAreaFixture f;
+    f.area->set_bounds({0, 0, 120, 200});
+    f.area->set_text(
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu");
+    f.root.dispatch_key(key_down(kKeyHome, false, false, true));
+    const Rect start = f.area->ime_caret_rect();
+    f.root.dispatch_key(key_down(kKeyEnd));
+    const size_t end_byte = f.area->caret();
+    const Rect first_end = f.area->ime_caret_rect();
+    CHECK(first_end.y > start.y - 0.01f);
+    CHECK(first_end.x > start.x + 1.0f);
+    f.root.dispatch_key(key_down(kKeyEnd));
+    const Rect second_end = f.area->ime_caret_rect();
+    CHECK(f.area->caret() == end_byte);
+    CHECK(std::fabs(second_end.y - first_end.y) < 0.01f);
+    CHECK(std::fabs(second_end.x - first_end.x) < 0.01f);
+    f.root.dispatch_key(key_down(kKeyEnd));
+    CHECK(f.area->caret() == end_byte);
+    CHECK(std::fabs(f.area->ime_caret_rect().y - first_end.y) < 0.01f);
+  }
+  {
+    TextAreaFixture f;
+    f.area->set_bounds({0, 0, 120, 400});
+    f.area->set_text(std::string(100, 'm'));
+    f.root.dispatch_key(key_down(kKeyEnd, false, false, true));
+    Rect prev = f.area->ime_caret_rect();
+    for (int i = 0; i < 4; ++i) {
+      f.root.dispatch_key(key_down(kKeyUp));
+      const Rect cur = f.area->ime_caret_rect();
+      CHECK(cur.y < prev.y - 1.0f);
+      CHECK(std::fabs((prev.y - cur.y) - prev.h) < 0.6f);
+      CHECK(std::fabs(cur.x - prev.x) < 0.6f);
+      prev = cur;
+    }
+  }
+  {
+    TextAreaFixture f;
+    f.area->set_bounds({0, 0, 120, 400});
+    f.area->set_text(std::string(100, 'm'));
+    f.root.dispatch_key(key_down(kKeyHome, false, false, true));
+    f.root.dispatch_key(key_down(kKeyRight));
+    f.root.dispatch_key(key_down(kKeyEnd));
+    const size_t end1 = f.area->caret();
+    const Rect rect1 = f.area->ime_caret_rect();
+    f.root.dispatch_key(key_down(kKeyEnd));
+    CHECK(f.area->caret() == end1);
+    f.root.dispatch_key(key_down(kKeyDown));
+    const Rect rect2 = f.area->ime_caret_rect();
+    CHECK(std::fabs((rect2.y - rect1.y) - rect1.h) < 0.6f);
+    CHECK(std::fabs(rect2.x - rect1.x) < 0.6f);
+    f.root.dispatch_key(key_down(kKeyDown));
+    const Rect rect3 = f.area->ime_caret_rect();
+    CHECK(std::fabs((rect3.y - rect2.y) - rect2.h) < 0.6f);
+  }
+  {
+    TextAreaFixture f;
+    f.area->set_bounds({0, 0, 120, 200});
+    f.area->set_text(
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu");
+    f.root.dispatch_mouse(mouse(MouseKind::Down, 118, 10, MouseButton::Left));
+    f.root.dispatch_mouse(mouse(MouseKind::Up, 118, 10, MouseButton::Left));
+    const Rect clicked = f.area->ime_caret_rect();
+    CHECK(clicked.y < f.area->bounds().h / 2);
+    f.root.dispatch_key(key_down(kKeyHome));
+    CHECK(std::fabs(f.area->ime_caret_rect().y - clicked.y) < 0.6f);
+  }
+}
+
+class CountingParentView final : public View {
+ public:
+  int layouts = 0;
+  void layout() override { ++layouts; }
+};
+
+void test_text_area_wheel_relayout_and_growth() {
+  {
+    TextAreaFixture f;
+    f.area->set_bounds({0, 0, 300, 60});
+    std::string text;
+    for (int i = 0; i < 40; ++i) text += "line\n";
+    f.area->set_text(text);
+    f.root.dispatch_key(key_down(kKeyEnd, false, false, true));
+    const float at_end = f.area->scroll_offset();
+    for (int i = 0; i < 5; ++i) {
+      f.root.dispatch_mouse(
+          {MouseKind::Wheel, {20, 20}, MouseButton::None, 3});
+    }
+    const float wheeled = f.area->scroll_offset();
+    CHECK(wheeled != at_end);
+    f.area->layout();
+    CHECK(f.area->scroll_offset() == wheeled);
+  }
+  {
+    RootView root;
+    root.set_size({400, 300});
+    auto* parent = root.add_child(std::make_unique<CountingParentView>());
+    parent->set_bounds({0, 0, 400, 300});
+    auto* area = parent->add_child(std::make_unique<TextArea>());
+    area->set_bounds({0, 0, 300, area->preferred_height_for_width(300)});
+    root.set_focus(area);
+    root.dispatch_key(char_key('a'));
+    parent->layouts = 0;
+    const float before = area->preferred_height_for_width(300);
+    root.dispatch_key(key_down(kKeyEnter));
+    const float after = area->preferred_height_for_width(300);
+    CHECK(after > before);
+    CHECK(parent->layouts >= 1);
+    parent->layouts = 0;
+    root.dispatch_key(char_key('b'));
+    CHECK(std::fabs(area->preferred_height_for_width(300) - after) < 0.01f);
+    CHECK(parent->layouts == 0);
+    root.dispatch_key(key_down(kKeyBackspace));
+    CHECK(parent->layouts == 0);
+    root.dispatch_key(key_down(kKeyBackspace));
+    CHECK(parent->layouts >= 1);
+  }
+}
+
+void test_text_area_composition_layout() {
+  TextAreaFixture fresh;
+  fresh.area->set_bounds({0, 0, 120, 60});
+  fresh.area->set_max_lines(10);
+  fresh.area->set_text("first\nsecond\nthird");
+  NullCanvas fc;
+  fresh.root.dispatch_paint(fc);
+  float fresh_first = 1e9f;
+  float fresh_second = -1.0f;
+  for (size_t i = 0; i < fc.texts.size(); ++i) {
+    fresh_first = std::min(fresh_first, fc.text_positions[i].y);
+    if (fc.texts[i] == "second") fresh_second = fc.text_positions[i].y;
+  }
+  CHECK(fresh_second > fresh_first);
+  const float line_h = ui_line_height(FontSpec{13});
+  const float one_line = line_h + 12.0f;
+
+  // Build a composition wider than the 100 px content area so it always
+  // wraps, and keep only one line visible so its caret always needs to
+  // scroll regardless of the platform font's metrics.
+  std::string composition = "composed words that need several lines";
+  while (composition.size() < 400 &&
+         measure_ui_text("first" + composition, FontSpec{13}) <= 100.0f)
+    composition += " more words";
+
+  TextAreaFixture f;
+  f.area->set_bounds({0, 0, 120, one_line});
+  f.area->set_max_lines(10);
+  f.area->set_text("first\nsecond\nthird");
+  f.root.dispatch_key(key_down(kKeyHome, false, false, true));
+  f.root.dispatch_key(key_down(kKeyEnd));
+  const float before = f.area->preferred_height_for_width(120);
+  f.area->ime_composition_begin();
+  IMEComposition comp;
+  comp.text = composition;
+  comp.caret = comp.text.size();
+  comp.spans.push_back({0, 8, false});
+  comp.spans.push_back({9, comp.text.size(), true});
+  f.area->ime_composition_update(comp);
+  const float after = f.area->preferred_height_for_width(120);
+  CHECK(after > before);
+  NullCanvas c;
+  f.root.dispatch_paint(c);
+  float first_y = 1e9f;
+  float second_y = -1.0f;
+  bool has_composition = false;
+  for (size_t i = 0; i < c.texts.size(); ++i) {
+    first_y = std::min(first_y, c.text_positions[i].y);
+    if (c.texts[i].find("composed") != std::string::npos ||
+        c.texts[i].find("words") != std::string::npos ||
+        c.texts[i].find("several") != std::string::npos)
+      has_composition = true;
+    if (c.texts[i] == "second") second_y = c.text_positions[i].y;
+  }
+  CHECK(has_composition);
+  CHECK(second_y > first_y + line_h);
+  CHECK((second_y - first_y) > (fresh_second - fresh_first) + 0.6f);
+  const Rect caret = f.area->ime_caret_rect();
+  CHECK(f.area->scroll_offset() > 0);
+  CHECK(caret.y >= -0.5f);
+  CHECK(caret.y + caret.h <= f.area->bounds().h + 0.5f);
+  f.area->ime_composition_cancel();
+  CHECK(std::fabs(f.area->preferred_height_for_width(120) - before) < 0.6f);
+}
+
+void test_text_area_callback_lifetimes() {
+  {
+    TextAreaFixture f;
+    std::string seen;
+    f.area->set_on_changed([&](const std::string& t) {
+      seen = t;
+      if (!t.empty()) f.area->set_text("");
+    });
+    f.root.dispatch_key(char_key('x'));
+    CHECK(seen == "x");
+    CHECK(f.area->text().empty());
+  }
+  {
+    TextAreaFixture f;
+    int calls = 0;
+    f.area->set_on_changed([&](const std::string&) {
+      ++calls;
+      f.area->set_on_changed({});
+    });
+    f.root.dispatch_key(char_key('x'));
+    CHECK(calls == 1 && f.area->text() == "x");
+    f.root.dispatch_key(char_key('y'));
+    CHECK(calls == 1 && f.area->text() == "xy");
+  }
+  {
+    TextAreaFixture f;
+    TextArea* area = f.area;
+    bool called = false;
+    area->set_on_changed([&](const std::string& t) {
+      called = (t == "x");
+      f.root.remove_child(f.area);
+      f.area = nullptr;
+    });
+    f.root.dispatch_key(char_key('x'));
+    CHECK(called);
+    CHECK(f.root.children().empty());
+  }
+  {
+    TextAreaFixture f;
+    f.area->set_submit_on_enter(true);
+    std::string submitted;
+    f.area->set_on_submit([&](const std::string& t) {
+      submitted = t;
+      f.root.remove_child(f.area);
+      f.area = nullptr;
+    });
+    f.root.dispatch_key(char_key('x'));
+    f.root.dispatch_key(key_down(kKeyEnter));
+    CHECK(submitted == "x");
+    CHECK(f.root.children().empty());
+  }
+  {
+    TextAreaFixture f;
+    f.area->set_submit_on_enter(true);
+    int calls = 0;
+    std::string seen;
+    f.area->set_on_submit([&](const std::string& t) {
+      ++calls;
+      seen = t;
+      f.area->set_text("");
+      f.area->set_on_submit({});
+    });
+    f.root.dispatch_key(char_key('x'));
+    f.root.dispatch_key(key_down(kKeyEnter));
+    CHECK(seen == "x");
+    CHECK(calls == 1);
+    CHECK(f.area->text().empty());
+  }
+  {
+    TextAreaFixture f;
+    TextArea* area = f.area;
+    area->set_key_hook([&](const KeyEvent&) {
+      f.root.remove_child(area);
+      return false;
+    });
+    f.root.dispatch_key(char_key('x'));
+    CHECK(f.root.children().empty());
+  }
+  {
+    TextAreaFixture f;
+    TextArea* area = f.area;
+    area->set_key_hook([&](const KeyEvent&) {
+      f.root.remove_child(area);
+      return true;
+    });
+    f.root.dispatch_key(char_key('x'));
+    CHECK(f.root.children().empty());
+  }
+  {
+    TextAreaFixture f;
+    int calls = 0;
+    f.area->set_key_hook([&](const KeyEvent& e) {
+      if (e.kind == KeyKind::Down) {
+        ++calls;
+        f.area->set_key_hook({});
+      }
+      return false;
+    });
+    f.root.dispatch_key(key_down(kKeyLeft));
+    CHECK(calls == 1);
+    f.root.dispatch_key(key_down(kKeyLeft));
+    CHECK(calls == 1);
+  }
+  {
+    TextAreaFixture f;
+    f.area->set_text("ab");
+    f.area->set_key_hook([&](const KeyEvent& e) {
+      if (e.kind == KeyKind::Char) f.area->set_text("hooked");
+      return false;
+    });
+    f.root.dispatch_key(char_key('x'));
+    CHECK(f.area->text() == "hookedx");
+  }
+  {
+    RootView root;
+    root.set_size({200, 100});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({0, 0, 100, 30});
+    root.set_focus(field);
+    std::string seen;
+    field->set_on_changed([&](const std::string& t) {
+      seen = t;
+      if (!t.empty()) field->set_text("");
+    });
+    root.dispatch_key(char_key('x'));
+    CHECK(seen == "x");
+    CHECK(field->text().empty());
+  }
+  {
+    RootView root;
+    root.set_size({200, 100});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({0, 0, 100, 30});
+    root.set_focus(field);
+    bool called = false;
+    field->set_on_changed([&](const std::string&) {
+      called = true;
+      root.remove_child(field);
+    });
+    root.dispatch_key(char_key('x'));
+    CHECK(called);
+    CHECK(root.children().empty());
+  }
+  {
+    RootView root;
+    root.set_size({200, 100});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({0, 0, 100, 30});
+    root.set_focus(field);
+    std::string seen;
+    field->set_on_submit([&](const std::string& t) {
+      seen = t;
+      field->set_text("");
+      field->set_on_submit({});
+    });
+    root.dispatch_key(char_key('x'));
+    root.dispatch_key(key_down(kKeyEnter));
+    CHECK(seen == "x");
+    CHECK(field->text().empty());
+  }
+  {
+    RootView root;
+    root.set_size({200, 100});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({0, 0, 100, 30});
+    root.set_focus(field);
+    std::string seen;
+    field->set_on_submit([&](const std::string& t) {
+      seen = t;
+      root.remove_child(field);
+    });
+    root.dispatch_key(char_key('x'));
+    root.dispatch_key(key_down(kKeyEnter));
+    CHECK(seen == "x");
+    CHECK(root.children().empty());
+  }
+}
+
+void test_text_area_paint_culling() {
+  RootView root;
+  root.set_size({320, 120});
+  auto* area = root.add_child(std::make_unique<TextArea>());
+  area->set_bounds({0, 0, 300, 120});
+  root.set_focus(area);
+  area->set_max_lines(1000);
+
+  std::string lines;
+  for (int i = 0; i < 3000; ++i) lines += "line\n";
+  area->set_text(lines);
+  area->select_all();
+  NullCanvas c;
+  root.dispatch_paint(c);
+  CHECK(!c.texts.empty());
+  CHECK(c.texts.size() < 100);
+  CHECK(c.fills < 100);
+
+  std::string paragraph;
+  for (int i = 0; i < 3000; ++i) paragraph += "word ";
+  area->set_text(paragraph);
+  area->select_all();
+  NullCanvas c2;
+  root.dispatch_paint(c2);
+  CHECK(!c2.texts.empty());
+  CHECK(c2.texts.size() < 100);
+  CHECK(c2.fills < 100);
+}
+
+struct TextAreaFuzzFixture {
+  RootView root;
+  FakeClipboard clip;
+  TextArea* area = nullptr;
+
+  TextAreaFuzzFixture() {
+    root.set_size({400, 300});
+    area = root.add_child(std::make_unique<TextArea>());
+    area->set_bounds({0, 0, 140, 90});
+    area->set_clipboard(&clip);
+    root.set_focus(area);
+    area->set_max_lines(1000);
+  }
+
+  void press(uint32_t vk, bool ctrl = false, bool shift = false) {
+    root.dispatch_key({KeyKind::Down, 0, vk, ctrl, false, shift, ctrl});
+  }
+};
+
+void test_text_area_random_matches_fresh() {
+  std::mt19937 rng(0xC0FFEEu);
+  const std::vector<std::string> bits = {
+      "a", "word ", "\n", "\r", "\r\n", "\xc3\xa9", "e\xcc\x81", "\xcc\x81",
+      "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9", "\xe2\x80\x8d", "\xff",
+      "\xe4\xb8\xad\xe6\x96\x87", "\xf0\x9f\x87\xba\xf0\x9f\x87\xb8", "\t",
+      "a long run of words that wraps "};
+  TextAreaFuzzFixture main;
+  for (int step = 0; step < 300; ++step) {
+    const unsigned op = rng() % 14;
+    const bool shift = rng() % 3 == 0;
+    switch (op) {
+      case 0:
+      case 1:
+      case 2:
+      case 3:
+        main.area->ime_composition_commit(bits[rng() % bits.size()]);
+        break;
+      case 4: main.press(kKeyBackspace); break;
+      case 5: main.press(kKeyDelete); break;
+      case 6: main.press(kKeyLeft, rng() % 2, shift); break;
+      case 7: main.press(kKeyRight, rng() % 2, shift); break;
+      case 8: main.press(kKeyUp, false, shift); break;
+      case 9: main.press(kKeyDown, false, shift); break;
+      case 10:
+        main.root.dispatch_key(
+            {KeyKind::Down, 0, 'Z', false, false, shift, true});
+        break;
+      case 11: main.press(kKeyEnter); break;
+      case 12:
+        main.root.dispatch_mouse(
+            {MouseKind::Down,
+             {static_cast<float>(rng() % 140),
+              static_cast<float>(rng() % 90)},
+             MouseButton::Left, 0});
+        main.root.dispatch_mouse(
+            {MouseKind::Up, {1, 1}, MouseButton::Left, 0});
+        break;
+      case 13:
+        main.press(rng() % 2 ? kKeyPageUp : kKeyPageDown, false, shift);
+        break;
+    }
+    if (main.area->text().size() > 3000) main.area->set_text("");
+    CHECK(main.area->text().find('\r') == std::string::npos);
+
+    TextAreaFuzzFixture fresh;
+    fresh.area->set_text(main.area->text());
+    const float ha = main.area->preferred_height_for_width(140);
+    const float hb = fresh.area->preferred_height_for_width(140);
+    CHECK(std::fabs(ha - hb) < 0.01f);
+
+    main.root.dispatch_key(
+        {KeyKind::Down, 0, kKeyHome, false, false, false, true});
+    fresh.root.dispatch_key(
+        {KeyKind::Down, 0, kKeyHome, false, false, false, true});
+    NullCanvas ca;
+    NullCanvas cb;
+    main.root.dispatch_paint(ca);
+    fresh.root.dispatch_paint(cb);
+    CHECK(ca.texts.size() == cb.texts.size());
+    if (ca.texts.size() == cb.texts.size()) {
+      for (size_t i = 0; i < ca.texts.size(); ++i) {
+        CHECK(ca.texts[i] == cb.texts[i]);
+        CHECK(std::fabs(ca.text_positions[i].x - cb.text_positions[i].x) <
+              0.01f);
+        CHECK(std::fabs(ca.text_positions[i].y - cb.text_positions[i].y) <
+              0.01f);
+      }
+    }
+
+    main.root.dispatch_key(
+        {KeyKind::Down, 0, kKeyEnd, false, false, false, true});
+    fresh.root.dispatch_key(
+        {KeyKind::Down, 0, kKeyEnd, false, false, false, true});
+    const Rect ra = main.area->ime_caret_rect();
+    const Rect rb = fresh.area->ime_caret_rect();
+    CHECK(std::fabs(ra.x - rb.x) < 0.01f);
+    CHECK(std::fabs(ra.y - rb.y) < 0.01f);
+    CHECK(std::fabs(ra.w - rb.w) < 0.01f);
+    CHECK(std::fabs(ra.h - rb.h) < 0.01f);
+  }
 }
 
 void test_view_removal_clears_focus() {
@@ -1332,12 +2995,13 @@ void test_list_view_insert_keeps_prefix() {
   sv->layout();
   CHECK(lv->measured_rows() == 500);
 
-  // Inserting at row 400 re-measures only rows 400..N, never 0..399.
+  // Inserting at row 400 measures only the 10 new rows; the shifted suffix
+  // keeps its cached heights and rows before 400 are untouched.
   lv->reset_height_evals();
   model.count = 510;
   lv->rows_inserted(400, 10);
   CHECK(lv->measured_rows() == 510);
-  CHECK(lv->height_evals() == 110);  // rows 400..509
+  CHECK(lv->height_evals() == 10);  // new rows 400..409 only
 
   // Width change invalidates every cached height.
   lv->reset_height_evals();
@@ -1395,22 +3059,21 @@ void test_list_view_inconsistent_increment_reloads() {
   CHECK(lv->row_count() == model.count);
 }
 
-// Row heights that depend on index AND width, mirroring wrapped chat text.
-// The incremental paths must agree with a full reload row for row: a
+// Row heights that depend on row content AND width, mirroring wrapped chat
+// text. The incremental paths must agree with a full reload row for row: a
 // divergence here is silent visual corruption (rows shifting under the
 // cursor), which the call-count tests above cannot detect.
 class WrappedProbe final : public ListView::Model {
  public:
-  size_t count = 0;
+  std::vector<size_t> chars;
 
-  size_t row_count() const override { return count; }
+  size_t row_count() const override { return chars.size(); }
   float row_height(size_t i, float width) const override {
-    // Width-sensitive and index-sensitive, like wrapped message text.
-    // Parenthesised min/max: windows.h defines them as macros.
-    const float chars = static_cast<float>((i * 37) % 200 + 1);
-    const float per_line = (std::max)(1.0f, width / 7.0f);
-    const float lines = std::ceil(chars / per_line);
-    return 14.0f * (std::max)(1.0f, lines) + 6.0f;
+    // Width-sensitive per-row content, like wrapped message text.
+    const float c = static_cast<float>(chars[i]);
+    const float per_line = std::max(1.0f, width / 7.0f);
+    const float lines = std::ceil(c / per_line);
+    return 14.0f * std::max(1.0f, lines) + 6.0f;
   }
   void bind_row(View&, size_t) override {}
 };
@@ -1423,7 +3086,7 @@ void test_list_view_incremental_matches_reload() {
   auto* lv = static_cast<ListView*>(
       sv->set_contents(std::make_unique<ListView>()));
   WrappedProbe model;
-  model.count = 120;
+  for (size_t i = 0; i < 120; ++i) model.chars.push_back((i * 37) % 200 + 1);
   lv->set_model(&model);
   lv->set_row_factory([] { return std::make_unique<ProbeView>(); });
   sv->layout();
@@ -1437,7 +3100,7 @@ void test_list_view_incremental_matches_reload() {
 
   // Build the same content through the append path, then through a full
   // reload, and compare every offset.
-  model.count = 150;
+  for (size_t i = 120; i < 150; ++i) model.chars.push_back((i * 37) % 200 + 1);
   lv->rows_appended(30);
   const auto incremental = snapshot();
   lv->reload();
@@ -1447,8 +3110,9 @@ void test_list_view_incremental_matches_reload() {
     CHECK(std::abs(incremental[i] - full[i]) < 0.01f);
   }
 
-  // Same for a mid-list splice: insert 5 rows at 40 and renumber.
-  model.count = 155;
+  // Same for a mid-list splice: insert 5 rows at 40; shifted rows keep
+  // their content and height.
+  model.chars.insert(model.chars.begin() + 40, 5, 91);
   lv->rows_inserted(40, 5);
   const auto spliced = snapshot();
   lv->reload();
@@ -1459,7 +3123,8 @@ void test_list_view_incremental_matches_reload() {
   }
 
   // A width change must invalidate the whole cache, not just the tail.
-  model.count = 160;
+  for (size_t i = 155; i < 160; ++i)
+    model.chars.push_back((i * 37) % 200 + 1);
   lv->rows_appended(5);
   lv->reset_height_evals();
   sv->set_bounds({0, 0, 320, 400});
@@ -1566,7 +3231,1419 @@ void test_list_view_row_lookup() {
   CHECK(lv->first_visible_row() == 0);
 }
 
+class EditableListModel final : public ListView::Model {
+ public:
+  std::vector<float> heights;
+  std::vector<size_t> bound;
+
+  size_t row_count() const override { return heights.size(); }
+  float row_height(size_t i, float) const override { return heights[i]; }
+  void bind_row(View&, size_t i) override { bound.push_back(i); }
+};
+
+struct ScrollListRig {
+  RootView root;
+  ScrollView* sv = nullptr;
+  ListView* lv = nullptr;
+  EditableListModel model;
+
+  ScrollListRig(size_t rows, float height, Size viewport) {
+    root.set_size(viewport);
+    sv = root.add_child(std::make_unique<ScrollView>());
+    sv->set_bounds({0, 0, viewport.w, viewport.h});
+    lv = static_cast<ListView*>(
+        sv->set_contents(std::make_unique<ListView>()));
+    model.heights.assign(rows, height);
+    lv->set_model(&model);
+    lv->set_row_factory([] { return std::make_unique<ProbeView>(); });
+    sv->layout();
+  }
+};
+
+void test_list_view_rows_changed() {
+  ScrollListRig rig(4000, 20.0f, {300, 200});
+  CHECK(rig.lv->measured_rows() == 4000);
+
+  // Changing the last row measures one height and is not linear work.
+  rig.lv->reset_height_evals();
+  rig.model.heights[3999] = 50.0f;
+  rig.lv->rows_changed(3999, 1);
+  CHECK(rig.lv->height_evals() == 1);
+  CHECK(rig.lv->total_height() == 3999 * 20.0f + 50.0f);
+
+  // A change in the middle measures and rebinds only the changed rows.
+  rig.sv->set_scroll_offset(2000);
+  rig.model.bound.clear();
+  rig.lv->reset_height_evals();
+  rig.model.heights[100] = 30.0f;
+  rig.model.heights[101] = 30.0f;
+  rig.lv->rows_changed(100, 2);
+  CHECK(rig.lv->height_evals() == 2);
+  CHECK(rig.model.bound.size() == 2);
+  if (rig.model.bound.size() == 2) {
+    CHECK(rig.model.bound[0] == 100 && rig.model.bound[1] == 101);
+  }
+  CHECK(rig.lv->total_height() == 3997 * 20.0f + 2 * 30.0f + 50.0f);
+
+  // A content change at the same height still rebinds the row.
+  rig.model.bound.clear();
+  rig.lv->reset_height_evals();
+  rig.lv->rows_changed(102, 1);
+  CHECK(rig.lv->height_evals() == 1);
+  CHECK(rig.model.bound.size() == 1);
+  if (rig.model.bound.size() == 1) CHECK(rig.model.bound[0] == 102);
+
+  // Offsets match a full reload row for row.
+  auto offsets = [&] {
+    std::vector<float> out;
+    for (size_t i = 0; i < rig.lv->row_count(); ++i)
+      out.push_back(rig.lv->row_offset(i));
+    out.push_back(rig.lv->total_height());
+    return out;
+  };
+  const auto incremental = offsets();
+  rig.lv->reload();
+  const auto full = offsets();
+  CHECK(incremental.size() == full.size());
+  for (size_t i = 0; i < full.size(); ++i)
+    CHECK(std::abs(incremental[i] - full[i]) < 0.01f);
+}
+
+void test_list_view_rows_removed() {
+  ScrollListRig rig(4000, 20.0f, {300, 200});
+  rig.lv->reset_height_evals();
+  rig.model.heights.pop_back();
+  rig.lv->rows_removed(3999, 1);
+  CHECK(rig.lv->height_evals() == 0);
+  CHECK(rig.lv->row_count() == 3999);
+  CHECK(rig.lv->total_height() == 3999 * 20.0f);
+
+  // Removing visible rows rebinds only the shifted suffix, not rows
+  // before the removal point.
+  rig.sv->set_scroll_offset(2000);
+  rig.model.bound.clear();
+  rig.lv->reset_height_evals();
+  rig.model.heights.erase(rig.model.heights.begin() + 105,
+                          rig.model.heights.begin() + 107);
+  rig.lv->rows_removed(105, 2);
+  CHECK(rig.lv->height_evals() == 0);
+  CHECK(rig.lv->row_count() == 3997);
+  CHECK(rig.lv->total_height() == 3997 * 20.0f);
+  CHECK(!rig.model.bound.empty());
+  for (size_t index : rig.model.bound) CHECK(index >= 105);
+
+  auto offsets = [&] {
+    std::vector<float> out;
+    for (size_t i = 0; i < rig.lv->row_count(); ++i)
+      out.push_back(rig.lv->row_offset(i));
+    out.push_back(rig.lv->total_height());
+    return out;
+  };
+  const auto incremental = offsets();
+  rig.lv->reload();
+  const auto full = offsets();
+  CHECK(incremental.size() == full.size());
+  for (size_t i = 0; i < full.size(); ++i)
+    CHECK(std::abs(incremental[i] - full[i]) < 0.01f);
+}
+
+void test_list_view_invalid_row_updates_reload() {
+  ScrollListRig rig(20, 20.0f, {300, 200});
+  const auto expect_reload = [&](size_t evals) {
+    CHECK(rig.lv->height_evals() == evals);
+    CHECK(rig.lv->row_count() == rig.model.heights.size());
+  };
+
+  // Model length changed without a matching rows_changed call.
+  rig.model.heights.push_back(20.0f);
+  rig.lv->reset_height_evals();
+  rig.lv->rows_changed(0, 1);
+  expect_reload(21);
+
+  // Out-of-range change index and count past the end.
+  rig.lv->reset_height_evals();
+  rig.lv->rows_changed(21, 1);
+  expect_reload(21);
+  rig.lv->reset_height_evals();
+  rig.lv->rows_changed(20, 2);
+  expect_reload(21);
+
+  // Removal count disagrees with the model.
+  rig.lv->reset_height_evals();
+  rig.lv->rows_removed(0, 1);
+  expect_reload(21);
+
+  // Removal index is past the remaining rows.
+  rig.model.heights.pop_back();
+  rig.lv->reset_height_evals();
+  rig.lv->rows_removed(21, 1);
+  expect_reload(20);
+  rig.lv->reset_height_evals();
+  rig.lv->rows_removed(0, 21);
+  expect_reload(20);
+}
+
+void test_list_view_scripted_matches_reload() {
+  ScrollListRig rig(4000, 20.0f, {320, 220});
+  uint32_t seed = 0x5EED1234u;
+  auto rnd = [&](uint32_t bound) {
+    seed = seed * 1664525u + 1013904223u;
+    return bound ? seed % bound : 0u;
+  };
+  auto next_height = [&] { return 8.0f + static_cast<float>(rnd(50)); };
+  for (int step = 0; step < 400; ++step) {
+    rig.model.bound.clear();
+    const uint32_t op = rnd(10);
+    if (op < 4 && !rig.model.heights.empty()) {
+      const size_t index = rnd(static_cast<uint32_t>(rig.model.heights.size()));
+      const size_t count =
+          std::min<size_t>(1 + rnd(3), rig.model.heights.size() - index);
+      for (size_t i = index; i < index + count; ++i)
+        rig.model.heights[i] = next_height();
+      rig.lv->rows_changed(index, count);
+    } else if (op < 6) {
+      const size_t count = 1 + rnd(3);
+      for (size_t i = 0; i < count; ++i)
+        rig.model.heights.push_back(next_height());
+      rig.lv->rows_appended(count);
+    } else if (op < 8) {
+      const size_t count = 1 + rnd(2);
+      const size_t index =
+          rnd(static_cast<uint32_t>(rig.model.heights.size() + 1));
+      rig.model.heights.insert(rig.model.heights.begin() + index, count,
+                               next_height());
+      rig.lv->rows_inserted(index, count);
+    } else if (rig.model.heights.size() > 10) {
+      const size_t index = rnd(static_cast<uint32_t>(rig.model.heights.size()));
+      const size_t count =
+          std::min<size_t>(1 + rnd(3), rig.model.heights.size() - index);
+      rig.model.heights.erase(rig.model.heights.begin() + index,
+                              rig.model.heights.begin() + index + count);
+      rig.lv->rows_removed(index, count);
+    }
+    rig.sv->set_scroll_offset(
+        static_cast<float>(rnd(static_cast<uint32_t>(
+            std::max(1.0f, rig.lv->total_height())))));
+  }
+
+  auto offsets = [&] {
+    std::vector<float> out;
+    for (size_t i = 0; i < rig.lv->row_count(); ++i)
+      out.push_back(rig.lv->row_offset(i));
+    out.push_back(rig.lv->total_height());
+    return out;
+  };
+  const auto incremental = offsets();
+  rig.lv->reload();
+  const auto full = offsets();
+  CHECK(incremental.size() == full.size());
+  for (size_t i = 0; i < full.size(); ++i)
+    CHECK(std::abs(incremental[i] - full[i]) < 0.01f);
+}
+
+void test_list_view_scroll_anchoring() {
+  // Default: the first visible row stays at its viewport position when
+  // rows above it change height.
+  {
+    ScrollListRig rig(100, 20.0f, {200, 100});
+    rig.sv->set_scroll_offset(500);
+    CHECK(rig.lv->first_visible_row() == 25);
+    rig.lv->reset_height_evals();
+    rig.model.heights[10] = 40.0f;
+    rig.lv->rows_changed(10, 1);
+    CHECK(rig.lv->height_evals() == 1);
+    CHECK(rig.sv->scroll_offset() == 520);
+    CHECK(rig.lv->first_visible_row() == 25);
+
+    // Partially scrolled top row keeps its exact offset too.
+    rig.sv->set_scroll_offset(510);
+    CHECK(rig.lv->first_visible_row() == 24);
+    rig.model.heights[5] = 40.0f;
+    rig.lv->rows_changed(5, 1);
+    CHECK(rig.sv->scroll_offset() == 530);
+    CHECK(rig.lv->first_visible_row() == 24);
+  }
+
+  // Inserting or removing rows above the anchor keeps the same content row
+  // at the viewport top.
+  {
+    ScrollListRig rig(100, 20.0f, {200, 100});
+    rig.sv->set_scroll_offset(500);
+    CHECK(rig.lv->first_visible_row() == 25);
+    rig.model.heights.insert(rig.model.heights.begin(), 2, 30.0f);
+    rig.lv->rows_inserted(0, 2);
+    CHECK(rig.sv->scroll_offset() == 560);
+    CHECK(rig.lv->first_visible_row() == 27);
+
+    rig.model.heights.erase(rig.model.heights.begin(),
+                            rig.model.heights.begin() + 2);
+    rig.lv->rows_removed(0, 2);
+    CHECK(rig.sv->scroll_offset() == 500);
+    CHECK(rig.lv->first_visible_row() == 25);
+  }
+
+  // Opt-in bottom pinning.
+  {
+    ScrollListRig rig(100, 20.0f, {200, 100});
+    rig.sv->scroll_to_bottom();
+    CHECK(rig.sv->scroll_offset() == 1900);
+    CHECK(rig.lv->first_visible_row() == 95);
+
+    // Default off: growing the last row leaves the first visible row put.
+    rig.model.heights[99] = 60.0f;
+    rig.lv->rows_changed(99, 1);
+    CHECK(rig.sv->max_scroll() == 1940);
+    CHECK(rig.sv->scroll_offset() == 1900);
+    CHECK(rig.lv->first_visible_row() == 95);
+
+    // Stick to bottom while at the bottom.
+    rig.lv->set_stick_to_bottom(true);
+    rig.sv->scroll_to_bottom();
+    CHECK(rig.sv->scroll_offset() == 1940);
+    rig.lv->reset_height_evals();
+    rig.model.heights[99] = 100.0f;
+    rig.lv->rows_changed(99, 1);
+    CHECK(rig.lv->height_evals() == 1);
+    CHECK(rig.sv->max_scroll() == 1980);
+    CHECK(rig.sv->scroll_offset() == 1980);
+
+    // Away from the bottom the first visible row still stays put.
+    rig.sv->set_scroll_offset(400);
+    CHECK(rig.lv->first_visible_row() == 20);
+    rig.model.heights[99] = 150.0f;
+    rig.lv->rows_changed(99, 1);
+    CHECK(rig.sv->scroll_offset() == 400);
+    CHECK(rig.lv->first_visible_row() == 20);
+  }
+}
+
+class RowHookView final : public View {
+ public:
+  std::function<void(const MouseEvent&)> on_event;
+  bool on_mouse(const MouseEvent& e) override {
+    const auto cb = on_event;
+    if (cb) cb(e);
+    return true;
+  }
+};
+
+class RowEventModel final : public ListView::Model {
+ public:
+  std::vector<float> heights;
+  ListView* list = nullptr;
+  bool remove_on_click = false;
+  int handled = 0;
+
+  size_t row_count() const override { return heights.size(); }
+  float row_height(size_t i, float) const override { return heights[i]; }
+  void bind_row(View& row, size_t i) override {
+    auto* hook = static_cast<RowHookView*>(&row);
+    hook->on_event = [this, i](const MouseEvent& e) {
+      if (e.kind != MouseKind::Down) return;
+      if (remove_on_click) {
+        heights.erase(heights.begin() + static_cast<ptrdiff_t>(i));
+        list->rows_removed(i, 1);
+      } else {
+        heights[i] += 10.0f;
+        list->rows_changed(i, 1);
+      }
+      ++handled;
+    };
+  }
+};
+
+void test_list_view_rows_changed_from_row_handler() {
+  RootView root;
+  root.set_size({200, 120});
+  auto* sv = root.add_child(std::make_unique<ScrollView>());
+  sv->set_bounds({0, 0, 200, 120});
+  auto* lv = static_cast<ListView*>(
+      sv->set_contents(std::make_unique<ListView>()));
+  RowEventModel model;
+  model.heights.assign(20, 30.0f);
+  model.list = lv;
+  lv->set_model(&model);
+  lv->set_row_factory([] { return std::make_unique<RowHookView>(); });
+  sv->layout();
+
+  // The row changes its own height from inside its mouse handler.
+  lv->reset_height_evals();
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 75, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 75, MouseButton::Left));
+  CHECK(model.handled == 1);
+  CHECK(lv->height_evals() == 1);
+  CHECK(lv->row_count() == 20);
+  CHECK(lv->row_offset(3) == 100);
+  CHECK(lv->total_height() == 20 * 30.0f + 10.0f);
+
+  // Removing the row from inside its own handler is safe too.
+  model.remove_on_click = true;
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 45, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 45, MouseButton::Left));
+  CHECK(model.handled == 2);
+  CHECK(model.heights.size() == 19);
+  CHECK(lv->row_count() == 19);
+  CHECK(lv->total_height() == 19 * 30.0f + 10.0f);
+}
+
 // --- M8.3: text layout engine ---------------------------------------------
+
+class LazyProbe final : public ListView::Model {
+ public:
+  struct Row {
+    float lines = 0;
+    float extra = 0;
+  };
+  std::vector<Row> rows;
+  bool estimates = true;
+  bool bad_estimates = false;
+  mutable std::vector<size_t> bound;
+
+  float actual_height(size_t i, float width) const {
+    const Row& r = rows[i];
+    const float narrow = width < 260.0f ? 1.0f : 0.0f;
+    return 18.0f + 10.0f * r.lines + narrow * 7.0f * r.extra;
+  }
+  size_t row_count() const override { return rows.size(); }
+  float row_height(size_t i, float width) const override {
+    return actual_height(i, width);
+  }
+  float estimated_row_height(size_t i, float width) const override {
+    if (!estimates)
+      return ListView::Model::estimated_row_height(i, width);
+    if (bad_estimates) {
+      switch ((i * 5 + 1) % 12) {
+        case 0: return 0.0f;
+        case 1: return -40.0f;
+        case 2: return std::numeric_limits<float>::quiet_NaN();
+        case 3: return std::numeric_limits<float>::infinity();
+        case 4: return -std::numeric_limits<float>::infinity();
+        case 5: return 5000.0f;
+        case 6: return 1.0e-6f;
+        case 7: return actual_height(i, width) * 80.0f;
+        case 8: return actual_height(i, width) * 0.05f;
+        case 9: return 1.0f;
+        default: return actual_height(i, width) + 37.0f;
+      }
+    }
+    const Row& r = rows[i];
+    const float narrow = width < 260.0f ? 1.0f : 0.0f;
+    return 16.0f + 6.0f * r.lines + narrow * 10.0f * r.extra +
+           static_cast<float>(i % 3);
+  }
+  void bind_row(View&, size_t i) override { bound.push_back(i); }
+};
+
+struct LazyListRig {
+  RootView root;
+  ScrollView* sv = nullptr;
+  ListView* lv = nullptr;
+  LazyProbe model;
+
+  LazyListRig(size_t count, Size viewport, bool use_estimates = true,
+              bool bad = false) {
+    root.set_size(viewport);
+    sv = root.add_child(std::make_unique<ScrollView>());
+    sv->set_bounds({0, 0, viewport.w, viewport.h});
+    lv = static_cast<ListView*>(
+        sv->set_contents(std::make_unique<ListView>()));
+    model.estimates = use_estimates;
+    model.bad_estimates = bad;
+    model.rows.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      model.rows[i] = {static_cast<float>(i % 5),
+                       static_cast<float>((i * 3) % 3)};
+    }
+    lv->set_row_factory([] { return std::make_unique<ProbeView>(); });
+    lv->reset_height_evals();
+    lv->set_model(&model);
+    sv->layout();
+  }
+};
+
+std::vector<View*> row_views_by_y(ListView* lv) {
+  std::vector<View*> rows;
+  for (const auto& child : lv->children()) rows.push_back(child.get());
+  std::sort(rows.begin(), rows.end(), [](View* a, View* b) {
+    return a->bounds().y < b->bounds().y;
+  });
+  return rows;
+}
+
+void test_list_view_lazy_heights_counters() {
+  const Size viewport{300, 240};
+  for (bool use_estimates : {true, false}) {
+    LazyListRig rig(10000, viewport, use_estimates, false);
+    auto check_evals = [&]() {
+      if (use_estimates) {
+        CHECK(rig.lv->height_evals() > 0);
+        CHECK(rig.lv->height_evals() <= 64);
+        CHECK(rig.lv->measured_rows() <= 64);
+      } else {
+        CHECK(rig.lv->height_evals() == 10000);
+        CHECK(rig.lv->measured_rows() == 10000);
+      }
+    };
+    auto check_visible = [&]() {
+      const auto range = rig.lv->realized_range();
+      const std::vector<View*> views = row_views_by_y(rig.lv);
+      CHECK(!views.empty());
+      if (views.empty()) return;
+      CHECK(views.size() == range.second - range.first + 1);
+      const float width = rig.lv->size().w;
+      for (size_t k = 0; k < views.size(); ++k) {
+        const size_t index = range.first + k;
+        const float actual = rig.model.actual_height(index, width);
+        CHECK(std::fabs(views[k]->bounds().h - actual) < 0.01f);
+        CHECK(std::fabs(views[k]->bounds().y - rig.lv->row_offset(index)) <
+              0.01f);
+        if (k + 1 < views.size()) {
+          CHECK(std::fabs(views[k]->bounds().y + views[k]->bounds().h -
+                          views[k + 1]->bounds().y) < 0.01f);
+        }
+      }
+    };
+
+    check_evals();
+    check_visible();
+
+    rig.lv->reset_height_evals();
+    rig.sv->set_bounds({0, 0, 250, viewport.h});
+    rig.sv->layout();
+    check_evals();
+    check_visible();
+
+    rig.sv->set_scroll_offset(rig.lv->row_offset(5000));
+    rig.sv->layout();
+    const size_t middle = rig.lv->first_visible_row();
+    const float middle_screen =
+        rig.lv->row_offset(middle) - rig.sv->scroll_offset();
+    rig.lv->reset_height_evals();
+    rig.sv->set_bounds({0, 0, 280, viewport.h});
+    rig.sv->layout();
+    check_evals();
+    check_visible();
+    if (use_estimates) {
+      CHECK(std::fabs((rig.lv->row_offset(middle) - rig.sv->scroll_offset()) -
+                      middle_screen) < 0.5f);
+      CHECK(rig.lv->first_visible_row() == middle);
+    }
+
+    rig.lv->set_stick_to_bottom(true);
+    rig.sv->scroll_to_bottom();
+    rig.sv->layout();
+    rig.lv->reset_height_evals();
+    rig.sv->set_bounds({0, 0, 250, viewport.h});
+    rig.sv->layout();
+    check_evals();
+    check_visible();
+    if (use_estimates) {
+      CHECK(std::fabs(rig.sv->scroll_offset() - rig.sv->max_scroll()) < 0.5f);
+      const auto range = rig.lv->realized_range();
+      CHECK(range.second == rig.lv->row_count() - 1);
+      const std::vector<View*> views = row_views_by_y(rig.lv);
+      if (!views.empty()) {
+        const float bottom = rig.lv->bounds().y + views.back()->bounds().y +
+                             views.back()->bounds().h;
+        CHECK(std::fabs(bottom - rig.sv->size().h) < 0.5f);
+      }
+    }
+  }
+}
+
+void test_list_view_lazy_random_against_reference() {
+  const Size viewport{240, 180};
+  uint32_t seed = 0x1A2B3C4Du;
+  auto rnd = [&](uint32_t bound) {
+    seed = seed * 1664525u + 1013904223u;
+    return bound ? seed % bound : 0u;
+  };
+  auto next_row = [&]() {
+    return LazyProbe::Row{static_cast<float>(rnd(5)),
+                          static_cast<float>(rnd(3))};
+  };
+  for (bool stick : {false, true}) {
+    LazyListRig rig(80, viewport, true, true);
+    LazyListRig ref(80, viewport, false, false);
+    rig.lv->set_stick_to_bottom(stick);
+    const size_t counts_init = rig.lv->row_count();
+    CHECK(ref.lv->row_count() == counts_init);
+    for (int step = 0; step < 60; ++step) {
+      struct Anchor {
+        bool valid = false;
+        bool at_bottom = false;
+        size_t row = 0;
+        float screen = 0;
+        float height = 0;
+      };
+      Anchor anchor;
+      if (rig.lv->row_count() > 0) {
+        anchor.valid = true;
+        anchor.at_bottom =
+            stick && rig.sv->scroll_offset() >= rig.sv->max_scroll() - 0.01f;
+        anchor.row = rig.lv->first_visible_row();
+        anchor.screen = rig.lv->row_offset(anchor.row) - rig.sv->scroll_offset();
+        anchor.height = rig.model.actual_height(anchor.row, rig.lv->size().w);
+      }
+      size_t mapped = anchor.row;
+      bool mapped_valid = anchor.valid;
+      const uint32_t op = rnd(7);
+      size_t insert_at = 0, insert_count = 0;
+      if (op == 0) {
+        const size_t count = 1 + rnd(3);
+        for (size_t i = 0; i < count; ++i) {
+          const auto row = next_row();
+          rig.model.rows.push_back(row);
+          ref.model.rows.push_back(row);
+        }
+        rig.lv->rows_appended(count);
+        ref.lv->rows_appended(count);
+      } else if (op == 1) {
+        insert_count = 1 + rnd(2);
+        insert_at = rnd(static_cast<uint32_t>(rig.model.rows.size() + 1));
+        const auto row = next_row();
+        for (size_t i = 0; i < insert_count; ++i) {
+          rig.model.rows.insert(rig.model.rows.begin() + insert_at, row);
+          ref.model.rows.insert(ref.model.rows.begin() + insert_at, row);
+        }
+        rig.lv->rows_inserted(insert_at, insert_count);
+        ref.lv->rows_inserted(insert_at, insert_count);
+        if (anchor.row >= insert_at) mapped += insert_count;
+      } else if (op == 2 && !rig.model.rows.empty()) {
+        const size_t index =
+            rnd(static_cast<uint32_t>(rig.model.rows.size()));
+        const size_t count = std::min<size_t>(
+            1 + rnd(2), rig.model.rows.size() - index);
+        for (size_t i = index; i < index + count; ++i) {
+          const auto row = next_row();
+          rig.model.rows[i] = row;
+          ref.model.rows[i] = row;
+        }
+        rig.lv->rows_changed(index, count);
+        ref.lv->rows_changed(index, count);
+      } else if (op == 3 && rig.model.rows.size() > 40) {
+        const size_t count = std::min<size_t>(
+            1 + rnd(3), rig.model.rows.size() - 30);
+        const size_t index =
+            rnd(static_cast<uint32_t>(rig.model.rows.size() - count + 1));
+        rig.model.rows.erase(rig.model.rows.begin() + index,
+                             rig.model.rows.begin() + index + count);
+        ref.model.rows.erase(ref.model.rows.begin() + index,
+                             ref.model.rows.begin() + index + count);
+        rig.lv->rows_removed(index, count);
+        ref.lv->rows_removed(index, count);
+        if (anchor.row >= index + count)
+          mapped -= count;
+        else if (anchor.row >= index)
+          mapped_valid = false;
+      } else if (op == 4) {
+        const float total = rig.lv->total_height();
+        const uint32_t bound =
+            static_cast<uint32_t>(std::max(1.0f, total));
+        rig.sv->set_scroll_offset(static_cast<float>(rnd(bound)));
+        rig.sv->layout();
+        anchor.valid = false;
+      } else if (op == 5) {
+        const float width = 180.0f + static_cast<float>(rnd(160));
+        rig.sv->set_bounds({0, 0, width, viewport.h});
+        rig.sv->layout();
+        ref.sv->set_bounds({0, 0, width, viewport.h});
+        ref.sv->layout();
+      } else {
+        const size_t changes = 1 + rnd(2);
+        for (size_t k = 0; k < changes && !rig.model.rows.empty(); ++k) {
+          const size_t index =
+              rnd(static_cast<uint32_t>(rig.model.rows.size()));
+          const auto row = next_row();
+          rig.model.rows[index] = row;
+          ref.model.rows[index] = row;
+        }
+        rig.lv->reload();
+        ref.lv->reload();
+      }
+      rig.sv->layout();
+      ref.sv->layout();
+
+      const auto range = rig.lv->realized_range();
+      const std::vector<View*> views = row_views_by_y(rig.lv);
+      CHECK(!views.empty());
+      CHECK(rig.lv->row_count() == rig.model.rows.size());
+      CHECK(ref.lv->row_count() == ref.model.rows.size());
+      if (views.empty()) continue;
+      CHECK(views.size() == range.second - range.first + 1);
+      auto ref_offset = [&](size_t i) {
+        if (i >= ref.lv->row_count()) return ref.lv->total_height();
+        return ref.lv->row_offset(i);
+      };
+      for (size_t k = 0; k < views.size(); ++k) {
+        const size_t index = range.first + k;
+        const float actual = ref_offset(index + 1) - ref_offset(index);
+        CHECK(std::fabs(views[k]->bounds().h - actual) < 0.05f);
+        CHECK(std::fabs(views[k]->bounds().y - rig.lv->row_offset(index)) <
+              0.05f);
+        if (k + 1 < views.size()) {
+          CHECK(std::fabs(views[k]->bounds().y + views[k]->bounds().h -
+                          views[k + 1]->bounds().y) < 0.05f);
+        }
+      }
+      if (op != 4) {
+        if (anchor.at_bottom && stick) {
+          CHECK(std::fabs(rig.sv->scroll_offset() - rig.sv->max_scroll()) <
+                0.5f);
+          CHECK(std::fabs(rig.sv->scroll_offset() + rig.sv->size().h -
+                          rig.lv->total_height()) < 0.5f);
+          CHECK(range.second == rig.lv->row_count() - 1);
+        } else if (mapped_valid && mapped < rig.lv->row_count()) {
+          const float new_height =
+              ref_offset(mapped + 1) - ref_offset(mapped);
+          float expected_screen = anchor.screen;
+          if (anchor.screen < -0.01f && anchor.height > 0.0f &&
+              std::fabs(new_height - anchor.height) > 0.01f) {
+            expected_screen = anchor.screen * (new_height / anchor.height);
+          }
+          const float desired = rig.lv->row_offset(mapped) - expected_screen;
+          if (desired >= -0.5f && desired <= rig.sv->max_scroll() + 0.5f) {
+            const float screen =
+                rig.lv->row_offset(mapped) - rig.sv->scroll_offset();
+            CHECK(std::fabs(screen - expected_screen) < 0.5f);
+          }
+        }
+      }
+    }
+    (void)counts_init;
+  }
+}
+
+void test_list_view_lazy_wheel_walk() {
+  const Size viewport{240, 200};
+  LazyListRig rig(120, viewport, true, false);
+  rig.sv->scroll_to_bottom();
+  rig.sv->layout();
+  const size_t n = rig.lv->row_count();
+  auto active_positions = [&]() {
+    const auto range = rig.lv->realized_range();
+    const std::vector<View*> views = row_views_by_y(rig.lv);
+    std::vector<std::pair<size_t, float>> out;
+    for (size_t k = 0; k < views.size(); ++k) {
+      const size_t index = range.first + k;
+      if (index >= n) continue;
+      const float y = views[k]->point_to_root({0, 0}).y -
+                      rig.sv->point_to_root({0, 0}).y;
+      out.push_back({index, y});
+    }
+    return out;
+  };
+  std::vector<bool> seen(n, false);
+  std::vector<size_t> order;
+  auto record = [&](const std::vector<std::pair<size_t, float>>& visible) {
+    std::vector<size_t> fresh;
+    for (const auto& [row, y] : visible) {
+      (void)y;
+      if (!seen[row]) {
+        seen[row] = true;
+        fresh.push_back(row);
+      }
+    }
+    std::sort(fresh.begin(), fresh.end(), std::greater<size_t>());
+    for (size_t row : fresh) order.push_back(row);
+  };
+  record(active_positions());
+  int steps = 0;
+  while (rig.sv->scroll_offset() > 0.001f && steps < 5000) {
+    const float old_offset = rig.sv->scroll_offset();
+    const float hint = std::max(0.0f, old_offset - 24.0f);
+    const float expected_shift = old_offset - hint;
+    const auto before = active_positions();
+    rig.root.dispatch_mouse(
+        {MouseKind::Wheel, {40, 40}, MouseButton::None, 1});
+    rig.sv->layout();
+    const auto after = active_positions();
+    for (const auto& [row, y_before] : before) {
+      for (const auto& [row_after, y_after] : after) {
+        if (row_after == row) {
+          CHECK(std::fabs((y_after - y_before) - expected_shift) < 0.5f);
+          break;
+        }
+      }
+    }
+    record(after);
+    ++steps;
+  }
+  CHECK(rig.sv->scroll_offset() <= 0.001f);
+  CHECK(order.size() == n);
+  for (size_t k = 0; k < order.size(); ++k)
+    CHECK(order[k] == n - 1 - k);
+}
+
+void test_list_view_lazy_thumb_ends() {
+  const Size viewport{220, 180};
+  LazyListRig rig(150, viewport, true, true);
+  const size_t n = rig.lv->row_count();
+  const Rect track = rig.sv->scrollbar_track_rect();
+  CHECK(track.w > 0);
+  const Rect first_thumb = rig.sv->scrollbar_thumb_rect();
+  CHECK(first_thumb.h > 0);
+  const float x = first_thumb.x + first_thumb.w * 0.5f;
+  const float grab = first_thumb.h * 0.5f;
+
+  rig.root.dispatch_mouse(mouse(MouseKind::Down, x, first_thumb.y + grab,
+                                MouseButton::Left));
+  rig.root.dispatch_mouse(mouse(MouseKind::Move, x,
+                                track.y + track.h + 20.0f + grab,
+                                MouseButton::Left));
+  rig.root.dispatch_mouse(mouse(MouseKind::Up, x,
+                                track.y + track.h + 20.0f + grab,
+                                MouseButton::Left));
+  rig.sv->layout();
+  CHECK(rig.sv->scroll_offset() > 0);
+  CHECK(std::fabs(rig.sv->scroll_offset() - rig.sv->max_scroll()) < 0.5f);
+  {
+    const auto range = rig.lv->realized_range();
+    CHECK(range.second == n - 1);
+    const std::vector<View*> views = row_views_by_y(rig.lv);
+    CHECK(!views.empty());
+    if (!views.empty()) {
+      const float top =
+          rig.lv->bounds().y + views.back()->bounds().y;
+      const float bottom = top + views.back()->bounds().h;
+      CHECK(top >= -0.5f);
+      CHECK(bottom <= rig.sv->size().h + 0.5f);
+    }
+  }
+
+  const Rect thumb_bottom = rig.sv->scrollbar_thumb_rect();
+  const float grab_bottom = thumb_bottom.h * 0.5f;
+  const float x_bottom = thumb_bottom.x + thumb_bottom.w * 0.5f;
+  rig.root.dispatch_mouse(mouse(MouseKind::Down, x_bottom,
+                                thumb_bottom.y + grab_bottom,
+                                MouseButton::Left));
+  rig.root.dispatch_mouse(mouse(MouseKind::Move, x_bottom, track.y - 20.0f,
+                                MouseButton::Left));
+  rig.root.dispatch_mouse(mouse(MouseKind::Up, x_bottom, track.y - 20.0f,
+                                MouseButton::Left));
+  rig.sv->layout();
+  CHECK(rig.sv->scroll_offset() <= 0.001f);
+  {
+    const auto range = rig.lv->realized_range();
+    CHECK(range.first == 0);
+    const std::vector<View*> views = row_views_by_y(rig.lv);
+    CHECK(!views.empty());
+    if (!views.empty()) {
+      const float top = rig.lv->bounds().y + views.front()->bounds().y;
+      const float bottom = top + views.front()->bounds().h;
+      CHECK(std::fabs(top) < 0.5f);
+      CHECK(bottom <= rig.sv->size().h + 0.5f);
+    }
+  }
+}
+
+void test_list_view_lazy_scroll_to_row() {
+  const Size viewport{260, 180};
+  LazyListRig rig(300, viewport, true, false);
+  for (size_t target : {size_t{0}, size_t{1}, size_t{37}, size_t{150},
+                        size_t{220}}) {
+    rig.sv->set_scroll_offset(rig.lv->row_offset(target));
+    rig.sv->layout();
+    CHECK(rig.lv->first_visible_row() == target);
+    const auto range = rig.lv->realized_range();
+    CHECK(range.first == target);
+    const std::vector<View*> views = row_views_by_y(rig.lv);
+    if (!views.empty()) {
+      const float top = rig.lv->bounds().y + views.front()->bounds().y;
+      CHECK(std::fabs(top) < 0.5f);
+    }
+  }
+  rig.sv->scroll_to_bottom();
+  rig.sv->layout();
+  const auto range = rig.lv->realized_range();
+  CHECK(range.second == rig.lv->row_count() - 1);
+  const std::vector<View*> views = row_views_by_y(rig.lv);
+  if (!views.empty()) {
+    const float top = rig.lv->bounds().y + views.back()->bounds().y;
+    CHECK(top >= -0.5f);
+    CHECK(top + views.back()->bounds().h <= rig.sv->size().h + 0.5f);
+  }
+}
+
+class HeightModel final : public ListView::Model {
+ public:
+  std::vector<float> real;
+  float estimate = 20.0f;
+  float factor = 0.0f;
+  bool narrow_grows = false;
+
+  size_t row_count() const override { return real.size(); }
+  float row_height(size_t i, float w) const override {
+    return narrow_grows ? real[i] * 300.0f / w : real[i];
+  }
+  float estimated_row_height(size_t i, float w) const override {
+    return factor > 0.0f ? row_height(i, w) * factor : estimate;
+  }
+  void bind_row(View&, size_t) override {}
+};
+
+struct HeightRig {
+  RootView root;
+  HeightModel model;
+  ScrollView* sv = nullptr;
+  ListView* lv = nullptr;
+
+  HeightRig(std::vector<float> heights, float estimate, float factor, float h,
+            bool narrow_grows = false, float width = 300.0f) {
+    model.real = std::move(heights);
+    model.estimate = estimate;
+    model.factor = factor;
+    model.narrow_grows = narrow_grows;
+    root.set_size({width, h});
+    sv = root.add_child(std::make_unique<ScrollView>());
+    sv->set_bounds({0, 0, width, h});
+    lv = static_cast<ListView*>(
+        sv->set_contents(std::make_unique<ListView>()));
+    lv->set_row_factory([] { return std::make_unique<ProbeView>(); });
+    lv->set_model(&model);
+    sv->layout();
+  }
+
+  std::map<size_t, float> rows() const {
+    std::vector<const View*> views;
+    for (const auto& child : lv->children()) views.push_back(child.get());
+    std::sort(views.begin(), views.end(), [](const View* a, const View* b) {
+      return a->bounds().y < b->bounds().y;
+    });
+    std::map<size_t, float> out;
+    size_t index = lv->realized_range().first;
+    for (const View* row : views)
+      out[index++] = row->bounds().y + lv->bounds().y;
+    return out;
+  }
+
+  void wheel(float delta) {
+    root.dispatch_mouse(
+        {MouseKind::Wheel, {10, 10}, MouseButton::None, delta});
+  }
+};
+
+void test_list_view_lazy_wheel_walk_both_ways() {
+  std::mt19937 rng(4);
+  auto make_heights = [&](size_t n, float lo, float hi) {
+    std::uniform_real_distribution<float> d(lo, hi);
+    std::vector<float> out(n);
+    for (float& h : out) h = std::round(d(rng));
+    return out;
+  };
+  struct Kind {
+    const char* name;
+    float lo, hi, estimate, factor;
+  };
+  const Kind kinds[] = {{"estimate too small", 100, 600, 20, 0},
+                        {"estimate 60 percent", 20, 600, 0, 0.6f},
+                        {"estimate 90 percent", 20, 600, 0, 0.9f},
+                        {"estimate too large", 20, 60, 300, 0},
+                        {"estimate 150 percent", 20, 600, 0, 1.5f}};
+  for (const Kind& kind : kinds) {
+    for (bool down : {true, false}) {
+      int jumps = 0, unseen = 0, not_at_end = 0;
+      for (int seed = 0; seed < 6; ++seed) {
+        const size_t n = 5 + rng() % 25;
+        HeightRig rig(make_heights(n, kind.lo, kind.hi), kind.estimate,
+                      kind.factor, 400.0f);
+        if (!down) {
+          rig.sv->scroll_to_bottom();
+          rig.sv->layout();
+        }
+        std::vector<float> seen_to(n, 0.0f);
+        std::vector<float> seen_from = rig.model.real;
+        auto note = [&] {
+          for (const auto& [i, y] : rig.rows()) {
+            seen_from[i] =
+                std::min(seen_from[i], std::max(0.0f, -y));
+            seen_to[i] =
+                std::max(seen_to[i], std::min(rig.model.real[i], 400.0f - y));
+          }
+        };
+        note();
+        int idle = 0;
+        for (int step = 0; step < 4000 && idle < 2; ++step) {
+          const auto before = rig.rows();
+          rig.wheel(down ? -1.0f : 1.0f);
+          const auto after = rig.rows();
+          note();
+          bool shared = false;
+          float moved = 0.0f;
+          for (const auto& [i, y] : before) {
+            const auto it = after.find(i);
+            if (it == after.end()) continue;
+            shared = true;
+            moved = it->second - y;
+            break;
+          }
+          if (!shared || std::fabs(moved) > 60.5f) ++jumps;
+          if (shared && std::fabs(moved) > 0.02f)
+            idle = 0;
+          else
+            ++idle;
+        }
+        for (size_t i = 0; i < n; ++i) {
+          if (seen_from[i] > 0.5f || seen_to[i] < rig.model.real[i] - 0.5f)
+            ++unseen;
+        }
+        const auto last = rig.rows();
+        const bool at_end = down ? last.count(n - 1) != 0
+                                 : last.count(0) != 0;
+        if (!at_end) ++not_at_end;
+      }
+      (void)kind.name;
+      CHECK(jumps == 0);
+      CHECK(unseen == 0);
+      CHECK(not_at_end == 0);
+    }
+  }
+}
+
+void test_list_view_lazy_tall_anchor_fraction() {
+  std::vector<float> heights(60, 60.0f);
+  heights[0] = 400.0f;
+  {
+    HeightRig rig(heights, 20.0f, 0.0f, 400.0f, true);
+    rig.sv->set_scroll_offset(250.0f);
+    rig.sv->layout();
+    CHECK(rig.lv->first_visible_row() == 0);
+    const float old_h = rig.model.row_height(0, rig.lv->size().w);
+    const float old_screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
+    CHECK(old_screen < -0.5f);
+    rig.model.real[0] = 400.0f;
+    rig.sv->set_bounds({0, 0, 900.0f, 400.0f});
+    rig.sv->layout();
+    const float new_h = rig.model.row_height(0, rig.lv->size().w);
+    CHECK(new_h < old_h);
+    CHECK(rig.lv->first_visible_row() == 0);
+    const float screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
+    CHECK(std::fabs(screen - old_screen * (new_h / old_h)) < 0.5f);
+  }
+  {
+    HeightRig rig(heights, 20.0f, 0.0f, 400.0f, true);
+    rig.sv->set_scroll_offset(250.0f);
+    rig.sv->layout();
+    const float old_h = rig.model.row_height(0, rig.lv->size().w);
+    const float old_screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
+    rig.model.real[0] = 150.0f;
+    rig.lv->rows_changed(0, 1);
+    rig.sv->layout();
+    const float new_h = rig.model.row_height(0, rig.lv->size().w);
+    CHECK(rig.lv->first_visible_row() == 0);
+    const float screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
+    CHECK(std::fabs(screen - old_screen * (new_h / old_h)) < 0.5f);
+  }
+  {
+    HeightRig rig(heights, 20.0f, 0.0f, 400.0f, true);
+    rig.sv->set_scroll_offset(250.0f);
+    rig.sv->layout();
+    const float old_h = rig.model.row_height(0, rig.lv->size().w);
+    const float old_screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
+    rig.model.real[0] = 150.0f;
+    rig.lv->reload();
+    rig.sv->layout();
+    const float new_h = rig.model.row_height(0, rig.lv->size().w);
+    CHECK(rig.lv->first_visible_row() == 0);
+    const float screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
+    CHECK(std::fabs(screen - old_screen * (new_h / old_h)) < 0.5f);
+  }
+}
+
+void test_list_view_lazy_offset_writes() {
+  LazyListRig rig(10000, {300, 400}, true, false);
+  rig.lv->set_stick_to_bottom(true);
+  rig.sv->scroll_to_bottom();
+  rig.sv->layout();
+
+  rig.lv->reset_offset_writes();
+  rig.sv->layout();
+  CHECK(rig.lv->offset_writes() == 0);
+
+  rig.lv->reset_offset_writes();
+  rig.model.rows.back().lines += 0.5f;
+  rig.lv->rows_changed(rig.lv->row_count() - 1, 1);
+  CHECK(rig.lv->offset_writes() > 0);
+  CHECK(rig.lv->offset_writes() <= 4);
+
+  rig.lv->reset_offset_writes();
+  rig.root.dispatch_mouse(
+      {MouseKind::Wheel, {10, 10}, MouseButton::None, 1.0f});
+  rig.sv->layout();
+  CHECK(rig.lv->offset_writes() <= 64);
+}
+
+void test_list_view_lazy_scroll_callback_budget() {
+  LazyListRig rig(500, {260, 180}, true, true);
+  int scrolled = 0;
+  rig.sv->set_on_scrolled([&](float) { ++scrolled; });
+
+  scrolled = 0;
+  rig.sv->set_bounds({0, 0, 240, 180});
+  rig.sv->layout();
+  CHECK(scrolled <= 1);
+
+  rig.sv->set_scroll_offset(rig.lv->row_offset(250));
+  rig.sv->layout();
+  scrolled = 0;
+  rig.sv->set_bounds({0, 0, 220, 180});
+  rig.sv->layout();
+  CHECK(scrolled <= 1);
+
+  rig.lv->set_stick_to_bottom(true);
+  rig.sv->scroll_to_bottom();
+  rig.sv->layout();
+  scrolled = 0;
+  rig.model.rows.push_back({3.0f, 2.0f});
+  rig.lv->rows_appended(1);
+  CHECK(scrolled <= 1);
+  CHECK(std::fabs(rig.sv->scroll_offset() + rig.sv->size().h -
+                  rig.lv->total_height()) < 0.5f);
+}
+
+class WidthProbeModel final : public ListView::Model {
+ public:
+  bool estimates = false;
+  float strip_height = 10.0f;
+  float full_height = 20.0f;
+  float threshold = 190.0f;
+  size_t rows = 4;
+
+  size_t row_count() const override { return rows; }
+  float row_height(size_t, float width) const override {
+    return width < threshold ? strip_height : full_height;
+  }
+  float estimated_row_height(size_t i, float width) const override {
+    return estimates ? row_height(i, width) : ListView::Model::kNoEstimate;
+  }
+  void bind_row(View&, size_t) override {}
+};
+
+struct WidthListRig {
+  RootView root;
+  ScrollView* sv = nullptr;
+  ListView* lv = nullptr;
+  WidthProbeModel model;
+
+  WidthListRig(bool estimates, float strip_h, float full_h, size_t rows,
+               Size viewport) {
+    model.estimates = estimates;
+    model.strip_height = strip_h;
+    model.full_height = full_h;
+    model.rows = rows;
+    root.set_size(viewport);
+    sv = root.add_child(std::make_unique<ScrollView>());
+    sv->set_bounds({0, 0, viewport.w, viewport.h});
+    lv = static_cast<ListView*>(
+        sv->set_contents(std::make_unique<ListView>()));
+    lv->set_row_factory([] { return std::make_unique<ProbeView>(); });
+    lv->set_model(&model);
+    sv->layout();
+  }
+};
+
+void test_scroll_view_content_width_settles() {
+  for (bool estimates : {false, true}) {
+    // Fits at both the probed strip width and the real full width.
+    {
+      WidthListRig rig(estimates, 10.0f, 20.0f, 4, {200.0f, 100.0f});
+      rig.lv->reset_height_evals();
+      rig.lv->reset_offset_writes();
+      rig.sv->layout();
+      CHECK(rig.lv->size().w == 200.0f);
+      CHECK(rig.lv->total_height() == 80.0f);
+      CHECK(rig.lv->row_offset(1) == 20.0f);
+      const auto range = rig.lv->realized_range();
+      for (const auto& child : rig.lv->children()) {
+        CHECK(child->bounds().w == 200.0f);
+        CHECK(child->bounds().h == 20.0f);
+      }
+      CHECK(range.second >= 3);
+
+      rig.lv->reset_height_evals();
+      rig.lv->reset_offset_writes();
+      rig.sv->set_bounds({0, 0, 200.0f, 120.0f});
+      rig.sv->layout();
+      CHECK(rig.lv->height_evals() == 0);
+      CHECK(rig.lv->offset_writes() == 0);
+      CHECK(rig.lv->size().w == 200.0f);
+      CHECK(rig.lv->total_height() == 80.0f);
+      for (const auto& child : rig.lv->children()) {
+        CHECK(child->bounds().w == 200.0f);
+        CHECK(child->bounds().h == 20.0f);
+      }
+    }
+    // Overflows at the strip width: stays there, laid out at the width it
+    // really has, even though the full width would fit.
+    {
+      WidthListRig rig(estimates, 30.0f, 15.0f, 5, {200.0f, 100.0f});
+      for (int pass = 0; pass < 2; ++pass) {
+        rig.sv->layout();
+        CHECK(rig.lv->size().w == 186.0f);
+        CHECK(rig.lv->total_height() == 150.0f);
+        for (const auto& child : rig.lv->children()) {
+          CHECK(child->bounds().w == 186.0f);
+          CHECK(child->bounds().h == 30.0f);
+        }
+      }
+      rig.lv->reset_height_evals();
+      rig.sv->layout();
+      CHECK(rig.lv->height_evals() == 0);
+    }
+    // Fits only at the strip width; does not fit at the full width.
+    {
+      WidthListRig rig(estimates, 20.0f, 40.0f, 4, {200.0f, 100.0f});
+      for (int pass = 0; pass < 2; ++pass) {
+        rig.sv->layout();
+        CHECK(rig.lv->size().w == 186.0f);
+        CHECK(rig.lv->total_height() == 80.0f);
+        for (const auto& child : rig.lv->children()) {
+          CHECK(child->bounds().w == 186.0f);
+          CHECK(child->bounds().h == 20.0f);
+        }
+      }
+    }
+  }
+}
+
+void test_listview_viewport_height_changes() {
+  const Size initial{300.0f, 300.0f};
+  for (bool estimates : {false, true}) {
+    LazyListRig rig(1000, initial, estimates, false);
+    rig.lv->set_stick_to_bottom(true);
+    rig.sv->scroll_to_bottom();
+    rig.sv->layout();
+    CHECK(std::fabs(rig.sv->scroll_offset() - rig.sv->max_scroll()) < 0.5f);
+    const size_t measured = rig.lv->measured_rows();
+
+    rig.lv->reset_height_evals();
+    rig.lv->reset_offset_writes();
+    rig.sv->set_bounds({0, 0, initial.w, 200.0f});
+    rig.sv->layout();
+    CHECK(std::fabs(rig.sv->scroll_offset() - rig.sv->max_scroll()) < 0.5f);
+    CHECK(rig.lv->height_evals() == 0);
+    CHECK(rig.lv->offset_writes() == 0);
+    CHECK(rig.lv->measured_rows() == measured);
+
+    rig.lv->reset_height_evals();
+    rig.lv->reset_offset_writes();
+    rig.sv->set_bounds({0, 0, initial.w, initial.h});
+    rig.sv->layout();
+    CHECK(std::fabs(rig.sv->scroll_offset() - rig.sv->max_scroll()) < 0.5f);
+    CHECK(rig.lv->height_evals() == 0);
+    CHECK(rig.lv->offset_writes() == 0);
+    CHECK(rig.lv->measured_rows() == measured);
+
+    rig.lv->set_stick_to_bottom(false);
+    rig.sv->set_scroll_offset(rig.lv->row_offset(500));
+    rig.sv->layout();
+    const size_t anchor = rig.lv->first_visible_row();
+    const float screen =
+        rig.lv->row_offset(anchor) - rig.sv->scroll_offset();
+    rig.lv->reset_height_evals();
+    rig.lv->reset_offset_writes();
+    rig.sv->set_bounds({0, 0, initial.w, 200.0f});
+    rig.sv->layout();
+    CHECK(rig.lv->first_visible_row() == anchor);
+    CHECK(std::fabs((rig.lv->row_offset(anchor) - rig.sv->scroll_offset()) -
+                    screen) < 0.5f);
+    CHECK(rig.lv->height_evals() == 0);
+    CHECK(rig.lv->offset_writes() == 0);
+  }
+}
+
+class ViewportResizeModel final : public ListView::Model {
+ public:
+  bool estimates = false;
+  std::vector<float> base;
+
+  size_t row_count() const override { return base.size(); }
+  float row_height(size_t i, float width) const override {
+    return base[i] * 300.0f / width;
+  }
+  float estimated_row_height(size_t i, float width) const override {
+    return estimates ? row_height(i, width) : ListView::Model::kNoEstimate;
+  }
+  void bind_row(View&, size_t) override {}
+};
+
+struct ViewportResizeRig {
+  RootView root;
+  ScrollView* sv = nullptr;
+  ListView* lv = nullptr;
+  ViewportResizeModel model;
+
+  ViewportResizeRig(bool use_estimates, Size viewport) {
+    model.estimates = use_estimates;
+    model.base.assign(16, 25.0f);
+    root.set_size(viewport);
+    sv = root.add_child(std::make_unique<ScrollView>());
+    sv->set_bounds({0, 0, viewport.w, viewport.h});
+    lv = static_cast<ListView*>(
+        sv->set_contents(std::make_unique<ListView>()));
+    lv->set_row_factory([] { return std::make_unique<ProbeView>(); });
+    lv->set_model(&model);
+    sv->layout();
+  }
+};
+
+void test_list_view_combined_viewport_resize() {
+  enum class State { Bottom, Middle, Top };
+  struct Case {
+    float w, h;
+    bool wider, taller;
+  };
+  const Case cases[] = {
+      {400.0f, 320.0f, true, true},
+      {400.0f, 180.0f, true, false},
+      {200.0f, 320.0f, false, true},
+      {200.0f, 180.0f, false, false},
+  };
+  const State states[] = {State::Bottom, State::Middle, State::Top};
+  const Size initial{300.0f, 240.0f};
+  for (bool estimates : {false, true}) {
+    for (const State state : states) {
+      for (const Case& c : cases) {
+        ViewportResizeRig rig(estimates, initial);
+        rig.lv->set_stick_to_bottom(state == State::Bottom);
+        if (state == State::Bottom) {
+          rig.sv->scroll_to_bottom();
+          rig.sv->layout();
+        } else if (state == State::Middle) {
+          rig.sv->set_scroll_offset(rig.lv->row_offset(4));
+          rig.sv->layout();
+          CHECK(rig.lv->first_visible_row() == 4);
+        } else {
+          rig.sv->set_scroll_offset(0.0f);
+          rig.sv->layout();
+        }
+
+        rig.sv->set_bounds({0, 0, c.w, c.h});
+        const float maximum = rig.sv->max_scroll();
+        if (state == State::Bottom) {
+          CHECK(std::fabs(rig.sv->scroll_offset() - maximum) < 0.5f);
+          if (maximum > 0.5f) {
+            const auto range = rig.lv->realized_range();
+            CHECK(range.second == rig.lv->row_count() - 1);
+          }
+        } else if (state == State::Middle) {
+          if (maximum <= 0.0f) {
+            CHECK(rig.sv->scroll_offset() <= 0.001f);
+          } else {
+            CHECK(rig.lv->first_visible_row() == 4);
+            const float screen =
+                rig.lv->row_offset(4) - rig.sv->scroll_offset();
+            CHECK(std::fabs(screen) < 0.5f);
+          }
+        } else {
+          CHECK(rig.sv->scroll_offset() <= 0.001f);
+          CHECK(rig.lv->first_visible_row() == 0);
+        }
+
+        const float offset = rig.sv->scroll_offset();
+        const size_t row = rig.lv->first_visible_row();
+        const float total = rig.lv->total_height();
+        const auto range = rig.lv->realized_range();
+        rig.lv->reset_height_evals();
+        rig.lv->reset_offset_writes();
+        rig.sv->layout();
+        CHECK(std::fabs(rig.sv->scroll_offset() - offset) < 0.01f);
+        CHECK(rig.lv->first_visible_row() == row);
+        CHECK(std::fabs(rig.lv->total_height() - total) < 0.01f);
+        CHECK(rig.lv->realized_range() == range);
+        CHECK(rig.lv->height_evals() == 0);
+        CHECK(rig.lv->offset_writes() == 0);
+        (void)c.wider;
+        (void)c.taller;
+      }
+    }
+  }
+}
+
+void test_list_view_viewport_crosses_fit() {
+  const Size fit{300.0f, 480.0f};
+  const Size overflow{300.0f, 160.0f};
+  for (bool estimates : {false, true}) {
+    // Content fits, then stops fitting while pinned at the bottom.
+    {
+      ViewportResizeRig rig(estimates, fit);
+      rig.lv->set_stick_to_bottom(true);
+      rig.sv->scroll_to_bottom();
+      rig.sv->layout();
+      CHECK(rig.sv->max_scroll() <= 0.0f);
+      CHECK(rig.sv->scroll_offset() <= 0.001f);
+
+      rig.sv->set_bounds({0, 0, overflow.w, overflow.h});
+      const float maximum = rig.sv->max_scroll();
+      CHECK(maximum > 0.5f);
+      CHECK(std::fabs(rig.sv->scroll_offset() - maximum) < 0.5f);
+      const auto range = rig.lv->realized_range();
+      CHECK(range.second == rig.lv->row_count() - 1);
+
+      const float offset = rig.sv->scroll_offset();
+      rig.lv->reset_height_evals();
+      rig.lv->reset_offset_writes();
+      rig.sv->layout();
+      CHECK(std::fabs(rig.sv->scroll_offset() - offset) < 0.01f);
+      CHECK(rig.lv->height_evals() == 0);
+      CHECK(rig.lv->offset_writes() == 0);
+    }
+    // Content fits, then stops fitting while not pinned: stays at the top.
+    {
+      ViewportResizeRig rig(estimates, fit);
+      rig.sv->set_scroll_offset(0.0f);
+      rig.sv->layout();
+      rig.sv->set_bounds({0, 0, overflow.w, overflow.h});
+      CHECK(rig.sv->max_scroll() > 0.5f);
+      CHECK(rig.sv->scroll_offset() <= 0.001f);
+      CHECK(rig.lv->first_visible_row() == 0);
+    }
+    // Content overflows, then fits: every state settles at the top.
+    for (bool stick : {false, true}) {
+      ViewportResizeRig rig(estimates, overflow);
+      rig.lv->set_stick_to_bottom(stick);
+      rig.sv->scroll_to_bottom();
+      rig.sv->layout();
+      rig.sv->set_bounds({0, 0, 400.0f, 320.0f});
+      CHECK(rig.sv->max_scroll() <= 0.0f);
+      CHECK(rig.sv->scroll_offset() <= 0.001f);
+      CHECK(rig.lv->first_visible_row() == 0);
+    }
+  }
+}
+
+void test_list_view_height_query_keeps_scroll_and_anchor() {
+  const Size viewport{300.0f, 240.0f};
+  for (bool estimates : {false, true}) {
+    ViewportResizeRig rig(estimates, viewport);
+    rig.lv->set_stick_to_bottom(true);
+    rig.sv->scroll_to_bottom();
+    rig.sv->layout();
+    const float offset = rig.sv->scroll_offset();
+    const size_t row = rig.lv->first_visible_row();
+
+    rig.lv->reset_height_evals();
+    rig.lv->reset_offset_writes();
+    CHECK(rig.lv->preferred_height_for_width(rig.lv->size().w) > 0.0f);
+    CHECK(std::fabs(rig.sv->scroll_offset() - offset) < 0.01f);
+    CHECK(rig.lv->first_visible_row() == row);
+    CHECK(rig.lv->height_evals() == 0);
+    CHECK(rig.lv->offset_writes() == 0);
+
+    rig.lv->reset_height_evals();
+    rig.lv->reset_offset_writes();
+    CHECK(rig.lv->preferred_height_for_width(236.0f) > 0.0f);
+    CHECK(std::fabs(rig.sv->scroll_offset() - offset) < 0.01f);
+    CHECK(rig.lv->first_visible_row() == row);
+    if (estimates) {
+      CHECK(rig.lv->height_evals() == 0);
+      CHECK(rig.lv->offset_writes() == 0);
+    }
+
+    rig.sv->layout();
+    CHECK(std::fabs(rig.sv->scroll_offset() - rig.sv->max_scroll()) < 0.5f);
+  }
+}
 
 void test_text_layout_wrap() {
   text::Layout lay;
@@ -1653,6 +4730,61 @@ void test_text_layout_styles() {
   CHECK(lay.text() == "aaaabbbbcccc");
 }
 
+void test_font_italic_styles() {
+  const char* sample = "Kumiko italic 123";
+  for (int mask = 0; mask < 8; ++mask) {
+    const FontSpec font{13.0f, (mask & 1) != 0, (mask & 2) != 0,
+                        (mask & 4) != 0};
+    CHECK(measure_ui_text(sample, font) > 0.0f);
+    CHECK(ui_line_height(font) > 0.0f);
+    text::Layout lay;
+    lay.set_base_style(font, colors::kBlack);
+    lay.set_runs({{sample, {font, colors::kBlack, false, {}}}});
+    lay.layout(10000);
+    CHECK(lay.fragments().size() == 1);
+    if (!lay.fragments().empty()) {
+      const FontSpec& got = lay.fragments()[0].font;
+      CHECK(got.bold == font.bold);
+      CHECK(got.monospace == font.monospace);
+      CHECK(got.italic == font.italic);
+    }
+  }
+
+  // Runs that differ only in italic stay separate; equal italic runs merge.
+  text::Layout lay;
+  const FontSpec up{13}, italic{13, false, false, true};
+  const FontSpec bold_up{13, true}, bold_italic{13, true, false, true};
+  lay.set_runs({
+      {"a", {up, colors::kBlack, false, {}}},
+      {"b", {italic, colors::kBlack, false, {}}},
+      {"c", {bold_up, colors::kBlack, false, {}}},
+      {"d", {bold_italic, colors::kBlack, false, {}}},
+  });
+  lay.layout(10000);
+  CHECK(lay.fragments().size() == 4);
+  if (lay.fragments().size() == 4) {
+    CHECK(!lay.fragments()[0].font.italic);
+    CHECK(lay.fragments()[1].font.italic);
+    CHECK(!lay.fragments()[2].font.italic &&
+          lay.fragments()[2].font.bold);
+    CHECK(lay.fragments()[3].font.italic &&
+          lay.fragments()[3].font.bold);
+  }
+  const FontSpec mono_italic{13, false, true, true};
+  lay.set_runs({
+      {"ab", {italic, colors::kBlack, false, {}}},
+      {"cd", {italic, colors::kBlack, false, {}}},
+  });
+  lay.layout(10000);
+  CHECK(lay.fragments().size() == 1);
+  lay.set_runs({
+      {"ab", {italic, colors::kBlack, false, {}}},
+      {"cd", {mono_italic, colors::kBlack, false, {}}},
+  });
+  lay.layout(10000);
+  CHECK(lay.fragments().size() == 2);
+}
+
 void test_text_layout_caret() {
   text::Layout lay;
   const FontSpec mono{13, false, true};
@@ -1667,6 +4799,31 @@ void test_text_layout_caret() {
   // Past the last line and past the text: clamped to the text end.
   CHECK(lay.caret_pos_for({10000, 9999}) == 11);
   (void)lh;
+}
+
+void test_text_layout_line_breaks() {
+  text::Layout lay;
+  const FontSpec mono{13, false, true};
+  struct Case {
+    const char* text;
+    std::vector<uint32_t> clusters;
+  };
+  const std::vector<Case> cases = {
+      {"one\ntwo", {1, 1, 1, 1, 1, 1, 1}},
+      {"one\r\ntwo", {1, 1, 1, 2, 1, 1, 1}},
+      {"one\rtwo", {1, 1, 1, 1, 1, 1, 1}}};
+  for (const Case& tc : cases) {
+    CHECK((text::utf8::cluster_lengths(tc.text) == tc.clusters));
+    lay.set_runs({{tc.text, {mono, colors::kBlack, false, {}}}});
+    lay.layout(10000);
+    CHECK(lay.lines().size() == 2);
+    CHECK(lay.fragments().size() == 2);
+    if (lay.fragments().size() == 2) {
+      CHECK(lay.fragments()[0].text == "one");
+      CHECK(lay.fragments()[1].text == "two");
+    }
+    CHECK(lay.text_range(0, lay.glyph_count()) == tc.text);
+  }
 }
 
 void test_text_layout_emoji_clusters() {
@@ -1871,6 +5028,211 @@ void test_code_view() {
   for (const std::string& t : canvas3.texts)
     if (t == "1") ++one_count;
   CHECK(one_count == 1);
+}
+
+bool has_color(const std::vector<Color>& colors, Color color) {
+  return std::find(colors.begin(), colors.end(), color) != colors.end();
+}
+
+bool same_theme(const ThemeColors& a, const ThemeColors& b) {
+  return a.chrome == b.chrome && a.panel == b.panel &&
+         a.field_bg == b.field_bg && a.text == b.text &&
+         a.text_disabled == b.text_disabled &&
+         a.selection == b.selection && a.button == b.button &&
+         a.bevel_light == b.bevel_light && a.bevel_shadow == b.bevel_shadow &&
+         a.control_border == b.control_border && a.danger == b.danger;
+}
+
+void test_theme_scope() {
+  Theme::clear_override();
+  const ThemeColors native = Theme::colors();
+  ThemeColors first = classic_modern_theme();
+  first.chrome = Color::rgb(1, 2, 3);
+  first.panel = Color::rgb(4, 5, 6);
+  first.selection = Color::rgba(7, 8, 9, 40);
+  first.danger = Color::rgb(10, 11, 12);
+  ThemeColors second = classic_modern_theme();
+  second.chrome = Color::rgb(21, 22, 23);
+  second.panel = Color::rgb(24, 25, 26);
+  second.selection = Color::rgba(27, 28, 29, 50);
+  second.danger = Color::rgb(30, 31, 32);
+
+  {
+    Theme::Scope outer(first);
+    CHECK(same_theme(Theme::colors(), first));
+    {
+      Theme::Scope inner(second);
+      CHECK(same_theme(Theme::colors(), second));
+    }
+    CHECK(same_theme(Theme::colors(), first));
+    auto early_return = [&]() {
+      Theme::Scope scope(second);
+      return;
+    };
+    early_return();
+    CHECK(same_theme(Theme::colors(), first));
+    bool caught = false;
+    try {
+      Theme::Scope scope(second);
+      throw 7;
+    } catch (int value) {
+      caught = value == 7;
+    }
+    CHECK(caught);
+    CHECK(same_theme(Theme::colors(), first));
+  }
+  CHECK(same_theme(Theme::colors(), native));
+
+  Theme::set_override(first);
+  {
+    Theme::Scope scope(second);
+    CHECK(same_theme(Theme::colors(), second));
+  }
+  CHECK(same_theme(Theme::colors(), first));
+  Theme::clear_override();
+  CHECK(same_theme(Theme::colors(), native));
+}
+
+void test_code_view_widget_colors() {
+  Theme::set_override(classic_modern_theme());
+  const ThemeColors tc = Theme::colors();
+  RootView root;
+  root.set_size({400, 140});
+  auto* dark = root.add_child(std::make_unique<CodeView>());
+  dark->set_bounds({0, 0, 180, 120});
+  auto* light = root.add_child(std::make_unique<CodeView>());
+  light->set_bounds({200, 0, 180, 120});
+  const FontSpec mono{13, false, true};
+  dark->set_base_style(mono, colors::kWhite);
+  dark->set_plain_text("alpha\nbeta");
+  dark->select_all();
+  light->set_base_style(mono, colors::kBlack);
+  light->set_plain_text("alpha\nbeta");
+  light->select_all();
+
+  const Color surface = Color::rgb(8, 10, 14);
+  const Color selection = Color::rgb(120, 40, 180);
+  const Color gutter = Color::rgb(18, 28, 38);
+  const Color gutter_text = Color::rgb(140, 190, 240);
+  const Color gutter_sep = Color::rgb(70, 80, 90);
+  dark->set_background(surface);
+  dark->set_selection_color(selection);
+  dark->set_gutter_color(gutter);
+  dark->set_gutter_text_color(gutter_text);
+  dark->set_gutter_separator_color(gutter_sep);
+
+  NullCanvas dark_canvas;
+  dark->paint_tree(dark_canvas);
+  CHECK(has_color(dark_canvas.fill_colors, surface));
+  CHECK(has_color(dark_canvas.fill_colors, selection));
+  CHECK(has_color(dark_canvas.fill_colors, gutter));
+  CHECK(has_color(dark_canvas.text_colors, gutter_text));
+  CHECK(has_color(dark_canvas.line_colors, gutter_sep));
+  CHECK(!has_color(dark_canvas.fill_colors, tc.selection));
+  CHECK(!has_color(dark_canvas.text_colors, tc.text_disabled));
+  CHECK(has_color(dark_canvas.text_colors, colors::kWhite));
+
+  NullCanvas light_canvas;
+  light->paint_tree(light_canvas);
+  CHECK(has_color(light_canvas.fill_colors, tc.field_bg));
+  CHECK(has_color(light_canvas.fill_colors,
+                  mix(tc.field_bg, tc.panel, 0.55f)));
+  CHECK(has_color(light_canvas.fill_colors, tc.selection));
+  CHECK(has_color(light_canvas.text_colors, tc.text_disabled));
+  CHECK(has_color(light_canvas.line_colors, tc.bevel_shadow));
+  CHECK(!has_color(light_canvas.fill_colors, surface));
+  CHECK(!has_color(light_canvas.fill_colors, selection));
+  CHECK(same_theme(Theme::colors(), tc));
+  Theme::clear_override();
+}
+
+void test_scroll_view_scrollbar_colors() {
+  Theme::set_override(classic_modern_theme());
+  const ThemeColors tc = Theme::colors();
+  RootView root;
+  root.set_size({300, 120});
+  auto* custom = root.add_child(std::make_unique<ScrollView>());
+  custom->set_bounds({0, 0, 150, 120});
+  custom->set_contents(std::make_unique<TallView>(600));
+  auto* plain = root.add_child(std::make_unique<ScrollView>());
+  plain->set_bounds({160, 0, 140, 120});
+  plain->set_contents(std::make_unique<TallView>(600));
+
+  const Color background = Color::rgb(8, 10, 12);
+  const Color track = Color::rgb(22, 28, 34);
+  const Color track_edge = Color::rgb(45, 52, 60);
+  const Color thumb = Color::rgb(110, 150, 190);
+  custom->set_background(background);
+  custom->set_scrollbar_track_color(track);
+  custom->set_scrollbar_track_edge_color(track_edge);
+  custom->set_scrollbar_thumb_color(thumb);
+
+  NullCanvas custom_canvas;
+  custom->paint_tree(custom_canvas);
+  CHECK(has_color(custom_canvas.fill_colors, background));
+  CHECK(has_color(custom_canvas.fill_colors, track));
+  CHECK(has_color(custom_canvas.line_colors, track_edge));
+  CHECK(has_color(custom_canvas.rounded_colors, thumb));
+  CHECK(!custom_canvas.gradient_colors.empty());
+  bool custom_thumb_face = false;
+  for (const auto& [top, bottom] : custom_canvas.gradient_colors)
+    if (bottom == thumb) custom_thumb_face = true;
+  CHECK(custom_thumb_face);
+  CHECK(!has_color(custom_canvas.fill_colors,
+                   mix(tc.chrome, tc.panel, 0.35f)));
+  CHECK(!has_color(custom_canvas.rounded_colors, tc.control_border));
+
+  NullCanvas plain_canvas;
+  plain->paint_tree(plain_canvas);
+  CHECK(has_color(plain_canvas.fill_colors, tc.panel));
+  CHECK(has_color(plain_canvas.fill_colors,
+                  mix(tc.chrome, tc.panel, 0.35f)));
+  CHECK(has_color(plain_canvas.line_colors, tc.bevel_shadow));
+  CHECK(has_color(plain_canvas.rounded_colors, tc.control_border));
+  bool default_thumb_face = false;
+  for (const auto& [top, bottom] : plain_canvas.gradient_colors)
+    if (top == mix(tc.button, tc.bevel_light, 0.55f) &&
+        bottom == tc.button)
+      default_thumb_face = true;
+  CHECK(default_thumb_face);
+  CHECK(!has_color(plain_canvas.fill_colors, background));
+  CHECK(!has_color(plain_canvas.fill_colors, track));
+
+  const Color track2 = Color::rgb(30, 35, 40);
+  const Color thumb2 = Color::rgb(160, 170, 180);
+  custom->set_scrollbar_colors(track2, thumb2);
+  NullCanvas pair_canvas;
+  custom->paint_tree(pair_canvas);
+  CHECK(has_color(pair_canvas.fill_colors, track2));
+  CHECK(has_color(pair_canvas.rounded_colors, thumb2));
+  CHECK(same_theme(Theme::colors(), tc));
+  Theme::clear_override();
+}
+
+void test_list_view_background() {
+  Theme::set_override(classic_modern_theme());
+  const ThemeColors tc = Theme::colors();
+  RootView root;
+  root.set_size({240, 100});
+  auto* custom = root.add_child(std::make_unique<ListView>());
+  custom->set_bounds({0, 0, 100, 80});
+  auto* plain = root.add_child(std::make_unique<ListView>());
+  plain->set_bounds({120, 0, 100, 80});
+
+  const Color background = Color::rgb(8, 10, 12);
+  custom->set_background(background);
+
+  NullCanvas custom_canvas;
+  custom->paint_tree(custom_canvas);
+  CHECK(has_color(custom_canvas.fill_colors, background));
+  CHECK(!has_color(custom_canvas.fill_colors, tc.chrome));
+
+  NullCanvas plain_canvas;
+  plain->paint_tree(plain_canvas);
+  CHECK(has_color(plain_canvas.fill_colors, tc.chrome));
+  CHECK(!has_color(plain_canvas.fill_colors, background));
+  CHECK(same_theme(Theme::colors(), tc));
+  Theme::clear_override();
 }
 
 // --- M8.4: ImageView ---------------------------------------------------------
@@ -2316,6 +5678,653 @@ void test_split_view_vertical() {
   root.dispatch_mouse(
       mouse(MouseKind::Up, 100, strip.y + 3 - 97, MouseButton::Left));
   CHECK(split->divider_position() == 100);
+}
+
+uint32_t bl_pixel(const BLImageData& data, int x, int y) {
+  const auto* row = static_cast<const uint8_t*>(data.pixel_data) +
+                    static_cast<ptrdiff_t>(y) * data.stride;
+  return reinterpret_cast<const uint32_t*>(row)[x];
+}
+
+uint64_t bl_checksum(Blend2DCanvas& canvas, int w, int h) {
+  BLImageData data;
+  bl_image_get_data(&canvas.image(), &data);
+  uint64_t hash = 1469598103934665603ull;
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      uint32_t px = bl_pixel(data, x, y);
+      for (int b = 0; b < 4; ++b) {
+        hash ^= (px >> (b * 8)) & 0xFFu;
+        hash *= 1099511628211ull;
+      }
+    }
+  }
+  return hash;
+}
+
+void test_split_view_paint() {
+  Theme::set_override(classic_modern_theme());
+  const ThemeColors& tc = Theme::colors();
+  auto packed = [](Color c) {
+    return (static_cast<uint32_t>(c.a) << 24) |
+           (static_cast<uint32_t>(c.r) << 16) |
+           (static_cast<uint32_t>(c.g) << 8) | c.b;
+  };
+  const uint32_t chrome = packed(tc.chrome);
+  const uint32_t edge = packed(tc.edge);
+  const uint32_t accent = packed(tc.accent);
+
+  auto paint = [&](RootView& root, Blend2DCanvas& canvas) {
+    root.invalidate();
+    canvas.begin_frame();
+    root.dispatch_paint(canvas);
+    canvas.end_frame();
+  };
+
+  // Horizontal split at logical 200x100, scale 2. Divider strip is logical
+  // x 97..103, device x 194..206; the 1px idle line is device x 199..201.
+  {
+    RootView root;
+    root.set_size({200, 100});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Horizontal));
+    split->set_bounds({0, 0, 200, 100});
+    split->set_first(std::make_unique<View>());
+    split->set_second(std::make_unique<View>());
+    Blend2DCanvas canvas;
+    CHECK(canvas.attach(400, 200, 2.0f));
+    paint(root, canvas);
+    BLImageData data;
+    bl_image_get_data(&canvas.image(), &data);
+    for (int x = 194; x < 206; ++x) {
+      const uint32_t want = (x == 199 || x == 200) ? edge : chrome;
+      CHECK(bl_pixel(data, x, 100) == want);
+    }
+    CHECK(bl_pixel(data, 193, 100) == 0xFF000000u);
+    CHECK(bl_pixel(data, 206, 100) == 0xFF000000u);
+
+    // Dragging widens the centered line to 2 logical px (device 198..202).
+    Rect strip = split->divider_rect();
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, strip.x + 3, 50, MouseButton::Left));
+    paint(root, canvas);
+    bl_image_get_data(&canvas.image(), &data);
+    for (int x = 194; x < 206; ++x) {
+      const uint32_t want = (x >= 198 && x < 202) ? accent : chrome;
+      CHECK(bl_pixel(data, x, 100) == want);
+    }
+    root.dispatch_mouse(
+        mouse(MouseKind::Up, strip.x + 3, 50, MouseButton::Left));
+  }
+
+  // Vertical split at logical 100x200, scale 2. Divider strip is logical
+  // y 97..103, device y 194..206.
+  {
+    RootView root;
+    root.set_size({100, 200});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Vertical));
+    split->set_bounds({0, 0, 100, 200});
+    split->set_first(std::make_unique<View>());
+    split->set_second(std::make_unique<View>());
+    Blend2DCanvas canvas;
+    CHECK(canvas.attach(200, 400, 2.0f));
+    paint(root, canvas);
+    BLImageData data;
+    bl_image_get_data(&canvas.image(), &data);
+    for (int y = 194; y < 206; ++y) {
+      const uint32_t want = (y == 199 || y == 200) ? edge : chrome;
+      CHECK(bl_pixel(data, 100, y) == want);
+    }
+    CHECK(bl_pixel(data, 100, 193) == 0xFF000000u);
+    CHECK(bl_pixel(data, 100, 206) == 0xFF000000u);
+
+    Rect strip = split->divider_rect();
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, 50, strip.y + 3, MouseButton::Left));
+    paint(root, canvas);
+    bl_image_get_data(&canvas.image(), &data);
+    for (int y = 194; y < 206; ++y) {
+      const uint32_t want = (y >= 198 && y < 202) ? accent : chrome;
+      CHECK(bl_pixel(data, 100, y) == want);
+    }
+    root.dispatch_mouse(
+        mouse(MouseKind::Up, 50, strip.y + 3, MouseButton::Left));
+  }
+  Theme::clear_override();
+}
+
+void test_fractional_repaint_all_edges() {
+  const Color white = Color::rgb(255, 255, 255);
+  const Color black = Color::rgb(0, 0, 0);
+  const Color red = Color::rgb(255, 0, 0);
+  const Color blue = Color::rgb(0, 0, 255);
+  for (float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+    const int pw = static_cast<int>(std::lround(400 * scale));
+    const int ph = static_cast<int>(std::lround(160 * scale));
+    RootView root;
+    root.set_size({400, 160});
+    auto* bg = root.add_child(std::make_unique<SolidFillView>(white));
+    bg->set_bounds({0, 0, 400, 160});
+
+    // Fractional origin and size; both painted right and bottom can snap
+    // one device pixel past the logical edge.
+    auto* box = root.add_child(std::make_unique<SolidFillView>(black));
+    box->set_bounds({10.5f, 20.5f, 100.5f, 80.5f});
+
+    // Nested fractional translations round down at each level; the leaf's
+    // painted left and top can land left of its logical root edge.
+    auto* w1 = root.add_child(std::make_unique<View>());
+    w1->set_bounds({230.3f, 30.3f, 120.7f, 100.7f});
+    auto* w2 = w1->add_child(std::make_unique<View>());
+    w2->set_bounds({0.3f, 0.3f, 100.1f, 80.1f});
+    auto* w3 = w2->add_child(std::make_unique<View>());
+    w3->set_bounds({0.3f, 0.3f, 80.1f, 60.1f});
+    auto* leaf = w3->add_child(std::make_unique<SolidFillView>(black));
+    leaf->set_bounds({0.3f, 0.3f, 40.3f, 30.3f});
+
+    Blend2DCanvas canvas;
+    CHECK(canvas.attach(pw, ph, scale));
+    auto paint = [&]() {
+      canvas.begin_frame();
+      root.dispatch_paint(canvas);
+      canvas.end_frame();
+    };
+    auto pixels = [&]() {
+      BLImageData data;
+      bl_image_get_data(&canvas.image(), &data);
+      std::vector<uint32_t> out;
+      out.reserve(static_cast<size_t>(pw) * static_cast<size_t>(ph));
+      for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x) out.push_back(bl_pixel(data, x, y));
+      return out;
+    };
+
+    root.invalidate();
+    paint();
+    box->set_color(red);
+    box->invalidate();
+    leaf->set_color(blue);
+    leaf->invalidate();
+    paint();
+    const auto partial = pixels();
+
+    root.invalidate();
+    paint();
+    const auto full = pixels();
+    CHECK(partial.size() == full.size());
+    size_t mismatches = 0;
+    for (size_t i = 0; i < partial.size() && i < full.size(); ++i)
+      if (partial[i] != full[i]) ++mismatches;
+    CHECK(mismatches == 0);
+  }
+}
+
+void test_fractional_textarea_blur_repaint() {
+  Theme::set_override(classic_modern_theme());
+  for (float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+    RootView root;
+    root.set_size({900, 240});
+    auto* bg = root.add_child(
+        std::make_unique<SolidFillView>(Color::rgb(255, 255, 255)));
+    bg->set_bounds({0, 0, 900, 240});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Horizontal));
+    split->set_bounds({0, 0, 801, 240});
+    split->set_first(std::make_unique<View>());
+    auto* area = static_cast<TextArea*>(
+        split->set_second(std::make_unique<TextArea>()));
+    // 801 logical px minus the 6 px divider at ratio 0.5 lands at x 403.5
+    // with a 397.5 px width: fractional on both edges.
+    CHECK(area->bounds().x == 403.5f);
+    CHECK(area->size().w == 397.5f);
+    area->set_text("draft");
+
+    const int pw = static_cast<int>(std::lround(900 * scale));
+    const int ph = static_cast<int>(std::lround(240 * scale));
+    Blend2DCanvas canvas;
+    CHECK(canvas.attach(pw, ph, scale));
+    auto paint = [&]() {
+      canvas.begin_frame();
+      root.dispatch_paint(canvas);
+      canvas.end_frame();
+    };
+    auto pixels = [&]() {
+      BLImageData data;
+      bl_image_get_data(&canvas.image(), &data);
+      std::vector<uint32_t> out;
+      out.reserve(static_cast<size_t>(pw) * static_cast<size_t>(ph));
+      for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x) out.push_back(bl_pixel(data, x, y));
+      return out;
+    };
+
+    root.set_focus(area);
+    root.invalidate();
+    paint();
+    root.set_focus(nullptr);
+    paint();
+    const auto partial = pixels();
+
+    root.invalidate();
+    paint();
+    const auto full = pixels();
+    size_t mismatches = 0;
+    for (size_t i = 0; i < partial.size() && i < full.size(); ++i)
+      if (partial[i] != full[i]) ++mismatches;
+    CHECK(mismatches == 0);
+  }
+  Theme::clear_override();
+}
+
+void test_fractional_clip_edges() {
+  Blend2DCanvas canvas;
+  CHECK(canvas.attach(80, 100, 1.0f));
+  canvas.begin_frame();
+  canvas.fill_rect({0, 0, 80, 100}, colors::kWhite);
+  canvas.push_clip({10.5f, 20.5f, 30.6f, 40.6f});
+  canvas.fill_rect({0, 0, 80, 100}, colors::kBlack);
+  canvas.pop_clip();
+  canvas.end_frame();
+  BLImageData data;
+  bl_image_get_data(&canvas.image(), &data);
+  // The fractional clip covers device x 10..42 and y 20..62: outward on
+  // every edge, without painting past the ceil edge.
+  CHECK(bl_pixel(data, 9, 30) == 0xFFFFFFFFu);
+  CHECK(bl_pixel(data, 10, 30) == 0xFF000000u);
+  CHECK(bl_pixel(data, 41, 30) == 0xFF000000u);
+  CHECK(bl_pixel(data, 42, 30) == 0xFFFFFFFFu);
+  CHECK(bl_pixel(data, 30, 19) == 0xFFFFFFFFu);
+  CHECK(bl_pixel(data, 30, 20) == 0xFF000000u);
+  CHECK(bl_pixel(data, 30, 61) == 0xFF000000u);
+  CHECK(bl_pixel(data, 30, 62) == 0xFFFFFFFFu);
+
+  // Canvas translations round per view as on master: x 10.5 -> device 11,
+  // y 20.5 -> device 21, and the local clip spans x 11..42, y 21..62.
+  canvas.begin_frame();
+  canvas.fill_rect({0, 0, 80, 100}, colors::kWhite);
+  canvas.save();
+  canvas.translate({10.5f, 20.5f});
+  canvas.push_clip({0, 0, 30.5f, 40.5f});
+  canvas.fill_rect({-20, -20, 120, 140}, colors::kBlack);
+  canvas.pop_clip();
+  canvas.restore();
+  canvas.end_frame();
+  bl_image_get_data(&canvas.image(), &data);
+  CHECK(bl_pixel(data, 10, 30) == 0xFFFFFFFFu);
+  CHECK(bl_pixel(data, 11, 30) == 0xFF000000u);
+  CHECK(bl_pixel(data, 41, 30) == 0xFF000000u);
+  CHECK(bl_pixel(data, 42, 30) == 0xFFFFFFFFu);
+  CHECK(bl_pixel(data, 30, 20) == 0xFFFFFFFFu);
+  CHECK(bl_pixel(data, 30, 21) == 0xFF000000u);
+  CHECK(bl_pixel(data, 30, 61) == 0xFF000000u);
+  CHECK(bl_pixel(data, 30, 62) == 0xFFFFFFFFu);
+}
+
+class ChecksumListModel final : public ListView::Model {
+ public:
+  size_t row_count() const override { return 40; }
+  float row_height(size_t i, float) const override {
+    return 15.0f + static_cast<float>((i * 7) % 5) * 4.0f;
+  }
+  float estimated_row_height(size_t i, float width) const override {
+    return row_height(i, width);
+  }
+  void bind_row(View& row, size_t i) override {
+    static_cast<SolidFillView&>(row)
+        .set_color(Color::rgb(static_cast<uint8_t>(40 + (i * 29) % 180),
+                              static_cast<uint8_t>(80 + (i * 17) % 140),
+                              static_cast<uint8_t>(120 + (i * 11) % 100)));
+  }
+};
+
+uint64_t fractional_scene_checksum(float scale) {
+  RootView root;
+  root.set_size({400, 160});
+  auto* bg = root.add_child(
+      std::make_unique<SolidFillView>(Color::rgb(255, 255, 255)));
+  bg->set_bounds({0, 0, 400, 160});
+  auto* box = root.add_child(
+      std::make_unique<SolidFillView>(Color::rgb(20, 120, 200)));
+  box->set_bounds({10.5f, 20.5f, 100.5f, 80.5f});
+  auto* w1 = root.add_child(std::make_unique<View>());
+  w1->set_bounds({230.3f, 30.3f, 120.7f, 100.7f});
+  auto* w2 = w1->add_child(std::make_unique<View>());
+  w2->set_bounds({0.3f, 0.3f, 100.1f, 80.1f});
+  auto* w3 = w2->add_child(std::make_unique<View>());
+  w3->set_bounds({0.3f, 0.3f, 80.1f, 60.1f});
+  auto* leaf = w3->add_child(
+      std::make_unique<SolidFillView>(Color::rgb(200, 40, 40)));
+  leaf->set_bounds({0.3f, 0.3f, 40.3f, 30.3f});
+
+  const int pw = static_cast<int>(std::lround(400 * scale));
+  const int ph = static_cast<int>(std::lround(160 * scale));
+  Blend2DCanvas canvas;
+  CHECK(canvas.attach(pw, ph, scale));
+  root.invalidate();
+  canvas.begin_frame();
+  root.dispatch_paint(canvas);
+  canvas.end_frame();
+  return bl_checksum(canvas, pw, ph);
+}
+
+uint64_t split_odd_scene_checksum(float scale) {
+  Theme::set_override(classic_modern_theme());
+  RootView root;
+  root.set_size({900, 240});
+  auto* bg = root.add_child(
+      std::make_unique<SolidFillView>(Color::rgb(255, 255, 255)));
+  bg->set_bounds({0, 0, 900, 240});
+  auto* split = root.add_child(
+      std::make_unique<SplitView>(SplitOrientation::Horizontal));
+  split->set_bounds({0, 0, 801, 240});
+  auto* first = static_cast<SolidFillView*>(
+      split->set_first(std::make_unique<SolidFillView>(
+          Color::rgb(235, 230, 220))));
+  first->set_color(Color::rgb(235, 230, 220));
+  auto* second = static_cast<SolidFillView*>(
+      split->set_second(std::make_unique<SolidFillView>(
+          Color::rgb(30, 60, 120))));
+  second->set_color(Color::rgb(30, 60, 120));
+
+  const int pw = static_cast<int>(std::lround(900 * scale));
+  const int ph = static_cast<int>(std::lround(240 * scale));
+  Blend2DCanvas canvas;
+  CHECK(canvas.attach(pw, ph, scale));
+  root.invalidate();
+  canvas.begin_frame();
+  root.dispatch_paint(canvas);
+  canvas.end_frame();
+  uint64_t sum = bl_checksum(canvas, pw, ph);
+  Theme::clear_override();
+  return sum;
+}
+
+uint64_t scrolled_list_scene_checksum(float scale) {
+  Theme::set_override(classic_modern_theme());
+  RootView root;
+  root.set_size({240, 140});
+  auto* sv = root.add_child(std::make_unique<ScrollView>());
+  sv->set_bounds({0, 0, 240, 140});
+  auto* lv = static_cast<ListView*>(
+      sv->set_contents(std::make_unique<ListView>()));
+  ChecksumListModel model;
+  lv->set_row_factory(
+      [] { return std::make_unique<SolidFillView>(Color::rgb(0, 0, 0)); });
+  lv->set_model(&model);
+  sv->layout();
+  sv->set_scroll_offset(137.5f);
+  sv->layout();
+
+  const int pw = static_cast<int>(std::lround(240 * scale));
+  const int ph = static_cast<int>(std::lround(140 * scale));
+  Blend2DCanvas canvas;
+  CHECK(canvas.attach(pw, ph, scale));
+  root.invalidate();
+  canvas.begin_frame();
+  root.dispatch_paint(canvas);
+  canvas.end_frame();
+  uint64_t sum = bl_checksum(canvas, pw, ph);
+  Theme::clear_override();
+  return sum;
+}
+
+void test_full_repaint_baseline() {
+  const float old_scale = ui_scale();
+  const float scales[] = {1.0f, 1.25f, 1.5f, 2.0f};
+  // Checksums recorded from master 446bb00; painting must not change.
+  const uint64_t fractional[] = {
+      11896840132264457978ull, 13725772463733048323ull,
+      7533040049387222186ull, 16911625028169758815ull};
+  const uint64_t split_odd[] = {
+      9900235047349696003ull, 11869761367343564203ull,
+      16464822127995743027ull, 4227226382062371779ull};
+  const uint64_t scrolled[] = {
+      51934761631342761ull, 9662227036512326957ull,
+      9508998233425470521ull, 15208771241554914249ull};
+  for (size_t i = 0; i < 4; ++i) {
+    const float scale = scales[i];
+    CHECK(fractional_scene_checksum(scale) == fractional[i]);
+    CHECK(split_odd_scene_checksum(scale) == split_odd[i]);
+    CHECK(scrolled_list_scene_checksum(scale) == scrolled[i]);
+  }
+  set_ui_scale(old_scale);
+}
+
+void test_damage_maps_view_rounding() {
+  const float old_scale = ui_scale();
+  for (float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+    Blend2DCanvas canvas;
+    CHECK(canvas.attach(static_cast<int>(std::lround(400 * scale)),
+                        static_cast<int>(std::lround(240 * scale)), scale));
+    auto prime = [&](RootView& root) {
+      root.invalidate();
+      canvas.begin_frame();
+      root.dispatch_paint(canvas);
+      canvas.end_frame();
+    };
+    // Direct fractional view.
+    {
+      RootView root;
+      root.set_size({400, 240});
+      auto* box = root.add_child(
+          std::make_unique<SolidFillView>(Color::rgb(0, 0, 0)));
+      box->set_bounds({10.5f, 20.5f, 100.5f, 80.5f});
+      prime(root);
+      box->invalidate();
+      const Damage d = root.take_damage();
+      CHECK(!d.full && d.rects.size() == 1);
+      if (d.rects.size() == 1) {
+        const double tx = std::round(scale * 10.5);
+        const double ty = std::round(scale * 20.5);
+        const double x1 = std::ceil(tx + scale * 100.5);
+        const double y1 = std::ceil(ty + scale * 80.5);
+        const Rect& r = d.rects[0];
+        CHECK(r.x == tx && r.y == ty);
+        CHECK(r.right() == x1 && r.bottom() == y1);
+        const double ideal_x0 = std::floor(scale * 10.5);
+        const double ideal_y0 = std::floor(scale * 20.5);
+        const double ideal_x1 = std::ceil(scale * (10.5 + 100.5));
+        const double ideal_y1 = std::ceil(scale * (20.5 + 80.5));
+        CHECK(std::max(0.0, ideal_x0 - r.x) <= 1.0);
+        CHECK(std::max(0.0, ideal_y0 - r.y) <= 1.0);
+        CHECK(std::max(0.0, r.right() - ideal_x1) <= 1.0);
+        CHECK(std::max(0.0, r.bottom() - ideal_y1) <= 1.0);
+      }
+    }
+    // Nested fractional chain: each level uses the same rounded translate
+    // as painting, and damage grows at most one device pixel per level.
+    for (int levels = 1; levels <= 4; ++levels) {
+      RootView root;
+      root.set_size({400, 240});
+      View* parent = nullptr;
+      double tx = 0.0;
+      double ty = 0.0;
+      double logical_x = 0.0;
+      double logical_y = 0.0;
+      for (int level = 0; level < levels; ++level) {
+        const bool leaf = level == levels - 1;
+        const float bx = level == 0 ? 10.5f : 0.3f;
+        const float by = level == 0 ? 20.5f : 0.3f;
+        const float bw = leaf ? 40.3f : 120.1f;
+        const float bh = leaf ? 30.3f : 100.1f;
+        std::unique_ptr<SolidFillView> view =
+            std::make_unique<SolidFillView>(Color::rgb(10, 20, 30));
+        View* raw = view.get();
+        if (parent)
+          parent->add_child(std::move(view));
+        else
+          root.add_child(std::move(view));
+        raw->set_bounds({bx, by, bw, bh});
+        tx += std::round(scale * bx);
+        ty += std::round(scale * by);
+        logical_x += bx;
+        logical_y += by;
+        parent = raw;
+      }
+      prime(root);
+      parent->invalidate();
+      const Damage d = root.take_damage();
+      CHECK(!d.full && d.rects.size() == 1);
+      if (d.rects.size() == 1) {
+        const double x1 = std::ceil(tx + scale * 40.3);
+        const double y1 = std::ceil(ty + scale * 30.3);
+        const Rect& r = d.rects[0];
+        CHECK(r.x == tx && r.y == ty);
+        CHECK(r.right() == x1 && r.bottom() == y1);
+        const double ideal_x0 = std::floor(scale * logical_x);
+        const double ideal_y0 = std::floor(scale * logical_y);
+        const double ideal_x1 =
+            std::ceil(scale * (logical_x + 40.3));
+        const double ideal_y1 =
+            std::ceil(scale * (logical_y + 30.3));
+        CHECK(std::max(0.0, ideal_x0 - r.x) <= levels);
+        CHECK(std::max(0.0, ideal_y0 - r.y) <= levels);
+        CHECK(std::max(0.0, r.right() - ideal_x1) <= levels);
+        CHECK(std::max(0.0, r.bottom() - ideal_y1) <= levels);
+      }
+    }
+    // Root-coordinate invalidation maps through the same device scale.
+    {
+      RootView root;
+      root.set_size({400, 240});
+      prime(root);
+      root.invalidate_rect({10.25f, 20.25f, 30.5f, 40.5f});
+      const Damage d = root.take_damage();
+      CHECK(!d.full && d.rects.size() == 1);
+      if (d.rects.size() == 1) {
+        const Rect& r = d.rects[0];
+        CHECK(r.x == std::floor(scale * 10.25));
+        CHECK(r.y == std::floor(scale * 20.25));
+        CHECK(r.right() == std::ceil(scale * (10.25 + 30.5)));
+        CHECK(r.bottom() == std::ceil(scale * (20.25 + 40.5)));
+      }
+    }
+  }
+  set_ui_scale(old_scale);
+}
+
+void test_damage_scale_is_per_paint() {
+  const float old_scale = ui_scale();
+  auto pixels = [](Blend2DCanvas& canvas, int w, int h) {
+    BLImageData data;
+    bl_image_get_data(&canvas.image(), &data);
+    std::vector<uint32_t> out;
+    out.reserve(static_cast<size_t>(w) * static_cast<size_t>(h));
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) out.push_back(bl_pixel(data, x, y));
+    return out;
+  };
+  auto same = [](const std::vector<uint32_t>& a,
+                 const std::vector<uint32_t>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+      if (a[i] != b[i]) return false;
+    return true;
+  };
+  auto paint = [](RootView& root, Blend2DCanvas& canvas, int w, int h,
+                  float scale) {
+    canvas.attach(w, h, scale);
+    canvas.begin_frame();
+    root.dispatch_paint(canvas);
+    canvas.end_frame();
+  };
+
+  // Two Roots keep their own damage scale while the other paints between
+  // an invalidation and its repaint.
+  {
+    RootView first;
+    first.set_size({200, 120});
+    auto* first_bg = first.add_child(
+        std::make_unique<SolidFillView>(Color::rgb(255, 255, 255)));
+    first_bg->set_bounds({0, 0, 200, 120});
+    auto* first_box = first.add_child(
+        std::make_unique<SolidFillView>(Color::rgb(10, 20, 30)));
+    first_box->set_bounds({10.5f, 20.5f, 100.5f, 80.5f});
+
+    RootView second;
+    second.set_size({120, 80});
+    auto* second_bg = second.add_child(
+        std::make_unique<SolidFillView>(Color::rgb(255, 255, 255)));
+    second_bg->set_bounds({0, 0, 120, 80});
+    auto* second_box = second.add_child(
+        std::make_unique<SolidFillView>(Color::rgb(200, 100, 50)));
+    second_box->set_bounds({5.5f, 7.5f, 60.5f, 40.5f});
+
+    const float first_scale = 1.25f;
+    const float second_scale = 1.75f;
+    const int fw = 250, fh = 150, sw = 210, sh = 140;
+    Blend2DCanvas first_canvas;
+    Blend2DCanvas second_canvas;
+    first.invalidate();
+    paint(first, first_canvas, fw, fh, first_scale);
+    second.invalidate();
+    paint(second, second_canvas, sw, sh, second_scale);
+
+    for (int step = 0; step < 4; ++step) {
+      const Color first_color =
+          step % 2 ? Color::rgb(220, 30, 60) : Color::rgb(20, 170, 90);
+      const Color second_color =
+          step % 2 ? Color::rgb(70, 80, 220) : Color::rgb(230, 190, 20);
+
+      // Paint the other window last so the global scale belongs to it.
+      paint(second, second_canvas, sw, sh, second_scale);
+      first_box->set_color(first_color);
+      first_box->invalidate();
+      paint(first, first_canvas, fw, fh, first_scale);
+      const auto first_partial = pixels(first_canvas, fw, fh);
+      first.invalidate();
+      paint(first, first_canvas, fw, fh, first_scale);
+      const auto first_full = pixels(first_canvas, fw, fh);
+      CHECK(same(first_partial, first_full));
+
+      paint(first, first_canvas, fw, fh, first_scale);
+      second_box->set_color(second_color);
+      second_box->invalidate();
+      paint(second, second_canvas, sw, sh, second_scale);
+      const auto second_partial = pixels(second_canvas, sw, sh);
+      second.invalidate();
+      paint(second, second_canvas, sw, sh, second_scale);
+      const auto second_full = pixels(second_canvas, sw, sh);
+      CHECK(same(second_partial, second_full));
+    }
+  }
+
+  // A scale change on the same Root between two paints forces a full
+  // repaint instead of reusing damage from the old scale.
+  {
+    RootView root;
+    root.set_size({200, 120});
+    auto* bg = root.add_child(
+        std::make_unique<SolidFillView>(Color::rgb(255, 255, 255)));
+    bg->set_bounds({0, 0, 200, 120});
+    auto* box = root.add_child(
+        std::make_unique<SolidFillView>(Color::rgb(10, 20, 30)));
+    box->set_bounds({10.5f, 20.5f, 100.5f, 80.5f});
+    Blend2DCanvas canvas;
+    root.invalidate();
+    paint(root, canvas, 250, 150, 1.25f);
+    box->set_color(Color::rgb(220, 30, 60));
+    box->invalidate();
+    paint(root, canvas, 350, 210, 1.75f);
+    const auto partial = pixels(canvas, 350, 210);
+    root.invalidate();
+    paint(root, canvas, 350, 210, 1.75f);
+    const auto full = pixels(canvas, 350, 210);
+    CHECK(same(partial, full));
+
+    // After the scale change settles, later partial repaints use the new
+    // scale.
+    box->set_color(Color::rgb(30, 180, 120));
+    box->invalidate();
+    paint(root, canvas, 350, 210, 1.75f);
+    const auto partial2 = pixels(canvas, 350, 210);
+    root.invalidate();
+    paint(root, canvas, 350, 210, 1.75f);
+    const auto full2 = pixels(canvas, 350, 210);
+    CHECK(same(partial2, full2));
+  }
+  set_ui_scale(old_scale);
 }
 
 void test_image_decode() {
@@ -2982,6 +6991,68 @@ void test_combobox_popup() {
   CHECK(canvas.texts.size() == 1);
 }
 
+void test_combobox_arrow_width() {
+  RootView root;
+  root.set_size({300, 200});
+  auto* combo = root.add_child(std::make_unique<ComboBox>());
+  combo->set_bounds({10, 10, 110, 22});
+  combo->set_items({"Auto-detect", "UTF-8"});
+  CHECK(combo->arrow_width() == 22.0f);
+  Rect arrow = combo->arrow_rect();
+  CHECK(arrow.x == 87.0f && arrow.y == 1.0f && arrow.w == 22.0f &&
+        arrow.h == 20.0f);
+
+  auto has_arrow_rect = [](const NullCanvas& canvas, const Rect& r) {
+    for (const Rect& bound : canvas.rounded_bounds)
+      if (bound.x == r.x && bound.y == r.y && bound.w == r.w &&
+          bound.h == r.h)
+        return true;
+    return false;
+  };
+  NullCanvas default_canvas;
+  combo->on_paint(default_canvas);
+  CHECK(has_arrow_rect(default_canvas, arrow));
+  CHECK(default_canvas.fills == 4);  // four-row arrow glyph at width 22
+
+  combo->set_arrow_width(16.0f);
+  CHECK(combo->arrow_width() == 16.0f);
+  arrow = combo->arrow_rect();
+  CHECK(arrow.x == 93.0f && arrow.y == 1.0f && arrow.w == 16.0f &&
+        arrow.h == 20.0f);
+  NullCanvas narrow_canvas;
+  combo->on_paint(narrow_canvas);
+  CHECK(has_arrow_rect(narrow_canvas, arrow));
+  CHECK(narrow_canvas.fills == 3);  // glyph rows scale with the arrow width
+
+  // A narrow box column cuts the arrow button short, but the untouched
+  // 22 px default keeps its four-row glyph.
+  {
+    RootView narrow_root;
+    narrow_root.set_size({200, 120});
+    auto* narrow =
+        narrow_root.add_child(std::make_unique<ComboBox>());
+    narrow->set_bounds({10, 10, 20, 22});
+    narrow->set_items({"Auto-detect"});
+    CHECK(narrow->arrow_width() == 22.0f);
+    const Rect narrow_arrow = narrow->arrow_rect();
+    CHECK(narrow_arrow.x == 5.0f && narrow_arrow.y == 1.0f &&
+          narrow_arrow.w == 14.0f && narrow_arrow.h == 20.0f);
+    NullCanvas narrow_default;
+    narrow->on_paint(narrow_default);
+    CHECK(has_arrow_rect(narrow_default, narrow_arrow));
+    CHECK(narrow_default.fills == 4);
+  }
+
+  // Clicking the resized arrow button opens the dropdown.
+  root.layout();
+  const float ax = 10.0f + arrow.x + arrow.w * 0.5f;
+  const float ay = 10.0f + arrow.y + arrow.h * 0.5f;
+  root.dispatch_mouse(mouse(MouseKind::Down, ax, ay, MouseButton::Left));
+  CHECK(combo->a11y_expanded());
+  root.dispatch_key(key_down(kKeyEscape));
+  CHECK(!combo->a11y_expanded());
+}
+
 void test_tabs() {
   RootView root;
   root.set_size({400, 300});
@@ -3151,8 +7222,10 @@ void test_text_field_text_replaced() {
   field->set_bounds({0, 0, 60, 30});
   field->set_text("ab");
   field->select_all();                // caret at byte 2
-  field->set_text("a\xE2\x82\xAC");  // byte 2 is inside the euro sign
-  CHECK(field->caret() == 1);
+  field->set_text("a\xE2\x82\xAC");
+  CHECK(field->caret() == field->text().size());
+  CHECK(field->selection().begin == field->text().size() &&
+        field->selection().end == field->text().size());
 }
 
 void test_hidden_subtree_releases_state() {
@@ -3549,6 +7622,24 @@ int main() {
   RUN(test_textfield_selection_clipboard);
   RUN(test_textfield_password_masking);
   RUN(test_textfield_mouse_selection);
+  RUN(test_text_edit_model);
+  RUN(test_text_area_editing_and_history);
+  RUN(test_text_area_replace_and_set_caret);
+  RUN(test_text_field_replace_set_caret_and_set_text_caret);
+  RUN(test_text_area_utf8_and_navigation);
+  RUN(test_text_area_mouse_selection_and_scroll);
+  RUN(test_text_area_growth_wrap_ime_and_cost);
+  RUN(test_text_layout_move_copy);
+  RUN(test_text_edit_efficiency_and_word_range);
+  RUN(test_text_edit_grapheme_boundaries_match_layout);
+  RUN(test_text_edit_grapheme_word_cost);
+  RUN(test_text_edit_midcluster_backspace);
+  RUN(test_text_area_wrap_caret_side);
+  RUN(test_text_area_wheel_relayout_and_growth);
+  RUN(test_text_area_composition_layout);
+  RUN(test_text_area_callback_lifetimes);
+  RUN(test_text_area_paint_culling);
+  RUN(test_text_area_random_matches_fresh);
   RUN(test_view_removal_clears_focus);
   RUN(test_theme_override);
   RUN(test_a11y_snapshot);
@@ -3578,15 +7669,41 @@ int main() {
   RUN(test_list_view_recycling);
   RUN(test_list_view_reload);
   RUN(test_list_view_row_lookup);
+  RUN(test_list_view_rows_changed);
+  RUN(test_list_view_rows_removed);
+  RUN(test_list_view_invalid_row_updates_reload);
+  RUN(test_list_view_scripted_matches_reload);
+  RUN(test_list_view_scroll_anchoring);
+  RUN(test_list_view_rows_changed_from_row_handler);
+  RUN(test_list_view_lazy_heights_counters);
+  RUN(test_list_view_lazy_random_against_reference);
+  RUN(test_list_view_lazy_wheel_walk);
+  RUN(test_list_view_lazy_thumb_ends);
+  RUN(test_list_view_lazy_scroll_to_row);
+  RUN(test_list_view_lazy_wheel_walk_both_ways);
+  RUN(test_list_view_lazy_tall_anchor_fraction);
+  RUN(test_list_view_lazy_offset_writes);
+  RUN(test_list_view_lazy_scroll_callback_budget);
+  RUN(test_scroll_view_content_width_settles);
+  RUN(test_listview_viewport_height_changes);
+  RUN(test_list_view_combined_viewport_resize);
+  RUN(test_list_view_viewport_crosses_fit);
+  RUN(test_list_view_height_query_keeps_scroll_and_anchor);
   RUN(test_text_layout_wrap);
   RUN(test_text_layout_word_wrap);
   RUN(test_text_layout_styles);
+  RUN(test_font_italic_styles);
   RUN(test_text_layout_caret);
+  RUN(test_text_layout_line_breaks);
   RUN(test_text_layout_emoji_clusters);
   RUN(test_text_view_selection);
   RUN(test_text_view_links);
   RUN(test_text_view_preferred_height);
   RUN(test_code_view);
+  RUN(test_theme_scope);
+  RUN(test_code_view_widget_colors);
+  RUN(test_scroll_view_scrollbar_colors);
+  RUN(test_list_view_background);
   RUN(test_label);
   RUN(test_damage_accumulate);
   RUN(test_damage_paint_clips);
@@ -3597,6 +7714,13 @@ int main() {
   RUN(test_split_view);
   RUN(test_split_cursor);
   RUN(test_split_view_vertical);
+  RUN(test_split_view_paint);
+  RUN(test_fractional_repaint_all_edges);
+  RUN(test_fractional_textarea_blur_repaint);
+  RUN(test_fractional_clip_edges);
+  RUN(test_full_repaint_baseline);
+  RUN(test_damage_maps_view_rounding);
+  RUN(test_damage_scale_is_per_paint);
   RUN(test_image_decode);
   RUN(test_image_from_rgba);
   RUN(test_native_folder_icon_loader);
@@ -3608,6 +7732,7 @@ int main() {
   RUN(test_native_tree_icon_provider);
   RUN(test_checkbox_radio_switch);
   RUN(test_combobox_popup);
+  RUN(test_combobox_arrow_width);
   RUN(test_tabs);
   RUN(test_progress_slider_groupbox);
   RUN(test_root_input_block);

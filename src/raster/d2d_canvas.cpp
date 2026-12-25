@@ -38,10 +38,12 @@ std::wstring wide_of(std::string_view utf8) {
   return out;
 }
 
-// Face metrics for the family DirectWrite will shape with, so baseline
-// placement and line height match the glyphs that get drawn.
-bool font_metrics(IDWriteFactory* dwrite, const wchar_t* family,
-                  DWRITE_FONT_WEIGHT weight, DWRITE_FONT_METRICS* out) {
+// Synthetic oblique shear (x per device y) used when the family has no
+// exact italic face.
+constexpr float kSyntheticSlant = 0.2f;
+
+bool has_exact_face(IDWriteFactory* dwrite, const wchar_t* family,
+                    DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style) {
   Microsoft::WRL::ComPtr<IDWriteFontCollection> collection;
   if (FAILED(dwrite->GetSystemFontCollection(collection.GetAddressOf())))
     return false;
@@ -54,7 +56,29 @@ bool font_metrics(IDWriteFactory* dwrite, const wchar_t* family,
     return false;
   Microsoft::WRL::ComPtr<IDWriteFont> font;
   if (FAILED(font_family->GetFirstMatchingFont(
-          weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+          weight, DWRITE_FONT_STRETCH_NORMAL, style, font.GetAddressOf())))
+    return false;
+  return font->GetWeight() == weight && font->GetStyle() == style;
+}
+
+// Face metrics for the family DirectWrite will shape with, so baseline
+// placement and line height match the glyphs that get drawn.
+bool font_metrics(IDWriteFactory* dwrite, const wchar_t* family,
+                  DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style,
+                  DWRITE_FONT_METRICS* out) {
+  Microsoft::WRL::ComPtr<IDWriteFontCollection> collection;
+  if (FAILED(dwrite->GetSystemFontCollection(collection.GetAddressOf())))
+    return false;
+  UINT32 index = 0;
+  BOOL exists = FALSE;
+  if (FAILED(collection->FindFamilyName(family, &index, &exists)) || !exists)
+    return false;
+  Microsoft::WRL::ComPtr<IDWriteFontFamily> font_family;
+  if (FAILED(collection->GetFontFamily(index, font_family.GetAddressOf())))
+    return false;
+  Microsoft::WRL::ComPtr<IDWriteFont> font;
+  if (FAILED(font_family->GetFirstMatchingFont(
+          weight, DWRITE_FONT_STRETCH_NORMAL, style,
           font.GetAddressOf())))
     return false;
   font->GetMetrics(out);
@@ -127,26 +151,40 @@ const D2DCanvas::TextFormat* D2DCanvas::format_for(const FontSpec& font) {
   // Metrics use the same whole-pixel font size painting uses, so layout,
   // hit-testing and carets agree with the glyphs that get drawn.
   const float px = raster::device_font_size(font.size, scale_);
-  const auto key =
-      std::make_tuple(static_cast<int>(px), font.bold, font.monospace);
+  const auto key = std::make_tuple(static_cast<int>(px), font.bold,
+                                   font.monospace, font.italic);
   auto it = formats_.find(key);
   if (it != formats_.end()) return &it->second;
 
   const wchar_t* family = font.monospace ? L"Consolas" : L"Segoe UI";
-  const DWRITE_FONT_WEIGHT weight = (font.bold && !font.monospace)
-                                        ? DWRITE_FONT_WEIGHT_BOLD
-                                        : DWRITE_FONT_WEIGHT_NORMAL;
+  const DWRITE_FONT_WEIGHT weight =
+      font.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+  DWRITE_FONT_STYLE style =
+      font.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
   TextFormat tf;
-  if (FAILED(dwrite_->CreateTextFormat(
-          family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
-          DWRITE_FONT_STRETCH_NORMAL, px, L"", tf.format.GetAddressOf())))
-    return nullptr;
+  if (font.italic &&
+      !has_exact_face(dwrite_.Get(), family, weight, style)) {
+    // No real italic face: use the upright face and shear it while drawing.
+    style = DWRITE_FONT_STYLE_NORMAL;
+    tf.synthetic_italic = true;
+  }
+  HRESULT hr = dwrite_->CreateTextFormat(
+      family, nullptr, weight, style, DWRITE_FONT_STRETCH_NORMAL, px, L"",
+      tf.format.GetAddressOf());
+  if (FAILED(hr) && style != DWRITE_FONT_STYLE_NORMAL) {
+    style = DWRITE_FONT_STYLE_NORMAL;
+    tf.synthetic_italic = true;
+    hr = dwrite_->CreateTextFormat(
+        family, nullptr, weight, style, DWRITE_FONT_STRETCH_NORMAL, px, L"",
+        tf.format.GetAddressOf());
+  }
+  if (FAILED(hr)) return nullptr;
   tf.format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
   tf.format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
   tf.format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
   DWRITE_FONT_METRICS fm{};
-  if (font_metrics(dwrite_.Get(), family, weight, &fm) &&
+  if (font_metrics(dwrite_.Get(), family, weight, style, &fm) &&
       fm.designUnitsPerEm != 0) {
     const float units = px / static_cast<float>(fm.designUnitsPerEm);
     tf.ascent_px = static_cast<float>(fm.ascent) * units;
@@ -304,8 +342,13 @@ void D2DCanvas::draw_text(std::string_view utf8, Point origin,
   // lays text out from the top of the layout box.
   const float x = rounded(space_.x(origin.x, origin.y));
   const float y = rounded(space_.y(origin.x, origin.y));
+  if (tf->synthetic_italic) {
+    rt_->SetTransform(D2D1::Matrix3x2F(
+        1.0f, 0.0f, -kSyntheticSlant, 1.0f, kSyntheticSlant * y, 0.0f));
+  }
   rt_->DrawTextLayout(D2D1::Point2F(x, y - tf->ascent_px), layout.Get(), b,
                       D2D1_DRAW_TEXT_OPTIONS_NONE);
+  if (tf->synthetic_italic) rt_->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
 float D2DCanvas::measure(std::string_view utf8, const FontSpec& font) {

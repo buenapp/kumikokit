@@ -11,6 +11,9 @@ namespace kumiko {
 
 namespace {
 
+// Synthetic oblique angle in degrees (90 is upright, smaller leans right).
+constexpr float kSyntheticShear = 78.0f;
+
 // Fills and clips take an inclusive BRect: device pixels [x0, x1) are
 // covered by BRect(x0, y0, x1 - 1, y1 - 1).
 BRect to_haiku(const raster::PixelRect& p) {
@@ -139,8 +142,8 @@ const HaikuCanvas::TextFont* HaikuCanvas::font_for(const FontSpec& font) {
   // Metrics use the same whole-pixel font size painting uses, so layout,
   // hit-testing and carets agree with the glyphs that get drawn.
   const float px = raster::device_font_size(font.size, scale_);
-  const auto key =
-      std::make_tuple(static_cast<int>(px), font.bold, font.monospace);
+  const auto key = std::make_tuple(static_cast<int>(px), font.bold,
+                                   font.monospace, font.italic);
   auto it = fonts_.find(key);
   if (it != fonts_.end()) return &it->second;
 
@@ -149,6 +152,17 @@ const HaikuCanvas::TextFont* HaikuCanvas::font_for(const FontSpec& font) {
                           ? be_fixed_font
                           : (font.bold ? be_bold_font : be_plain_font);
   tf.font = *base;
+  if (font.monospace && font.bold) tf.font.SetFace(B_BOLD_FACE);
+  if (font.italic) {
+    const uint16 bold = (tf.font.Face() & B_BOLD_FACE);
+    const uint16 desired = bold | B_ITALIC_FACE;
+    tf.font.SetFace(desired);
+    if ((tf.font.Face() & B_ITALIC_FACE) == 0) {
+      // No italic face installed: keep the upright face and slant it.
+      if (font.bold) tf.font.SetFace(B_BOLD_FACE);
+      tf.font.SetShear(kSyntheticShear);
+    }
+  }
   tf.font.SetSize(px);
   font_height height;
   tf.font.GetHeight(&height);

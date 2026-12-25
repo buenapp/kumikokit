@@ -75,6 +75,7 @@ class CGCanvas final : public Canvas, private TextMeasurer {
   struct TextFont {
     CTFontRef font = nullptr;  // owned
     float line_height_px = 0.0f;
+    bool synthetic_italic = false;
   };
 
   const TextFont* font_for(const FontSpec& font);
@@ -85,7 +86,7 @@ class CGCanvas final : public Canvas, private TextMeasurer {
   CGColorSpaceRef cs_ = nullptr;
   CGImageRef image_ = nullptr;
   std::vector<uint8_t> data_;
-  std::map<std::tuple<int, bool, bool>, TextFont> fonts_;
+  std::map<std::tuple<int, bool, bool, bool>, TextFont> fonts_;
   std::vector<raster::DeviceSpace> saved_;
   raster::DeviceSpace space_;
   int width_px_ = 0;

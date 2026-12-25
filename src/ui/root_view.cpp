@@ -5,8 +5,21 @@
 
 #include "kumikokit/canvas.h"
 #include "kumikokit/events.h"
+#include "kumikokit/measure.h"
+#include "raster/device_space.h"
 
 namespace kumiko {
+
+namespace {
+
+// The canvas attached for the current paint updates ui_scale(); damage
+// mapping itself uses the scale kept by the Root.
+double attached_scale() {
+  const float scale = ui_scale();
+  return scale > 0.0f ? static_cast<double>(scale) : 1.0;
+}
+
+}  // namespace
 
 RootView::RootView() = default;
 
@@ -21,16 +34,32 @@ void RootView::layout() {
 }
 
 void RootView::dispatch_paint(Canvas& canvas) {
+  const double paint_scale = attached_scale();
+  if (paint_scale != damage_scale_) {
+    damage_.full = true;
+    damage_.rects.clear();
+    damage_scale_ = paint_scale;
+  }
   const Damage damage = take_damage();
   if (damage.full || damage.rects.empty()) {
     paint_tree(canvas);
     return;
   }
   // One clipped pass per damaged rect; the canvas clip intersects with
-  // the per-view bounds clips inside paint_tree.
+  // the per-view bounds clips inside paint_tree. Damage rects are whole
+  // device pixels at damage_scale_; inset the inverse logical clip slightly
+  // so the canvas transform rounds it back to exactly those device edges.
+  const double scale = damage_scale_;
   for (const Rect& r : damage.rects) {
+    const double x0 = (static_cast<double>(r.x) + 0.25) / scale;
+    const double y0 = (static_cast<double>(r.y) + 0.25) / scale;
+    const double x1 = (static_cast<double>(r.right()) - 0.25) / scale;
+    const double y1 = (static_cast<double>(r.bottom()) - 0.25) / scale;
+    const Rect clip{static_cast<float>(x0), static_cast<float>(y0),
+                    static_cast<float>(x1 - x0),
+                    static_cast<float>(y1 - y0)};
     canvas.save();
-    canvas.push_clip(r);
+    canvas.push_clip(clip);
     paint_tree(canvas);
     canvas.pop_clip();
     canvas.restore();
@@ -261,20 +290,59 @@ void RootView::invalidate() {
   notify_damage();
 }
 
+void RootView::invalidate_view(const View& view) {
+  if (damage_.full) {
+    notify_damage();
+    return;
+  }
+  if (view.bounds().is_empty()) return;
+  const double scale = damage_scale_;
+  raster::DeviceSpace space{scale, scale, 0.0, 0.0};
+  std::vector<const View*> chain;
+  for (const View* v = &view; v && v != this; v = v->parent())
+    chain.push_back(v);
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    const Rect& b = (*it)->bounds();
+    space.translate({b.x, b.y});
+  }
+  const raster::PixelRect p = space.snap_out(
+      {0.0f, 0.0f, view.bounds().w, view.bounds().h});
+  if (p.empty()) return;
+  add_device_damage({static_cast<float>(p.x0), static_cast<float>(p.y0),
+                     static_cast<float>(p.w()),
+                     static_cast<float>(p.h())});
+}
+
 void RootView::invalidate_rect(const Rect& r) {
   if (damage_.full) {
     notify_damage();
     return;
   }
-  Rect acc = r.intersected({0, 0, size().w, size().h});
-  if (acc.is_empty()) return;  // nothing on screen changed
-  // Clip edges must land on pixel boundaries; a fractional clip makes
-  // Blend2D antialias the clip, which leaks layered fills as faint seams.
-  const float x0 = std::floor(acc.x);
-  const float y0 = std::floor(acc.y);
-  const float x1 = std::ceil(acc.right());
-  const float y1 = std::ceil(acc.bottom());
-  acc = {x0, y0, x1 - x0, y1 - y0};
+  if (r.is_empty()) return;
+  const double scale = damage_scale_;
+  const raster::DeviceSpace space{scale, scale, 0.0, 0.0};
+  const raster::PixelRect p = space.snap_out(r);
+  if (p.empty()) return;
+  add_device_damage({static_cast<float>(p.x0), static_cast<float>(p.y0),
+                     static_cast<float>(p.w()),
+                     static_cast<float>(p.h())});
+}
+
+void RootView::add_device_damage(Rect acc) {
+  const double scale = damage_scale_;
+  const double root_w =
+      std::ceil(scale * std::max(0.0f, size().w));
+  const double root_h =
+      std::ceil(scale * std::max(0.0f, size().h));
+  const double x0 = std::max(0.0, static_cast<double>(acc.x));
+  const double y0 = std::max(0.0, static_cast<double>(acc.y));
+  const double x1 =
+      std::min(root_w, static_cast<double>(acc.right()));
+  const double y1 =
+      std::min(root_h, static_cast<double>(acc.bottom()));
+  if (x1 <= x0 || y1 <= y0) return;  // nothing on screen changed
+  acc = {static_cast<float>(x0), static_cast<float>(y0),
+         static_cast<float>(x1 - x0), static_cast<float>(y1 - y0)};
   // Merge with any overlapping rects until the set is disjoint.
   for (bool merged = true; merged;) {
     merged = false;

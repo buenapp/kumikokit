@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,6 +53,32 @@ bool has_line(const std::vector<std::string>& lines, const std::string& want) {
     if (l == want) return true;
   }
   return false;
+}
+
+// Parses complete PID lines written by race helpers. A trailing partial line
+// from a helper killed mid-write is ignored; malformed complete lines yield -1
+// so the caller fails the strict orphan check.
+std::vector<long> complete_helper_pids(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  const std::string content((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+  std::vector<long> pids;
+  size_t start = 0;
+  while (true) {
+    const size_t newline = content.find('\n', start);
+    if (newline == std::string::npos) break;
+    const std::string line = content.substr(start, newline - start);
+    start = newline + 1;
+    if (line.empty()) continue;
+    char* end = nullptr;
+    errno = 0;
+    const long pid = std::strtol(line.c_str(), &end, 10);
+    if (errno != 0 || !end || *end != '\0' || pid <= 0)
+      pids.push_back(-1);
+    else
+      pids.push_back(pid);
+  }
+  return pids;
 }
 
 void write_executable(const std::string& path, const std::string& body) {
@@ -588,6 +616,9 @@ int main() {
   // 10. Race hammer: another thread calls std::exit(0) while main thread of
   // the child is repeatedly launching file dialogs. Must never orphan a live
   // helper past exit, miss an unpublished worker, or terminate abnormally.
+  // Even tries wait until the helper has published a live PID before exiting,
+  // guaranteeing a real helper at exit even on slow startup. Odd tries exit at
+  // varied early delays and do not require a helper to have started.
   const std::string race_bin = root + "/race-bin";
   std::filesystem::create_directories(race_bin, ec);
   bool all_races_ok = true;
@@ -607,16 +638,33 @@ int main() {
     }
     if (rc_child == 0) {
       setenv("PATH", race_bin.c_str(), 1);
-      std::thread t([] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      const bool wait_for_helper = (iter % 2) == 0;
+      using Micros = std::chrono::microseconds;
+      const std::array<Micros, 4> early_delays{Micros{0}, Micros{250},
+                                               Micros{1000}, Micros{3000}};
+      const Micros early_delay = early_delays[static_cast<size_t>(iter / 2)];
+      std::thread exit_thread([iter_pids, wait_for_helper, early_delay] {
+        if (wait_for_helper) {
+          const auto deadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds(4);
+          while (std::chrono::steady_clock::now() < deadline) {
+            const auto pids = complete_helper_pids(iter_pids);
+            if (!pids.empty() && pids.back() > 0 &&
+                kill(static_cast<pid_t>(pids.back()), 0) == 0)
+              std::exit(0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          std::exit(45);  // helper never became live: fail parent check
+        }
+        if (early_delay.count() > 0)
+          std::this_thread::sleep_for(early_delay);
         std::exit(0);
       });
-      for (int i = 0; i < 30; ++i) {
+      exit_thread.detach();
+      for (;;) {
         kumiko::show_open_file_dialog({}, [](kumiko::FileDialogResult) {});
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
-      t.join();
-      _exit(44);
     }
     int rst = 0;
     pid_t rw = 0;
@@ -636,9 +684,7 @@ int main() {
     }
     // Child exited and reaped its own workers' helpers before exit; verify
     // none of the helper PIDs recorded by this run survived as orphans.
-    std::ifstream pin(iter_pids);
-    long hp = -1;
-    while (pin >> hp) {
+    for (const long hp : complete_helper_pids(iter_pids)) {
       total_spawned_helpers++;
       if (hp <= 0) {
         all_races_ok = false;

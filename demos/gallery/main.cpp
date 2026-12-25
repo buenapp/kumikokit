@@ -30,6 +30,7 @@
 #include "kumikokit/ui/slider.h"
 #include "kumikokit/ui/switch.h"
 #include "kumikokit/ui/tabs.h"
+#include "kumikokit/ui/textarea.h"
 #include "kumikokit/ui/textfield.h"
 #include "kumikokit/ui/textview.h"
 #include "kumikokit/ui/tooltip.h"
@@ -1256,7 +1257,7 @@ class GalleryContent final : public View {
     }
   }
 
-  float preferred_height_for_width(float) const override { return 870.0f; }
+  float preferred_height_for_width(float) const override { return 942.0f; }
 
   float category_y(const std::string& category) const {
     if (category == "Text & Inputs") return std::max(0.0f, text_group_->bounds().y - 14.0f);
@@ -1290,9 +1291,9 @@ class GalleryContent final : public View {
     buttons_group_->set_bounds({x_left, y, left_w, 132.0f});
     layout_buttons();
     y += 132.0f + gap;
-    text_group_->set_bounds({x_left, y, left_w, 292.0f});
+    text_group_->set_bounds({x_left, y, left_w, 364.0f});
     layout_text();
-    y += 292.0f + gap;
+    y += 364.0f + gap;
     lists_group_->set_bounds({x_left, y, left_w, 388.0f});
     layout_lists();
 
@@ -1431,6 +1432,15 @@ class GalleryContent final : public View {
 
     text_subhead_ = add_label(text_group_, "TEXT AREA + CLASSIC SCROLLBAR", 10.5f,
                               true, true);
+    textarea_ = text_group_->add_child(std::make_unique<TextArea>());
+    textarea_->set_placeholder("Write a message...");
+    textarea_->set_min_lines(2);
+    textarea_->set_max_lines(4);
+    textarea_->set_text(
+        "Multi-line message box.\nEnter adds a line; Shift+Enter sends.");
+    textarea_->set_on_submit([this](const std::string& text) {
+      status("Send: " + text);
+    });
     text_frame_ = text_group_->add_child(std::make_unique<TextFrameView>());
   }
 
@@ -1450,7 +1460,8 @@ class GalleryContent final : public View {
     search_label_->set_bounds({inner_x, 121.0f, inner_w, 14.0f});
     search_->set_bounds({inner_x, 135.0f, inner_w, 28.0f});
     text_subhead_->set_bounds({inner_x, 173.0f, inner_w, 13.0f});
-    text_frame_->set_bounds({inner_x, 189.0f, inner_w, 89.0f});
+    textarea_->set_bounds({inner_x, 189.0f, inner_w, 64.0f});
+    text_frame_->set_bounds({inner_x, 261.0f, inner_w, 89.0f});
   }
 
   // --- Lists & trees card ------------------------------------------------
@@ -1690,6 +1701,7 @@ class GalleryContent final : public View {
   Label* search_label_ = nullptr;
   TextField* search_ = nullptr;
   Label* text_subhead_ = nullptr;
+  TextArea* textarea_ = nullptr;
   TextFrameView* text_frame_ = nullptr;
   TextField* focused_field_ = nullptr;
 

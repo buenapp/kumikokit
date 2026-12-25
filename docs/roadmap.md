@@ -12,7 +12,8 @@ headless test suite.
 * **View tree**: layout, damage tracking, clipping, focus traversal/traps,
   pointer grab, hover tracking, wheel bubbling.
 * **Widgets**: Button, IconButton, TextField (selection, clipboard, password
-  masking, IME), CheckBox, RadioButton, Switch, ComboBox, Tabs, ProgressBar,
+  masking, IME), TextArea (multi-line wrapping, scrolling, undo/redo, IME),
+  CheckBox, RadioButton, Switch, ComboBox, Tabs, ProgressBar,
   Slider, GroupBox, Tooltip, Label, TextView, ImageView, ScrollView,
   virtualized ListView, SplitView, and styleable tree-row helpers with
   native OS folder icons (Win32, macOS, Unix icon themes, Haiku Tracker)
@@ -34,9 +35,11 @@ headless test suite.
 
 * **Theming polish**: live OS appearance/dark-mode updates and expanded theme
   tokens for additional widget states.
-* **Controls**: editable rich text or multi-line input, table/tree model
-  helpers on top of `ListView`, calendar/date controls, tooltips with delay
-  and placement policies.
+* **Controls**: editable rich text, table/tree model helpers on top of
+  `ListView`, calendar/date controls, tooltips with delay and placement
+  policies.
+* **Known text-area cost**: typing in one 100,000 byte hard line takes about
+  49 ms per character because the whole hard line is laid out again.
 * **Accessibility**: AT-SPI bridge on X11/Wayland, live accessibility change
   notifications, and expanded keyboard navigation coverage.
 * **Input**: X11 IME (IBus/fcitx via D-Bus) and drag-and-drop backends.

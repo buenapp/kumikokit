@@ -9,13 +9,15 @@ namespace kumiko {
 
 class Image;
 
-// Font selection for text drawing/measuring. Regular/bold map to the
-// platform UI font faces; monospace maps to the platform UI mono face
-// (bold+monospace falls back to monospace).
+// Font selection for text drawing/measuring. Bold, italic and monospace
+// combine freely and map to the platform's real faces. When an italic face
+// is not installed, all four raster backends fall back to a slanted upright
+// face (synthetic shear or oblique style), so drawing never fails.
 struct FontSpec {
   float size = 13.0f;
   bool bold = false;
   bool monospace = false;
+  bool italic = false;
 };
 
 // Rasterization target handed to WindowDelegate::on_paint.

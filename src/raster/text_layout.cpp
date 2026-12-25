@@ -4,90 +4,15 @@
 #include <deque>
 
 #include "kumikokit/measure.h"
+#include "raster/text_clusters.h"
 
 namespace kumiko::text {
 
 namespace {
 
-// --- UTF-8 -----------------------------------------------------------------
-
-struct Decoded {
-  uint32_t cp;
-  uint32_t len;  // bytes consumed; never runs past the end of the text
-};
-
-// Truncated or malformed sequences decode to U+FFFD and consume only the
-// bytes that belong to them.
-Decoded decode_cp(std::string_view s, size_t i) {
-  const auto c = static_cast<unsigned char>(s[i]);
-  if (c < 0x80) return {c, 1};
-  uint32_t want = 0;
-  uint32_t cp = 0;
-  if ((c & 0xE0) == 0xC0) { want = 2; cp = c & 0x1F; }
-  else if ((c & 0xF0) == 0xE0) { want = 3; cp = c & 0x0F; }
-  else if ((c & 0xF8) == 0xF0) { want = 4; cp = c & 0x07; }
-  else return {0xFFFD, 1};
-  uint32_t len = 1;
-  while (len < want && i + len < s.size() &&
-         (static_cast<unsigned char>(s[i + len]) & 0xC0) == 0x80) {
-    cp = (cp << 6) | (static_cast<unsigned char>(s[i + len]) & 0x3F);
-    ++len;
-  }
-  return {len == want ? cp : 0xFFFD, len};
-}
-
-bool in(uint32_t cp, uint32_t lo, uint32_t hi) { return cp >= lo && cp <= hi; }
-
-// Combining/extend code points that join the preceding cluster.
-bool is_extend(uint32_t cp) {
-  return in(cp, 0x0300, 0x036F) || in(cp, 0x1AB0, 0x1AFF) ||
-         in(cp, 0x1DC0, 0x1DFF) || in(cp, 0x20D0, 0x20FF) ||
-         in(cp, 0xFE00, 0xFE0F) || in(cp, 0xFE20, 0xFE2F) ||
-         in(cp, 0xE0100, 0xE01EF) || in(cp, 0x1F3FB, 0x1F3FF) ||
-         in(cp, 0xE0020, 0xE007F);
-}
-
-bool is_zwj(uint32_t cp) { return cp == 0x200D; }
-
-bool is_regional(uint32_t cp) { return in(cp, 0x1F1E6, 0x1F1FF); }
-
-// CJK and wide scripts allow a line break between any two clusters.
-bool is_cjk(uint32_t cp) {
-  return in(cp, 0x2E80, 0x2FDF) || in(cp, 0x3000, 0x303F) ||
-         in(cp, 0x3040, 0x30FF) || in(cp, 0x3400, 0x4DBF) ||
-         in(cp, 0x4E00, 0x9FFF) || in(cp, 0xF900, 0xFAFF) ||
-         in(cp, 0xFF00, 0xFFEF) || in(cp, 0x20000, 0x2FA1F);
-}
-
-// Splits `s` into grapheme-ish clusters, returning their byte lengths.
-std::vector<uint32_t> cluster_lengths(std::string_view s) {
-  std::vector<uint32_t> out;
-  size_t i = 0;
-  while (i < s.size()) {
-    const size_t start = i;
-    const Decoded first = decode_cp(s, i);
-    i += first.len;
-    if (first.cp == '\r' && i < s.size() && s[i] == '\n')
-      ++i;  // CRLF one cluster
-    bool regional = is_regional(first.cp);
-    while (i < s.size()) {
-      const Decoded next = decode_cp(s, i);
-      if (is_extend(next.cp)) {
-        i += next.len;
-      } else if (is_zwj(next.cp)) {
-        i += next.len;  // ZWJ joins the following cluster as well
-        if (i < s.size()) i += decode_cp(s, i).len;
-      } else if (regional && is_regional(next.cp)) {
-        i += next.len;
-        regional = false;  // RI pairs only
-      } else {
-        break;
-      }
-    }
-    out.push_back(static_cast<uint32_t>(i - start));
-  }
-  return out;
-}
+using utf8::cluster_lengths;
+using utf8::decode_cp;
+using utf8::is_cjk;
 
 uint32_t cluster_first_cp(std::string_view all, size_t byte_offset) {
   return decode_cp(all, byte_offset).cp;
@@ -109,6 +34,51 @@ struct Item {
 };
 
 }  // namespace
+
+Layout::Layout(const Layout& other) { *this = other; }
+
+Layout& Layout::operator=(const Layout& other) {
+  if (this == &other) return *this;
+  base_font_ = other.base_font_;
+  base_color_ = other.base_color_;
+  runs_ = other.runs_;
+  all_text_ = other.all_text_;
+  clusters_ = other.clusters_;
+  glyph_count_ = other.glyph_count_;
+  lines_ = other.lines_;
+  fragments_ = other.fragments_;
+  height_ = other.height_;
+  rebind_views();
+  return *this;
+}
+
+Layout::Layout(Layout&& other) noexcept { *this = std::move(other); }
+
+Layout& Layout::operator=(Layout&& other) noexcept {
+  if (this == &other) return *this;
+  base_font_ = other.base_font_;
+  base_color_ = other.base_color_;
+  runs_ = std::move(other.runs_);
+  all_text_ = std::move(other.all_text_);
+  clusters_ = std::move(other.clusters_);
+  glyph_count_ = other.glyph_count_;
+  lines_ = std::move(other.lines_);
+  fragments_ = std::move(other.fragments_);
+  height_ = other.height_;
+  rebind_views();
+  return *this;
+}
+
+void Layout::rebind_views() {
+  for (Fragment& f : fragments_) {
+    const size_t length = f.text.size();
+    f.text = {all_text_.data() + f.text_offset, length};
+    if (f.run < runs_.size())
+      f.href = runs_[f.run].style.href;
+    else
+      f.href = {};
+  }
+}
 
 void Layout::set_base_style(FontSpec font, Color color) {
   base_font_ = font;
@@ -307,6 +277,7 @@ void Layout::layout(float max_width) {
           if (same_line && prev.font.size == style_of(it->run).font.size &&
               prev.font.bold == style_of(it->run).font.bold &&
               prev.font.monospace == style_of(it->run).font.monospace &&
+              prev.font.italic == style_of(it->run).font.italic &&
               prev.link == style_of(it->run).link &&
               prev.href == style_of(it->run).href &&
               prev.color == style_of(it->run).color &&
@@ -331,6 +302,8 @@ void Layout::layout(float max_width) {
           f.bounds = {x, y, it->width, pl.height};
           f.glyph_start = line_glyph;
           f.glyph_count = it->cluster_count;
+          f.text_offset = it->byte_start;
+          f.run = it->run;
           line.fragments.push_back(fragments_.size());
           fragments_.push_back(f);
           x += it->width;

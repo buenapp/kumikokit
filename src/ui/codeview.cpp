@@ -56,6 +56,26 @@ void CodeView::set_padding(float padding) {
   invalidate();
 }
 
+void CodeView::set_selection_color(Color color) {
+  selection_color_ = color;
+  invalidate();
+}
+
+void CodeView::set_gutter_color(Color color) {
+  gutter_color_ = color;
+  invalidate();
+}
+
+void CodeView::set_gutter_text_color(Color color) {
+  gutter_text_color_ = color;
+  invalidate();
+}
+
+void CodeView::set_gutter_separator_color(Color color) {
+  gutter_separator_color_ = color;
+  invalidate();
+}
+
 std::pair<uint32_t, uint32_t> CodeView::selection() const {
   if (!has_selection_ || anchor_ == caret_) return {0, 0};
   return anchor_ < caret_ ? std::pair{anchor_, caret_}
@@ -143,17 +163,23 @@ void CodeView::on_paint(Canvas& canvas) {
   const Color surface = background_.value_or(tc.field_bg);
   canvas.fill_rect({0, 0, s.w, s.h}, surface);
 
+  const Color gutter_background =
+      gutter_color_.value_or(mix(surface, tc.panel, 0.55f));
+  const Color gutter_separator =
+      gutter_separator_color_.value_or(tc.bevel_shadow);
+  const Color gutter_text = gutter_text_color_.value_or(tc.text_disabled);
   if (line_numbers_) {
     const float sx = separator_x();
-    canvas.fill_rect({0, 0, sx, s.h}, mix(surface, tc.panel, 0.55f));
-    canvas.stroke_line({sx + 0.5f, 0}, {sx + 0.5f, s.h}, tc.bevel_shadow,
+    canvas.fill_rect({0, 0, sx, s.h}, gutter_background);
+    canvas.stroke_line({sx + 0.5f, 0}, {sx + 0.5f, s.h}, gutter_separator,
                        1.0f);
   }
 
   const Point origin{code_x(), padding_};
   auto [b, e] = selection();
   if (b != e)
-    layout_.draw_selection(canvas, origin, b, e, tc.selection);
+    layout_.draw_selection(canvas, origin, b, e,
+                           selection_color_.value_or(tc.selection));
   layout_.draw(canvas, origin);
 
   if (line_numbers_) {
@@ -183,7 +209,7 @@ void CodeView::on_paint(Canvas& canvas) {
       const float tw = measure_ui_text(label, nf);
       const float baseline =
           padding_ + line.y + line.height * 0.8f;
-      canvas.draw_text(label, {right - tw, baseline}, nf, tc.text_disabled);
+      canvas.draw_text(label, {right - tw, baseline}, nf, gutter_text);
     }
   }
 }

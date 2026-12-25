@@ -44,10 +44,19 @@ namespace platform {
 // Path to the platform's default UI font file (e.g. Segoe UI on Windows).
 std::string default_ui_font_path();
 
-enum class FontRole { kRegular, kBold, kMonospace };
+enum class FontRole {
+  kRegular,
+  kBold,
+  kMonospace,
+  kItalic,
+  kBoldItalic,
+  kMonospaceBold,
+  kMonospaceItalic,
+  kMonospaceBoldItalic,
+};
 
 // Path to the platform UI font file for a role (e.g. segoeui/segoeuib/
-// consola on Windows).
+// segoeuii/segoeuiz and the Consolas family on Windows).
 std::string ui_font_path(FontRole role);
 
 }  // namespace platform

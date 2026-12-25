@@ -61,6 +61,21 @@ class Theme {
   // platform-resolved colors.
   static void set_override(const ThemeColors& colors);
   static void clear_override();
+
+  // Installs an override for the lifetime of the scope and restores the
+  // palette that was active before it (including no override) on exit,
+  // whether by return or exception.
+  class Scope {
+   public:
+    explicit Scope(const ThemeColors& colors);
+    ~Scope();
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+   private:
+    ThemeColors previous_{};
+    bool had_override_ = false;
+  };
 };
 
 namespace platform {

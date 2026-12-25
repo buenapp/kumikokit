@@ -84,7 +84,7 @@ class HaikuCanvas final : public Canvas, private TextMeasurer {
 
   BBitmap* bitmap_ = nullptr;
   BView* view_ = nullptr;
-  std::map<std::tuple<int, bool, bool>, TextFont> fonts_;
+  std::map<std::tuple<int, bool, bool, bool>, TextFont> fonts_;
   std::vector<raster::DeviceSpace> saved_;
   raster::DeviceSpace space_;
   int width_px_ = 0;

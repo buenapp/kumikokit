@@ -54,4 +54,15 @@ void Theme::set_override(const ThemeColors& colors) {
 
 void Theme::clear_override() { g_has_override = false; }
 
+Theme::Scope::Scope(const ThemeColors& colors)
+    : previous_(g_override), had_override_(g_has_override) {
+  g_override = colors;
+  g_has_override = true;
+}
+
+Theme::Scope::~Scope() {
+  g_override = previous_;
+  g_has_override = had_override_;
+}
+
 }  // namespace kumiko

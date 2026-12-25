@@ -193,6 +193,8 @@ uint32_t map_byte_to_vk(uint8_t b, bool ctrl_or_alt) {
     case B_RIGHT_ARROW: return kKeyRight;
     case B_HOME: return kKeyHome;
     case B_END: return kKeyEnd;
+    case B_PAGE_UP: return kKeyPageUp;
+    case B_PAGE_DOWN: return kKeyPageDown;
     case B_TAB: return kKeyTab;
     case B_SPACE: return kKeySpace;
     case B_UP_ARROW: return kKeyUp;
@@ -946,9 +948,26 @@ std::string platform::default_ui_font_path() {
 
 std::string platform::ui_font_path(platform::FontRole role) {
   const char* file = "NotoSans-Regular.ttf";
-  if (role == platform::FontRole::kBold) file = "NotoSans-Bold.ttf";
-  if (role == platform::FontRole::kMonospace)
-    file = "NotoSansMono-Regular.ttf";
+  switch (role) {
+    case platform::FontRole::kRegular: file = "NotoSans-Regular.ttf"; break;
+    case platform::FontRole::kBold: file = "NotoSans-Bold.ttf"; break;
+    case platform::FontRole::kMonospace:
+      file = "NotoSansMono-Regular.ttf";
+      break;
+    case platform::FontRole::kItalic: file = "NotoSans-Italic.ttf"; break;
+    case platform::FontRole::kBoldItalic:
+      file = "NotoSans-BoldItalic.ttf";
+      break;
+    case platform::FontRole::kMonospaceBold:
+      file = "NotoSansMono-Bold.ttf";
+      break;
+    case platform::FontRole::kMonospaceItalic:
+      file = "NotoSansMono-Italic.ttf";
+      break;
+    case platform::FontRole::kMonospaceBoldItalic:
+      file = "NotoSansMono-BoldItalic.ttf";
+      break;
+  }
   return std::string("/boot/system/data/fonts/ttfonts/") + file;
 }
 

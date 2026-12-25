@@ -81,6 +81,8 @@ uint32_t vk_from_keycode(unsigned short key_code, NSString* unmodified) {
     case 0x7E: return kKeyUp;          // kVK_UpArrow
     case 0x73: return kKeyHome;        // kVK_Home
     case 0x77: return kKeyEnd;         // kVK_End
+    case 0x74: return kKeyPageUp;      // kVK_PageUp
+    case 0x79: return kKeyPageDown;    // kVK_PageDown
     default: break;
   }
   if ([unmodified length] > 0) {
@@ -996,7 +998,14 @@ std::string platform::ui_font_path(platform::FontRole role) {
     case platform::FontRole::kBold:
       return "/System/Library/Fonts/Supplemental/Arial Bold.ttf";
     case platform::FontRole::kMonospace:
+    case platform::FontRole::kMonospaceBold:
+    case platform::FontRole::kMonospaceItalic:
+    case platform::FontRole::kMonospaceBoldItalic:
       return "/System/Library/Fonts/Menlo.ttc";
+    case platform::FontRole::kItalic:
+      return "/System/Library/Fonts/Supplemental/Arial Italic.ttf";
+    case platform::FontRole::kBoldItalic:
+      return "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf";
     case platform::FontRole::kRegular:
       break;
   }

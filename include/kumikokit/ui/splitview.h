@@ -41,8 +41,8 @@ class SplitView : public View {
 
   // Main-axis coordinate where the divider hit strip begins (px).
   float divider_position() const;
-  // Draggable strip in view-local coordinates (the visual line is the
-  // 1px center of this strip).
+  // Draggable strip in view-local coordinates (painted chrome with a
+  // centered 1px line, widened to 2px while dragging).
   Rect divider_rect() const;
 
   void layout() override;

@@ -26,6 +26,10 @@ inline uint32_t map_keysym(xkb_keysym_t sym) {
     case XKB_KEY_KP_Home: return kKeyHome;
     case XKB_KEY_End:
     case XKB_KEY_KP_End: return kKeyEnd;
+    case XKB_KEY_Prior:
+    case XKB_KEY_KP_Prior: return kKeyPageUp;
+    case XKB_KEY_Next:
+    case XKB_KEY_KP_Next: return kKeyPageDown;
     case XKB_KEY_Tab:
     case XKB_KEY_ISO_Left_Tab: return kKeyTab;  // Shift+Tab
     case XKB_KEY_space: return kKeySpace;

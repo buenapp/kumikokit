@@ -44,9 +44,14 @@ loop services: portable LoopCore + per-backend hooks (src/core)
   returns.
 * `Canvas` works in logical DIP coordinates and provides rects, rounded rects,
   gradients, lines, text measurement/drawing, clip stacks, save/restore and
-  translate. Native Direct2D/DirectWrite, Core Graphics/Core Text and Haiku
-  BView/BFont canvases are the default on those platforms; Blend2D remains the
-  portable raster fallback.
+  translate. `FontSpec` combines size, bold, italic and monospace; all eight
+  combinations use the platform's real faces in measuring and drawing. When an
+  italic face is not installed, all backends fall back to a synthetically
+  slanted upright face (Blend2D, Core Graphics, Haiku and Direct2D shear, or the
+  upright DirectWrite format if italic creation fails), so drawing never fails.
+  Native Direct2D/DirectWrite, Core
+  Graphics/Core Text and Haiku BView/BFont canvases are the default on those
+  platforms; Blend2D remains the portable raster fallback.
 * `Image` decodes PNG/JPEG/BMP and wraps straight-alpha RGBA pixels via
   `Image::from_rgba()`; it also exports straight-alpha RGBA for platform APIs
   such as window icons.
@@ -89,14 +94,21 @@ loop services: portable LoopCore + per-backend hooks (src/core)
   accessible name and hover callback for tooltips), `CheckBox`, `RadioButton`
   and `Switch` with optional tri-state support on check boxes.
 * Input and selection: `TextField` (editing, grapheme-aware caret/selection,
-  clipboard, password masking, disabled state, IME composition), `ComboBox`
+  clipboard, password masking, disabled state, IME composition), `TextArea`
+  (multi-line UTF-8 editing with LF-normalized hard breaks, soft wrap,
+  min/max line growth, vertical scrolling, word/line/page navigation, mouse
+  selection, clipboard, grouped bounded undo/redo, inline IME preedit, key
+  hook and accessibility; shares `TextEditModel` text/caret/selection/history
+  with `TextField`), `ComboBox`
   (in-window popup list overlay), `Slider`, `ProgressBar` and `Tabs`.
 * Content: `Label`, `TextView` (multi-style wrapping rich text, grapheme
   selection, clickable links, copy), `CodeView` (read-only monospace
   rich-text code surface with optional line-number gutter, padded wrapping
   layout, grapheme selection, Ctrl+C copy and Ctrl+A select all),
   `ImageView` (aspect-fit, alt-text a11y), `ListView` over a model with
-  virtualized row recycling and variable row heights, `ScrollView` with
+  virtualized row recycling and variable row heights (optional lazy row
+  height estimates, incremental append, insert, change and removal updates,
+  first-visible-row anchoring and opt-in bottom pinning), `ScrollView` with
   wheel bubbling and scrollbar dragging.
 * Tree rows: `ui/tree_row.h` provides `TreeStyle` presets
   (`classic_modern_style()`, `sharp_classic_style()`, `modern_style()`)

@@ -48,17 +48,13 @@ std::unique_ptr<View> View::remove_child(View* child) {
   }
   std::unique_ptr<View> owned = std::move(*it);
   children_.erase(it);
-  Rect vacated{};
   if (r) {
-    const Point p = owned->point_to_root({0, 0});
-    vacated = {p.x, p.y, owned->bounds().w, owned->bounds().h};
     report_removed(owned.get(), *r);
+    // The detached subtree is no longer painted; invalidate the area it
+    // occupied while its parent chain still maps to device pixels.
+    r->invalidate_view(*owned);
   }
   owned->parent_ = nullptr;
-  // The detached subtree is no longer painted; invalidate the area it
-  // occupied so backends with retained frame buffers (and damage-tracked
-  // painting) repaint what was underneath it.
-  if (r && !vacated.is_empty()) r->invalidate_rect(vacated);
   return owned;
 }
 
@@ -150,10 +146,7 @@ Point View::point_from_root(Point p) const {
 }
 
 void View::invalidate() {
-  if (RootView* r = root()) {
-    const Point p = point_to_root({0, 0});
-    r->invalidate_rect({p.x, p.y, bounds_.w, bounds_.h});
-  }
+  if (RootView* r = root()) r->invalidate_view(*this);
 }
 
 bool View::a11y_perform(a11y::Action action, std::string_view, double) {

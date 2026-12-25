@@ -80,6 +80,7 @@ class D2DCanvas final : public Canvas, private TextMeasurer {
     // Baseline offset from the layout box top, in device pixels.
     float ascent_px = 0.0f;
     float line_height_px = 0.0f;
+    bool synthetic_italic = false;
   };
 
   const TextFormat* format_for(const FontSpec& font);
@@ -90,7 +91,7 @@ class D2DCanvas final : public Canvas, private TextMeasurer {
   Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> rt_;
   Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
   Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
-  std::map<std::tuple<int, bool, bool>, TextFormat> formats_;
+  std::map<std::tuple<int, bool, bool, bool>, TextFormat> formats_;
   std::vector<raster::DeviceSpace> saved_;
   raster::DeviceSpace space_;
   std::vector<uint8_t> image_scratch_;

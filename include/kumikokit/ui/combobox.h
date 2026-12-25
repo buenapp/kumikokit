@@ -30,6 +30,13 @@ class ComboBox : public View {
     on_changed_ = std::move(cb);
   }
 
+  // Width of the right-hand arrow button in logical pixels; default 22.
+  // The arrow glyph scales with this width.
+  void set_arrow_width(float width);
+  float arrow_width() const { return arrow_width_; }
+  // Arrow button rectangle in view-local coordinates (test/geometry).
+  Rect arrow_rect() const;
+
   void open();
 
   bool can_focus() const override { return enabled_; }
@@ -63,6 +70,7 @@ class ComboBox : public View {
   int selected_ = -1;
   bool enabled_ = true;
   bool hovered_ = false;
+  float arrow_width_ = 22.0f;
   Popup* popup_ = nullptr;
   std::function<void(int, const std::string&)> on_changed_;
 };

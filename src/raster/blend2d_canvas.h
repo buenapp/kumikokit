@@ -9,6 +9,16 @@
 
 namespace kumiko {
 
+namespace raster {
+
+// Creates a face from `data` matching the requested weight and italic style.
+// Single-face files always load face 0; collections fail when no face has
+// the requested style so the canvas can fall back to an upright slanted face.
+bool create_face_for_style(BLFontFace& face, const BLFontData& data, bool bold,
+                           bool italic);
+
+}  // namespace raster
+
 // Canvas implementation over Blend2D. One instance per window; the platform
 // backend calls attach() on resize, begin_frame() before on_paint and
 // end_frame() after, then blits image() to the screen.
@@ -56,8 +66,12 @@ class Blend2DCanvas final : public Canvas {
  private:
   // `scale` is the device scale glyphs are rasterized at: text is drawn
   // with the transform dropped, at a whole-pixel font size.
-  BLFont font_for(const FontSpec& font, double scale);
-  const BLFontFace* face_for(const FontSpec& font);
+  struct PreparedFont {
+    BLFont font;
+    bool synthetic_italic = false;
+  };
+  PreparedFont font_for(const FontSpec& font, double scale);
+  const BLFontFace* face_for(const FontSpec& font, bool* synthetic_italic);
 
   BLImage image_;
   int width_px_ = 0;
@@ -65,14 +79,12 @@ class Blend2DCanvas final : public Canvas {
   float scale_ = 1.0f;
   std::optional<BLContext> ctx_;
 
-  // Regular face is set explicitly via set_default_font_path; bold and
-  // monospace faces load lazily from platform::ui_font_path.
-  BLFontFace face_;
-  bool face_ok_ = false;
-  std::optional<BLFontFace> bold_face_;
-  bool bold_ok_ = false;
-  std::optional<BLFontFace> mono_face_;
-  bool mono_ok_ = false;
+  // One cached face per platform::FontRole. The regular face is set
+  // explicitly via set_default_font_path; the other roles load lazily.
+  // Missing italic faces fall back to a slanted upright face.
+  std::optional<BLFontFace> faces_[8];
+  bool face_tried_[8] = {};
+  bool face_ok_[8] = {};
 };
 
 }  // namespace kumiko

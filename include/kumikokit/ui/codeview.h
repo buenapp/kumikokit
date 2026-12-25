@@ -34,6 +34,14 @@ class CodeView : public View {
     background_ = color;
     invalidate();
   }
+  // Per-widget color overrides; unset values follow the active Theme.
+  // Selection is the selected text wash, gutter_color is the line-number
+  // gutter background, and the text/separator setters color its label and
+  // border.
+  void set_selection_color(Color color);
+  void set_gutter_color(Color color);
+  void set_gutter_text_color(Color color);
+  void set_gutter_separator_color(Color color);
   // Test seam; defaults to the platform clipboard.
   void set_clipboard(Clipboard* clipboard) { clipboard_ = clipboard; }
 
@@ -72,6 +80,10 @@ class CodeView : public View {
   uint32_t anchor_ = 0, caret_ = 0;
   float padding_ = 12.0f;
   std::optional<Color> background_;
+  std::optional<Color> selection_color_;
+  std::optional<Color> gutter_color_;
+  std::optional<Color> gutter_text_color_;
+  std::optional<Color> gutter_separator_color_;
   Clipboard* clipboard_ = nullptr;
 };
 

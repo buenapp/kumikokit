@@ -10,8 +10,11 @@ namespace kumiko {
 struct MouseEvent;
 struct KeyEvent;
 
-// Region of the window that needs repainting, in root coordinates.
-// `full` covers the whole client area (initial state and resizes).
+// Region of the window that needs repainting, in whole device pixels at
+// the scale of the most recent paint (the canvas attach scale for that
+// paint). Damage rects are never mixed across scales: if the next paint
+// uses another scale, the whole client area is damaged. `full` covers the
+// whole client area (initial state, resizes, and scale changes).
 struct Damage {
   bool full = true;
   std::vector<Rect> rects;
@@ -73,8 +76,12 @@ class RootView : public View {
 
   // Marks the whole window damaged.
   void invalidate() override;
-  // Marks a root-coordinates rect damaged; overlapping rects merge and
-  // the list collapses to its bounding union past kMaxDamageRects.
+  // Marks a view's painted area damaged in device pixels at the scale kept
+  // by this Root, using the same per-view translation rounding as painting.
+  void invalidate_view(const View& view);
+  // Marks a root-logical-coordinates rect damaged at the scale kept by
+  // this Root; overlapping rects merge and the list collapses to its
+  // bounding union past kMaxDamageRects.
   void invalidate_rect(const Rect& r);
   // Returns the accumulated damage and resets it to empty.
   Damage take_damage();
@@ -84,6 +91,7 @@ class RootView : public View {
   static constexpr size_t kMaxDamageRects = 16;
 
   void collect_focusable(View* v, std::vector<View*>* out);
+  void add_device_damage(Rect acc);
   void notify_damage();
   void cancel_press();
   void update_cursor(CursorShape shape);
@@ -94,6 +102,7 @@ class RootView : public View {
   View* focus_trap_ = nullptr;
   int buttons_down_ = 0;
   Damage damage_;
+  double damage_scale_ = 1.0;
   bool input_blocked_ = false;
   CursorShape cursor_shape_ = CursorShape::Default;
   std::function<void()> invalidate_cb_;

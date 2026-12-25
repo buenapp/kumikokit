@@ -19,8 +19,28 @@ inline std::string ui_font_path(platform::FontRole role) {
       "/usr/share/fonts/TTF",  // Arch
   };
   const char* file = "DejaVuSans.ttf";
-  if (role == platform::FontRole::kBold) file = "DejaVuSans-Bold.ttf";
-  if (role == platform::FontRole::kMonospace) file = "DejaVuSansMono.ttf";
+  switch (role) {
+    case platform::FontRole::kRegular: file = "DejaVuSans.ttf"; break;
+    case platform::FontRole::kBold: file = "DejaVuSans-Bold.ttf"; break;
+    case platform::FontRole::kMonospace:
+      file = "DejaVuSansMono.ttf";
+      break;
+    case platform::FontRole::kItalic:
+      file = "DejaVuSans-Oblique.ttf";
+      break;
+    case platform::FontRole::kBoldItalic:
+      file = "DejaVuSans-BoldOblique.ttf";
+      break;
+    case platform::FontRole::kMonospaceBold:
+      file = "DejaVuSansMono-Bold.ttf";
+      break;
+    case platform::FontRole::kMonospaceItalic:
+      file = "DejaVuSansMono-Oblique.ttf";
+      break;
+    case platform::FontRole::kMonospaceBoldItalic:
+      file = "DejaVuSansMono-BoldOblique.ttf";
+      break;
+  }
   std::string first;
   for (const char* dir : kDirs) {
     std::string path = std::string(dir) + "/" + file;

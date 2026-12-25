@@ -17,7 +17,8 @@ namespace {
 constexpr float kRowHeight = 22.0f;
 constexpr float kPopupPad = 2.0f;
 constexpr float kFontSize = 12;
-constexpr float kArrowWidth = 22.0f;
+constexpr float kDefaultArrowWidth = 22.0f;
+constexpr float kMinArrowWidth = 8.0f;
 }  // namespace
 
 class ComboBox::Popup final : public OverlayLayer {
@@ -184,6 +185,25 @@ void ComboBox::set_enabled(bool enabled) {
   invalidate();
 }
 
+void ComboBox::set_arrow_width(float width) {
+  const float clamped =
+      std::isfinite(width) ? std::max(kMinArrowWidth, width)
+                           : kDefaultArrowWidth;
+  if (arrow_width_ == clamped) return;
+  arrow_width_ = clamped;
+  invalidate();
+}
+
+Rect ComboBox::arrow_rect() const {
+  const Size s = size();
+  if (s.w <= 4.0f || s.h <= 4.0f) return {};
+  const Rect inner{1.0f, 1.0f, s.w - 2.0f, s.h - 2.0f};
+  const float arrow_x =
+      std::max(inner.x + 4.0f, inner.right() - arrow_width_);
+  return {arrow_x, inner.y, std::max(0.0f, inner.right() - arrow_x),
+          inner.h};
+}
+
 void ComboBox::choose(int index) {
   if (!enabled_ || index < 0 || index >= static_cast<int>(items_.size()))
     return;
@@ -300,8 +320,7 @@ void ComboBox::on_paint(Canvas& canvas) {
     canvas.stroke_rounded_rect(r, 3.0f, t.accent, 1.8f);
   }
   // Raised arrow button on the right.
-  const float arrow_x = std::max(inner.x + 4.0f, inner.right() - kArrowWidth);
-  const Rect arrow{arrow_x, inner.y, inner.right() - arrow_x, inner.h};
+  const Rect arrow = arrow_rect();
   canvas.fill_rounded_rect(arrow, 2.0f,
                            enabled_ ? mix(t.control_border, t.bevel_light, 0.35f)
                                     : t.bevel_shadow);
@@ -314,9 +333,11 @@ void ComboBox::on_paint(Canvas& canvas) {
   }
   canvas.stroke_line({arrow.x, inner.y + 2.0f}, {arrow.x, inner.bottom() - 2.0f},
                      mix(t.control_border, t.bevel_shadow, 0.35f), 1.0f);
+  const float glyph_half =
+      4.0f * std::clamp(arrow_width_ / kDefaultArrowWidth, 0.5f, 1.5f);
   widget_style::draw_down_arrow(
-      canvas, {arrow.x + arrow.w * 0.5f, arrow.y + arrow.h * 0.5f}, 4.0f,
-      enabled_ ? t.text : t.text_disabled);
+      canvas, {arrow.x + arrow.w * 0.5f, arrow.y + arrow.h * 0.5f},
+      glyph_half, enabled_ ? t.text : t.text_disabled);
 
   const std::string shown = value();
   const float baseline = s.h * 0.5f + kFontSize * 0.35f;

@@ -3,7 +3,14 @@
 // checks that fractional geometry lands on whole device pixels.
 // Usage: smoke_raster <font.ttf> [out.png]
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
 
 #include "../src/raster/blend2d_canvas.h"
 
@@ -28,6 +35,62 @@ uint32_t pixel(const BLImageData& data, int x, int y) {
 
 constexpr uint32_t kWhite = 0xFFFFFFFFu;
 constexpr uint32_t kBlack = 0xFF000000u;
+
+uint16_t read_be16(const uint8_t* p) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+uint32_t read_be32(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) |
+         (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | p[3];
+}
+
+void write_be32(uint8_t* p, uint32_t value) {
+  p[0] = static_cast<uint8_t>(value >> 24);
+  p[1] = static_cast<uint8_t>(value >> 16);
+  p[2] = static_cast<uint8_t>(value >> 8);
+  p[3] = static_cast<uint8_t>(value);
+}
+
+std::vector<uint8_t> read_bytes(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+}
+
+// Builds a TrueType collection from standalone font files so collection
+// face selection can be exercised without depending on system collections.
+std::vector<uint8_t> make_collection(
+    const std::vector<std::filesystem::path>& paths) {
+  std::vector<std::vector<uint8_t>> fonts;
+  for (const auto& path : paths) {
+    auto bytes = read_bytes(path);
+    if (bytes.size() < 12) return {};
+    fonts.push_back(std::move(bytes));
+  }
+  std::vector<uint8_t> out(12 + 4 * fonts.size(), 0);
+  const uint8_t tag[4] = {'t', 't', 'c', 'f'};
+  std::copy(tag, tag + 4, out.begin());
+  write_be32(out.data() + 4, 0x00010000u);
+  write_be32(out.data() + 8, static_cast<uint32_t>(fonts.size()));
+  size_t end = out.size();
+  for (size_t fi = 0; fi < fonts.size(); ++fi) {
+    const size_t base = (end + 3) & ~size_t{3};
+    out.resize(base + fonts[fi].size());
+    std::copy(fonts[fi].begin(), fonts[fi].end(), out.begin() + base);
+    write_be32(out.data() + 12 + 4 * fi, static_cast<uint32_t>(base));
+    const uint16_t tables = read_be16(out.data() + base + 4);
+    if (fonts[fi].size() < 12 + size_t{tables} * 16) return {};
+    for (uint16_t ti = 0; ti < tables; ++ti) {
+      uint8_t* record = out.data() + base + 12 + size_t{ti} * 16;
+      write_be32(record + 8,
+                 read_be32(record + 8) + static_cast<uint32_t>(base));
+    }
+    end = base + fonts[fi].size();
+  }
+  return out;
+}
 
 }  // namespace
 
@@ -151,6 +214,152 @@ int main(int argc, char** argv) {
   CHECK(pixel(data, 110, 80) == kBlack);
   CHECK(pixel(data, 110, 139) == kBlack);
   CHECK(pixel(data, 110, 140) == kWhite);
+
+  // Bold, italic and monospace combinations measure, draw and differ.
+  auto render = [&](const kumiko::FontSpec& font) {
+    canvas.begin_frame();
+    canvas.fill_rect({0, 0, 240, 120}, kumiko::colors::kWhite);
+    canvas.draw_text("Kumiko italic 123", {12, 70}, font,
+                     kumiko::colors::kBlack);
+    canvas.end_frame();
+    BLImageData rendered;
+    bl_image_get_data(&canvas.image(), &rendered);
+    std::vector<uint32_t> pixels(
+        static_cast<size_t>(rendered.size.w) *
+        static_cast<size_t>(rendered.size.h));
+    for (int y = 0; y < rendered.size.h; ++y)
+      for (int x = 0; x < rendered.size.w; ++x)
+        pixels[static_cast<size_t>(y) * rendered.size.w + x] =
+            pixel(rendered, x, y);
+    return pixels;
+  };
+  for (int mask = 0; mask < 8; ++mask) {
+    const kumiko::FontSpec font{14.0f, (mask & 1) != 0, (mask & 2) != 0,
+                                (mask & 4) != 0};
+    CHECK(canvas.measure_text("Kumiko italic 123", font) > 0.0f);
+    const auto pixels = render(font);
+    bool has_ink = false;
+    for (uint32_t px : pixels)
+      if (px != kWhite) {
+        has_ink = true;
+        break;
+      }
+    CHECK(has_ink);
+  }
+  for (int bold = 0; bold < 2; ++bold) {
+    for (int mono = 0; mono < 2; ++mono) {
+      const kumiko::FontSpec upright{14.0f, bold != 0, mono != 0, false};
+      const kumiko::FontSpec italic{14.0f, bold != 0, mono != 0, true};
+      const auto a = render(upright);
+      const auto b = render(italic);
+      bool differs = false;
+      for (size_t i = 0; i < a.size(); ++i)
+        if (a[i] != b[i]) {
+          differs = true;
+          break;
+        }
+      CHECK(differs);
+    }
+  }
+
+  // Font collections select the requested face instead of always face 0.
+  struct FaceRequest {
+    bool bold;
+    bool italic;
+  };
+  const FaceRequest all_styles[] = {
+      {false, false}, {true, false}, {false, true}, {true, true}};
+  const std::filesystem::path font_path(argv[1]);
+  const std::string font_name = font_path.filename().string();
+  struct SiblingFont {
+    const char* name;
+    bool bold;
+    bool italic;
+  };
+  std::vector<SiblingFont> siblings;
+  if (font_name == "DejaVuSans.ttf")
+    siblings = {{"DejaVuSans-Bold.ttf", true, false},
+                {"DejaVuSans-Oblique.ttf", false, true},
+                {"DejaVuSans-BoldOblique.ttf", true, true}};
+  else if (font_name == "NotoSans-Regular.ttf")
+    siblings = {{"NotoSans-Bold.ttf", true, false},
+                {"NotoSans-Italic.ttf", false, true},
+                {"NotoSans-BoldItalic.ttf", true, true}};
+  if (!siblings.empty()) {
+    std::vector<std::filesystem::path> faces{font_path};
+    std::vector<FaceRequest> provided{{false, false}};
+    std::string missing;
+    for (const SiblingFont& sibling : siblings) {
+      const auto path = font_path.parent_path() / sibling.name;
+      if (!std::filesystem::exists(path)) {
+        if (!missing.empty()) missing += ", ";
+        missing += sibling.name;
+        continue;
+      }
+      faces.push_back(path);
+      provided.push_back({sibling.bold, sibling.italic});
+    }
+    printf("font collection test: %zu/%zu faces, left out: %s\n",
+           faces.size(), siblings.size() + 1,
+           missing.empty() ? "(none)" : missing.c_str());
+    const auto collection = make_collection(faces);
+    BLFontData data;
+    CHECK(data.create_from_data(collection.data(), collection.size()) ==
+          BL_SUCCESS);
+    CHECK(data.is_collection());
+    CHECK(data.face_count() == faces.size());
+    for (const FaceRequest& request : provided) {
+      BLFontFace face;
+      CHECK(kumiko::raster::create_face_for_style(face, data, request.bold,
+                                                  request.italic));
+      CHECK(face.is_valid());
+      CHECK((face.style() != BL_FONT_STYLE_NORMAL) == request.italic);
+      CHECK((face.weight() >= BL_FONT_WEIGHT_SEMI_BOLD) == request.bold);
+    }
+    // Collections without an italic face fail italic requests so the
+    // canvas can fall back to a slanted upright face.
+    std::vector<std::filesystem::path> upright_faces;
+    for (size_t i = 0; i < provided.size(); ++i)
+      if (!provided[i].italic) upright_faces.push_back(faces[i]);
+    const auto upright = make_collection(upright_faces);
+    BLFontData upright_data;
+    CHECK(upright_data.create_from_data(upright.data(), upright.size()) ==
+          BL_SUCCESS);
+    BLFontFace missing_face;
+    CHECK(!kumiko::raster::create_face_for_style(missing_face, upright_data,
+                                                 false, true));
+    CHECK(!kumiko::raster::create_face_for_style(missing_face, upright_data,
+                                                 true, true));
+    BLFontFace regular;
+    CHECK(kumiko::raster::create_face_for_style(regular, upright_data, false,
+                                                false));
+    CHECK(regular.is_valid() && regular.face_index() == 0);
+  }
+#ifdef __APPLE__
+  // The real macOS collection must provide every style from Menlo.ttc.
+  {
+    BLFontData menlo;
+    CHECK(menlo.create_from_file("/System/Library/Fonts/Menlo.ttc") ==
+          BL_SUCCESS);
+    CHECK(menlo.is_collection());
+    for (const FaceRequest& request : all_styles) {
+      BLFontFace face;
+      CHECK(kumiko::raster::create_face_for_style(face, menlo, request.bold,
+                                                  request.italic));
+      CHECK(face.is_valid());
+      CHECK((face.style() != BL_FONT_STYLE_NORMAL) == request.italic);
+      CHECK((face.weight() >= BL_FONT_WEIGHT_SEMI_BOLD) == request.bold);
+    }
+  }
+#endif
+  // Single-face files keep loading face 0; the fallback handles style.
+  {
+    BLFontData single;
+    CHECK(single.create_from_file(argv[1]) == BL_SUCCESS);
+    BLFontFace face;
+    CHECK(kumiko::raster::create_face_for_style(face, single, false, true));
+    CHECK(face.is_valid());
+  }
 
   if (canvas.image().write_to_file(out) != BL_SUCCESS) {
     fprintf(stderr, "write failed\n");

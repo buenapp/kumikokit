@@ -86,15 +86,16 @@ void SplitView::layout() {
 void SplitView::on_paint(Canvas& canvas) {
   const ThemeColors& tc = Theme::colors();
   const Rect strip = divider_rect();
-  // 1px line centered in the hit strip; widens while dragging.
+  canvas.fill_rect(strip, tc.chrome);
+  // Centered line in the hit strip; widens while dragging.
+  const float line = dragging_ ? 2.0f : 1.0f;
+  const Color color = dragging_ ? tc.accent : tc.edge;
   if (orientation_ == SplitOrientation::Horizontal) {
     const float cx = strip.x + strip.w / 2;
-    canvas.fill_rect({cx - 0.5f, strip.y, dragging_ ? 2.0f : 1.0f, strip.h},
-                     dragging_ ? tc.accent : tc.edge);
+    canvas.fill_rect({cx - line / 2, strip.y, line, strip.h}, color);
   } else {
     const float cy = strip.y + strip.h / 2;
-    canvas.fill_rect({strip.x, cy - 0.5f, strip.w, dragging_ ? 2.0f : 1.0f},
-                     dragging_ ? tc.accent : tc.edge);
+    canvas.fill_rect({strip.x, cy - line / 2, strip.w, line}, color);
   }
 }
 
