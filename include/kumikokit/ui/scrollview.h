@@ -49,6 +49,9 @@ class ScrollView : public View {
     background_ = color;
     invalidate();
   }
+  // Width reserved for the vertical scrollbar strip; default 14.
+  void set_scrollbar_width(float width);
+  float scrollbar_width() const { return scrollbar_width_; }
   // Optional scrollbar color overrides; unset values follow the active
   // Theme. track_color fills the track, track_edge colors its separator
   // line, thumb_color paints the thumb border and face, and
@@ -87,6 +90,7 @@ class ScrollView : public View {
   bool bottom_request_ = false;
   std::function<void(float)> on_scrolled_;
   std::optional<Color> background_;
+  float scrollbar_width_ = kScrollbarWidth;
   std::optional<Color> scrollbar_track_color_;
   std::optional<Color> scrollbar_track_edge_color_;
   std::optional<Color> scrollbar_thumb_color_;

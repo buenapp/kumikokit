@@ -23,6 +23,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 #include "../../core/app_loop.h"
 #if KUMIKOKIT_MACOS_NATIVE_CANVAS
@@ -125,6 +127,13 @@ class MacWindow;
 
 // --- Objective-C objects (outside any C++ namespace) ----------------------
 
+@class KumikoAXElement;
+
+// kAXMenuItemMarkCharAttribute from HIServices; VoiceOver reads this legacy
+// attribute to announce checked menu items.
+static NSString* const kKumikoAXMenuItemMarkCharAttribute =
+    @"AXMenuItemMarkChar";
+
 @interface KumikoView : NSView <NSTextInputClient>
 - (instancetype)initWithOwner:(kumiko::MacWindow*)owner;
 - (void)detach;
@@ -134,6 +143,18 @@ class MacWindow;
                    action:(kumiko::a11y::Action)action
                     value:(NSString*)value
                    number:(double)number;
+- (void)postA11yChanges:(const std::vector<kumiko::a11y::ChangeEvent>*)events;
+- (void)refreshA11yElements;
+- (void)ensureA11yElementsFresh;
+- (void)refreshA11yElementsFromTree:(const kumiko::a11y::Node&)tree;
+- (KumikoAXElement*)reconcileA11yNode:(const kumiko::a11y::Node&)node
+                               parent:(id)parent
+                                 seen:(std::unordered_set<uint64_t>*)seen;
+- (KumikoAXElement*)a11yElementWithId:(uint64_t)nodeId;
+- (void)beginA11yRetirementBatch;
+- (void)retireA11yElement:(KumikoAXElement*)element;
+- (void)invalidateAllA11yElements;
+- (id)a11yTopParent;
 @end
 
 // Vends one a11y::Node from the view-tree snapshot as an AX element.
@@ -141,6 +162,10 @@ class MacWindow;
 - (instancetype)initWithNode:(const kumiko::a11y::Node&)node
                       inView:(KumikoView*)view
                       parent:(id)parent;
+- (void)updateWithNode:(const kumiko::a11y::Node&)node parent:(id)parent;
+- (void)invalidateA11y;
+- (KumikoView*)a11yView;
+- (uint64_t)a11yNodeId;
 @end
 
 @interface KumikoWindowDelegate : NSObject <NSWindowDelegate>
@@ -451,6 +476,37 @@ class MacWindow final : public Window {
   int h_ = 0;
 };
 
+class MacA11ySink final : public a11y::ChangeSink {
+ public:
+  MacA11ySink() : views_([NSMutableArray array]) {}
+
+  void attach(KumikoView* view) {
+    if (![views_ containsObject:view]) [views_ addObject:view];
+    a11y::set_change_sink(this);
+  }
+
+  void detach(KumikoView* view) {
+    [views_ removeObject:view];
+    if (views_.count == 0) a11y::set_change_sink(nullptr);
+  }
+
+  void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+    if (events.empty()) return;
+    NSArray<KumikoView*>* views = [views_ copy];
+    for (KumikoView* view in views) {
+      if ([view attached]) [view postA11yChanges:&events];
+    }
+  }
+
+ private:
+  NSMutableArray<KumikoView*>* views_;
+};
+
+MacA11ySink& mac_a11y_sink() {
+  static MacA11ySink sink;
+  return sink;
+}
+
 }  // namespace kumiko
 
 // --- Objective-C implementations ------------------------------------------
@@ -458,6 +514,7 @@ class MacWindow final : public Window {
 @implementation KumikoAXElement {
   kumiko::a11y::Node node_;
   __weak KumikoView* view_;
+  BOOL valid_;
 }
 
 - (instancetype)initWithNode:(const kumiko::a11y::Node&)node
@@ -465,16 +522,53 @@ class MacWindow final : public Window {
                       parent:(id)parent {
   self = [super init];
   if (self) {
-    node_ = node;
     view_ = view;
-    self.accessibilityParent = parent;
+    [self updateWithNode:node parent:parent];
   }
   return self;
 }
 
-- (BOOL)isAccessibilityElement { return YES; }
+- (void)updateWithNode:(const kumiko::a11y::Node&)node parent:(id)parent {
+  node_ = node;
+  valid_ = YES;
+  self.accessibilityParent = parent;
+}
+
+- (void)invalidateA11y {
+  if (!valid_) return;
+  valid_ = NO;
+  self.accessibilityParent = nil;
+  NSAccessibilityPostNotification(
+      self, NSAccessibilityUIElementDestroyedNotification);
+}
+
+- (KumikoView*)a11yView { return view_; }
+- (uint64_t)a11yNodeId { return node_.id; }
+
+- (BOOL)refreshForRequest {
+  if (!valid_) return NO;
+  KumikoView* view = view_;
+  if (!view) return NO;
+  [view ensureA11yElementsFresh];
+  return valid_;
+}
+
+- (BOOL)isEqual:(id)object {
+  if (self == object) return YES;
+  if (![object isKindOfClass:[KumikoAXElement class]]) return NO;
+  KumikoAXElement* other = (KumikoAXElement*)object;
+  return view_ == [other a11yView] && node_.id == [other a11yNodeId];
+}
+
+- (NSUInteger)hash {
+  const uintptr_t v = reinterpret_cast<uintptr_t>((__bridge void*)view_);
+  return static_cast<NSUInteger>(node_.id ^ (v * 1099511628211ULL));
+}
+
+- (BOOL)isAccessibilityElement { return [self refreshForRequest]; }
 
 - (NSString*)accessibilityRole {
+  if (![self refreshForRequest]) return nil;
   using kumiko::a11y::Role;
   switch (node_.role) {
     case Role::Button: return NSAccessibilityButtonRole;
@@ -495,23 +589,48 @@ class MacWindow final : public Window {
     case Role::Image: return NSAccessibilityImageRole;
     case Role::Tree: return NSAccessibilityOutlineRole;
     case Role::TreeItem: return NSAccessibilityRowRole;
+    case Role::MenuBar: return NSAccessibilityMenuBarRole;
+    case Role::Menu: return NSAccessibilityMenuRole;
+    case Role::MenuItem: return NSAccessibilityMenuItemRole;
     case Role::Group: return NSAccessibilityGroupRole;
   }
 }
 
 - (NSString*)accessibilityLabel {
-  return node_.name.empty()
-             ? nil
-             : [NSString stringWithUTF8String:node_.name.c_str()];
+  if (![self refreshForRequest] || node_.name.empty()) return nil;
+  return [NSString stringWithUTF8String:node_.name.c_str()];
 }
 
 - (NSString*)accessibilityHelp {
-  return node_.description.empty()
-             ? nil
-             : [NSString stringWithUTF8String:node_.description.c_str()];
+  if (![self refreshForRequest] || node_.description.empty()) return nil;
+  return [NSString stringWithUTF8String:node_.description.c_str()];
+}
+
+- (NSArray*)accessibilityAttributeNames {
+  if (valid_) [self refreshForRequest];
+  NSArray* names = [super accessibilityAttributeNames];
+  if (!valid_ || node_.role != kumiko::a11y::Role::MenuItem)
+    return names ?: @[];
+  if (names && [names containsObject:kKumikoAXMenuItemMarkCharAttribute])
+    return names;
+  return names
+             ? [names arrayByAddingObject:kKumikoAXMenuItemMarkCharAttribute]
+             : @[ kKumikoAXMenuItemMarkCharAttribute ];
+}
+
+- (id)accessibilityAttributeValue:(NSString*)attribute {
+  [self refreshForRequest];
+  if ([attribute isEqualToString:kKumikoAXMenuItemMarkCharAttribute]) {
+    if (!valid_ || node_.role != kumiko::a11y::Role::MenuItem ||
+        !node_.checked)
+      return nil;
+    return @"✓";
+  }
+  return [super accessibilityAttributeValue:attribute];
 }
 
 - (id)accessibilityValue {
+  if (![self refreshForRequest]) return nil;
   if (node_.role == kumiko::a11y::Role::CheckBox ||
       node_.role == kumiko::a11y::Role::Switch ||
       node_.role == kumiko::a11y::Role::RadioButton) {
@@ -524,7 +643,7 @@ class MacWindow final : public Window {
 }
 
 - (void)setAccessibilityValue:(id)value {
-  if (!value) return;
+  if (![self refreshForRequest] || !value) return;
   if (node_.role == kumiko::a11y::Role::TextField && [value isKindOfClass:[NSString class]]) {
     [view_ performA11yAction:node_.id
                       action:kumiko::a11y::Action::SetValue
@@ -538,20 +657,35 @@ class MacWindow final : public Window {
   }
 }
 
-- (NSNumber*)accessibilityEnabled { return @(node_.enabled); }
-- (NSNumber*)accessibilityFocused { return @(node_.focused); }
-- (BOOL)isAccessibilityEnabled { return node_.enabled; }
-- (BOOL)isAccessibilityFocused { return node_.focused; }
-- (BOOL)isAccessibilitySelected { return node_.selected || node_.checked; }
-- (BOOL)isAccessibilityExpanded { return node_.expanded; }
+- (NSNumber*)accessibilityEnabled {
+  return [self refreshForRequest] ? @(node_.enabled) : nil;
+}
+- (NSNumber*)accessibilityFocused {
+  return [self refreshForRequest] ? @(node_.focused) : nil;
+}
+- (BOOL)isAccessibilityEnabled {
+  return [self refreshForRequest] && node_.enabled;
+}
+- (BOOL)isAccessibilityFocused {
+  return [self refreshForRequest] && node_.focused;
+}
+- (BOOL)isAccessibilitySelected {
+  return [self refreshForRequest] && (node_.selected || node_.checked);
+}
+- (BOOL)isAccessibilityExpanded {
+  return [self refreshForRequest] && node_.expanded;
+}
 - (id)accessibilityMinValue {
-  return node_.has_range ? @(node_.min_value) : nil;
+  return [self refreshForRequest] && node_.has_range ? @(node_.min_value)
+                                                     : nil;
 }
 - (id)accessibilityMaxValue {
-  return node_.has_range ? @(node_.max_value) : nil;
+  return [self refreshForRequest] && node_.has_range ? @(node_.max_value)
+                                                     : nil;
 }
 
 - (BOOL)accessibilityPerformPress {
+  if (![self refreshForRequest]) return NO;
   using kumiko::a11y::Action;
   if (kumiko::a11y::has_action(node_.actions, Action::Toggle) &&
       (node_.role == kumiko::a11y::Role::CheckBox ||
@@ -577,6 +711,7 @@ class MacWindow final : public Window {
 }
 
 - (BOOL)accessibilityPerformIncrement {
+  if (![self refreshForRequest]) return NO;
   return kumiko::a11y::has_action(node_.actions,
                                   kumiko::a11y::Action::Increment) &&
          [view_ performA11yAction:node_.id
@@ -586,6 +721,7 @@ class MacWindow final : public Window {
 }
 
 - (BOOL)accessibilityPerformDecrement {
+  if (![self refreshForRequest]) return NO;
   return kumiko::a11y::has_action(node_.actions,
                                   kumiko::a11y::Action::Decrement) &&
          [view_ performA11yAction:node_.id
@@ -594,7 +730,41 @@ class MacWindow final : public Window {
                            number:0.0];
 }
 
+- (NSInteger)accessibilityIndex {
+  if (![self refreshForRequest]) return NSNotFound;
+  if (node_.item_count == 0 ||
+      (node_.role != kumiko::a11y::Role::ListItem &&
+       node_.role != kumiko::a11y::Role::TreeItem))
+    return NSNotFound;
+  return static_cast<NSInteger>(node_.index_in_set);
+}
+
+- (NSArray*)accessibilityRows {
+  if (![self refreshForRequest]) return nil;
+  if (node_.role != kumiko::a11y::Role::List &&
+      node_.role != kumiko::a11y::Role::Tree)
+    return nil;
+  return [self accessibilityChildren];
+}
+
+- (NSArray*)accessibilitySelectedRows {
+  if (![self refreshForRequest]) return nil;
+  KumikoView* view = view_;
+  if (!view) return nil;
+  if (node_.role != kumiko::a11y::Role::List &&
+      node_.role != kumiko::a11y::Role::Tree)
+    return nil;
+  NSMutableArray* rows = [NSMutableArray array];
+  for (const auto& child : node_.children) {
+    if (!child.selected) continue;
+    if (KumikoAXElement* row = [view a11yElementWithId:child.id])
+      [rows addObject:row];
+  }
+  return rows;
+}
+
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
+  if (![self refreshForRequest]) return NO;
   using kumiko::a11y::Action;
   if (selector == @selector(accessibilityPerformPress)) {
     return kumiko::a11y::has_action(node_.actions, Action::Press) ||
@@ -610,12 +780,24 @@ class MacWindow final : public Window {
   if (selector == @selector(setAccessibilityValue:)) {
     return kumiko::a11y::has_action(node_.actions, Action::SetValue);
   }
+  if (selector == @selector(accessibilityAttributeValue:)) {
+    return node_.role == kumiko::a11y::Role::MenuItem;
+  }
+  if (selector == @selector(accessibilityIndex)) {
+    return node_.item_count > 0;
+  }
+  if (selector == @selector(accessibilityRows) ||
+      selector == @selector(accessibilitySelectedRows)) {
+    return node_.role == kumiko::a11y::Role::List ||
+           node_.role == kumiko::a11y::Role::Tree;
+  }
   return [super isAccessibilitySelectorAllowed:selector];
 }
 
 // NSAccessibility screen coordinates are Cocoa (bottom-left origin);
 // the AX bridge flips to Quartz for assistive clients.
 - (NSRect)accessibilityFrame {
+  if (![self refreshForRequest]) return NSZeroRect;
   KumikoView* view = view_;
   if (!view) return NSZeroRect;
   NSRect r = NSMakeRect(node_.bounds.x, node_.bounds.y, node_.bounds.w,
@@ -624,31 +806,221 @@ class MacWindow final : public Window {
 }
 
 - (NSArray*)accessibilityChildren {
+  if (![self refreshForRequest]) return @[];
+  KumikoView* view = view_;
+  if (!view) return @[];
   NSMutableArray* kids =
       [NSMutableArray arrayWithCapacity:node_.children.size()];
   for (const auto& c : node_.children) {
-    [kids addObject:[[KumikoAXElement alloc] initWithNode:c
-                                                   inView:view_
-                                                   parent:self]];
+    if (KumikoAXElement* kid = [view a11yElementWithId:c.id])
+      [kids addObject:kid];
   }
-  return kids;
+  NSArray* unignored = NSAccessibilityUnignoredChildren(kids);
+  return unignored ? unignored : @[];
 }
 
 @end
 
 @implementation KumikoView {
   kumiko::MacWindow* owner_;
+  NSMutableDictionary<NSNumber*, KumikoAXElement*>* a11y_elements_;
+  NSMutableArray<KumikoAXElement*>* a11y_retired_recent_;
+  NSMutableArray<KumikoAXElement*>* a11y_retired_previous_;
+  NSArray<KumikoAXElement*>* a11y_top_level_;
+  KumikoAXElement* a11y_focused_;
+  BOOL a11y_elements_ready_;
+  BOOL a11y_elements_stale_;
+  BOOL a11y_elements_refreshing_;
 }
 
 - (instancetype)initWithOwner:(kumiko::MacWindow*)owner {
   self = [super initWithFrame:NSZeroRect];
-  if (self) owner_ = owner;
+  if (self) {
+    owner_ = owner;
+    a11y_elements_ = [NSMutableDictionary dictionary];
+    a11y_retired_recent_ = [NSMutableArray array];
+    a11y_retired_previous_ = [NSMutableArray array];
+    a11y_top_level_ = @[];
+    a11y_focused_ = nil;
+    a11y_elements_ready_ = NO;
+    a11y_elements_stale_ = NO;
+    a11y_elements_refreshing_ = NO;
+  }
   return self;
 }
 
-- (void)detach { owner_ = nullptr; }
+- (void)detach {
+  [self invalidateAllA11yElements];
+  if (owner_) kumiko::mac_a11y_sink().detach(self);
+  owner_ = nullptr;
+}
 
 - (BOOL)attached { return owner_ != nullptr; }
+
+- (id)a11yTopParent {
+  id ancestor = NSAccessibilityUnignoredAncestor(self);
+  if (ancestor) return ancestor;
+  NSWindow* window = self.window;
+  return window ? (id)window : (id)self;
+}
+
+- (void)beginA11yRetirementBatch {
+  a11y_retired_previous_ = a11y_retired_recent_;
+  a11y_retired_recent_ = [NSMutableArray array];
+}
+
+- (void)retireA11yElement:(KumikoAXElement*)element {
+  [element invalidateA11y];
+  [a11y_retired_recent_ addObject:element];
+}
+
+- (void)invalidateAllA11yElements {
+  [self beginA11yRetirementBatch];
+  NSArray<KumikoAXElement*>* active = [a11y_elements_ allValues];
+  for (KumikoAXElement* element in active)
+    [self retireA11yElement:element];
+  [a11y_elements_ removeAllObjects];
+  a11y_top_level_ = @[];
+  a11y_focused_ = nil;
+  a11y_elements_ready_ = NO;
+  a11y_elements_stale_ = NO;
+}
+
+- (KumikoAXElement*)reconcileA11yNode:(const kumiko::a11y::Node&)node
+                               parent:(id)parent
+                                 seen:(std::unordered_set<uint64_t>*)seen {
+  NSNumber* key = [NSNumber numberWithUnsignedLongLong:node.id];
+  KumikoAXElement* element = a11y_elements_[key];
+  if (!element) {
+    element = [[KumikoAXElement alloc] initWithNode:node
+                                             inView:self
+                                             parent:parent];
+    a11y_elements_[key] = element;
+  } else {
+    [element updateWithNode:node parent:parent];
+  }
+  if (node.focused && !a11y_focused_) a11y_focused_ = element;
+  seen->insert(node.id);
+  for (const auto& child : node.children) {
+    [self reconcileA11yNode:child parent:element seen:seen];
+  }
+  return element;
+}
+
+- (void)refreshA11yElementsFromTree:(const kumiko::a11y::Node&)tree {
+  if (!owner_) {
+    [self invalidateAllA11yElements];
+    return;
+  }
+  a11y_elements_refreshing_ = YES;
+  a11y_focused_ = nil;
+  [self beginA11yRetirementBatch];
+  const id top_parent = [self a11yTopParent];
+  NSMutableArray<KumikoAXElement*>* tops =
+      [NSMutableArray arrayWithCapacity:tree.children.size()];
+  std::unordered_set<uint64_t> seen;
+  for (const auto& child : tree.children) {
+    KumikoAXElement* element =
+        [self reconcileA11yNode:child parent:top_parent seen:&seen];
+    if (element) [tops addObject:element];
+  }
+  NSMutableArray<NSNumber*>* stale = [NSMutableArray array];
+  for (NSNumber* key in a11y_elements_) {
+    const uint64_t key_id = [key unsignedLongLongValue];
+    if (seen.find(key_id) == seen.end())
+      [stale addObject:key];
+  }
+  for (NSNumber* key in stale) {
+    KumikoAXElement* element = a11y_elements_[key];
+    if (element) [self retireA11yElement:element];
+    [a11y_elements_ removeObjectForKey:key];
+  }
+  NSArray* unignored = NSAccessibilityUnignoredChildren(tops);
+  a11y_top_level_ =
+      unignored ? (NSArray<KumikoAXElement*>*)unignored : @[];
+  a11y_elements_ready_ = YES;
+  a11y_elements_stale_ = NO;
+  a11y_elements_refreshing_ = NO;
+}
+
+- (void)refreshA11yElements {
+  if (!owner_) {
+    [self invalidateAllA11yElements];
+    return;
+  }
+  const kumiko::a11y::Node tree = owner_->a11y_snapshot();
+  [self refreshA11yElementsFromTree:tree];
+}
+
+- (void)ensureA11yElementsFresh {
+  if (!owner_ || a11y_elements_refreshing_) return;
+  if (!a11y_elements_ready_ || a11y_elements_stale_)
+    [self refreshA11yElements];
+}
+
+- (KumikoAXElement*)a11yElementWithId:(uint64_t)nodeId {
+  return a11y_elements_[[NSNumber numberWithUnsignedLongLong:nodeId]];
+}
+
+- (void)postA11yChanges:
+    (const std::vector<kumiko::a11y::ChangeEvent>*)events {
+  if (!owner_ || !events || events->empty()) return;
+  using kumiko::a11y::Change;
+  const kumiko::a11y::Node tree = owner_->a11y_snapshot();
+  [self refreshA11yElementsFromTree:tree];
+  const id top_parent = [self a11yTopParent];
+  for (const kumiko::a11y::ChangeEvent& event : *events) {
+    const Change changes = event.changes;
+    KumikoAXElement* element = [self a11yElementWithId:event.node_id];
+    if (!element) {
+      if (kumiko::a11y::has_change(changes, Change::Structure))
+        NSAccessibilityPostNotification(
+            top_parent, NSAccessibilityLayoutChangedNotification);
+      continue;
+    }
+    if (kumiko::a11y::has_change(changes, Change::Focused) &&
+        [element isAccessibilityFocused]) {
+      NSAccessibilityPostNotification(
+          element, NSAccessibilityFocusedUIElementChangedNotification);
+    }
+    if (kumiko::a11y::has_change(changes, Change::Name) ||
+        kumiko::a11y::has_change(changes, Change::Description)) {
+      NSAccessibilityPostNotification(
+          element, NSAccessibilityTitleChangedNotification);
+    }
+    if (kumiko::a11y::has_change(changes, Change::Value)) {
+      NSAccessibilityPostNotification(
+          element, NSAccessibilityValueChangedNotification);
+    }
+    if (kumiko::a11y::has_change(changes, Change::Text)) {
+      NSAccessibilityPostNotification(
+          element, NSAccessibilitySelectedTextChangedNotification);
+      NSAccessibilityPostNotification(
+          element, NSAccessibilityValueChangedNotification);
+    }
+    if (kumiko::a11y::has_change(changes, Change::Enabled) ||
+        kumiko::a11y::has_change(changes, Change::Checked) ||
+        kumiko::a11y::has_change(changes, Change::Expanded)) {
+      NSAccessibilityPostNotification(
+          element, NSAccessibilityValueChangedNotification);
+    }
+    if (kumiko::a11y::has_change(changes, Change::Selection)) {
+      NSAccessibilityPostNotification(
+          element, NSAccessibilitySelectedChildrenChangedNotification);
+    }
+    if (kumiko::a11y::has_change(changes, Change::Selected)) {
+      // Selected-children changes belong on the list/tab group parent.
+      id parent = [element accessibilityParent];
+      if (!parent) parent = top_parent;
+      NSAccessibilityPostNotification(
+          parent, NSAccessibilitySelectedChildrenChangedNotification);
+    }
+    if (kumiko::a11y::has_change(changes, Change::Structure)) {
+      NSAccessibilityPostNotification(
+          element, NSAccessibilityLayoutChangedNotification);
+    }
+  }
+}
 
 - (BOOL)performA11yAction:(uint64_t)id
                    action:(kumiko::a11y::Action)action
@@ -667,21 +1039,24 @@ class MacWindow final : public Window {
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
 
-// Accessibility: the view itself is a plain container; the owner-drawn
-// widgets appear as AX children rebuilt from the view-tree snapshot.
+// Accessibility: the view itself is an ignored container; the owner-drawn
+// widgets are cached AX elements whose contents follow the view snapshot.
 - (BOOL)isAccessibilityElement { return NO; }
 
 - (NSArray*)accessibilityChildren {
   if (!owner_) return @[];
-  const kumiko::a11y::Node tree = owner_->a11y_snapshot();
-  NSMutableArray* kids =
-      [NSMutableArray arrayWithCapacity:tree.children.size()];
-  for (const auto& c : tree.children) {
-    [kids addObject:[[KumikoAXElement alloc] initWithNode:c
-                                                   inView:self
-                                                   parent:self]];
-  }
-  return kids;
+  kumiko::mac_a11y_sink().attach(self);
+  [self ensureA11yElementsFresh];
+  return a11y_top_level_ ?: @[];
+}
+
+- (id)accessibilityFocusedUIElement {
+  if (!owner_) return [super accessibilityFocusedUIElement];
+  kumiko::mac_a11y_sink().attach(self);
+  [self ensureA11yElementsFresh];
+  if (a11y_focused_ && [a11y_focused_ isAccessibilityElement])
+    return a11y_focused_;
+  return [super accessibilityFocusedUIElement];
 }
 
 - (void)updateTrackingAreas {
@@ -703,11 +1078,13 @@ class MacWindow final : public Window {
 
 - (void)drawRect:(NSRect)dirty {
   if (owner_) owner_->paint([NSGraphicsContext currentContext]);
+  a11y_elements_stale_ = YES;
 }
 
 - (void)setFrameSize:(NSSize)size {
   [super setFrameSize:size];
   if (owner_) owner_->on_configure(size);
+  a11y_elements_stale_ = YES;
 }
 
 - (void)viewDidChangeBackingProperties {

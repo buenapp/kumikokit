@@ -48,6 +48,9 @@ enum Key : uint32_t {
   kKeySpace,
   kKeyUp,
   kKeyDown,
+  // Sent by the X11 and Wayland backends for XKB_KEY_F10. Windows, macOS
+  // and Haiku leave F10 to their native menu bars and never send it.
+  kKeyF10,
 };
 // vk values for printable keys are platform-native but normalized so that
 // letters A-Z are always uppercase on every backend (keyboard shortcuts

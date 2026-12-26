@@ -41,6 +41,11 @@ void relayout(ListView& lv) {
 }  // namespace
 
 void ListView::set_model(Model* model) {
+  const std::optional<size_t> previous = selected_row_;
+  const std::optional<uint64_t> selected_id = selected_item_id_;
+  selected_row_.reset();
+  selected_item_id_.reset();
+  simple_rows_ = false;
   model_ = model;
   uses_estimates_ = false;
   pending_anchor_valid_ = false;
@@ -49,12 +54,37 @@ void ListView::set_model(Model* model) {
   layout_valid_ = false;
   last_scroll_offset_ = 0.0f;
   reload();
+  std::optional<size_t> next;
+  if (model_) {
+    if (selected_id) {
+      const size_t index = model_->index_of(*selected_id);
+      if (index != Model::kNoIndex && index < model_->row_count())
+        next = index;
+    } else if (previous && *previous < model_->row_count()) {
+      next = previous;
+    }
+  }
+  if (next != previous) {
+    selected_row_ = next;
+    if (next) {
+      const uint64_t id = model_->item_id(*next);
+      if (id != 0) selected_item_id_ = id;
+    }
+    sync_realized_selection();
+    const auto cb = on_selection_changed_;
+    if (cb) cb(selected_row_);
+  } else {
+    selected_row_ = previous;
+    selected_item_id_ = selected_id;
+    sync_realized_selection();
+  }
 }
 
 void ListView::set_row_factory(
     std::function<std::unique_ptr<View>()> factory) {
   factory_ = std::move(factory);
   // Rows built by the previous factory cannot be reused.
+  simple_rows_ = false;
   release_rows();
   pool_.clear();
   reload();
@@ -92,6 +122,100 @@ void ListView::release_rows() {
     active_.erase(active_.begin());
     pool_.push_back(remove_child(row));
   }
+}
+
+void ListView::update_row_a11y(View& row, size_t index) {
+  row.a11y_item_count_ = heights_.size();
+  row.a11y_index_in_set_ = index;
+  row.a11y_item_id_ = model_ ? model_->item_id(index) : 0;
+  if (auto* simple = dynamic_cast<SimpleListRow*>(&row)) {
+    simple_rows_ = true;
+    simple->list_select_ = [this, index] { set_selected_row(index); };
+    simple->set_selected(selected_row_ && *selected_row_ == index);
+  }
+}
+
+void ListView::sync_realized_selection() {
+  for (const auto& [index, row] : active_) {
+    if (auto* simple = dynamic_cast<SimpleListRow*>(row)) {
+      const bool want = selected_row_ && *selected_row_ == index;
+      if (simple->selected() != want) {
+        simple->set_selected(want);
+        a11y::notify(*simple, a11y::Change::Selected);
+      }
+    }
+  }
+}
+
+void ListView::set_selected_row(std::optional<size_t> row) {
+  if (row && (!model_ || *row >= model_->row_count())) row.reset();
+  if (selected_row_ == row) return;
+  selected_row_ = row;
+  selected_item_id_.reset();
+  if (row && model_) {
+    const uint64_t id = model_->item_id(*row);
+    if (id != 0) selected_item_id_ = id;
+  }
+  sync_realized_selection();
+  a11y::notify(*this, a11y::Change::Selection | a11y::Change::Value);
+  const auto cb = on_selection_changed_;
+  if (cb) cb(selected_row_);
+}
+
+std::string ListView::a11y_value() const {
+  if (!simple_rows_ || !selected_row_) return {};
+  auto it = active_.find(*selected_row_);
+  if (it != active_.end()) {
+    const std::string name = it->second->a11y_name();
+    if (!name.empty()) return name;
+    const std::string value = it->second->a11y_value();
+    if (!value.empty()) return value;
+  }
+  return std::to_string(*selected_row_);
+}
+
+a11y::Action ListView::a11y_actions() const {
+  return simple_rows_ && row_count() > 0
+             ? a11y::Action::Select | a11y::Action::ClearSelection
+             : a11y::Action::None;
+}
+
+bool ListView::a11y_perform(a11y::Action action, std::string_view value,
+                            double number) {
+  if (action == a11y::Action::ClearSelection) {
+    if (!model_ || !simple_rows_) return false;
+    clear_selection();
+    return true;
+  }
+  if (action != a11y::Action::Select)
+    return View::a11y_perform(action, value, number);
+  if (!model_ || heights_.empty() || !simple_rows_) return false;
+  std::optional<size_t> index;
+  if (!value.empty()) {
+    constexpr size_t kMax = static_cast<size_t>(-1);
+    size_t parsed = 0;
+    bool ok = true;
+    for (const char ch : value) {
+      if (ch < '0' || ch > '9') {
+        ok = false;
+        break;
+      }
+      const size_t digit = static_cast<size_t>(ch - '0');
+      if (parsed > (kMax - digit) / 10) {
+        ok = false;
+        break;
+      }
+      parsed = parsed * 10 + digit;
+    }
+    if (ok) index = parsed;
+  } else if (number > 0.0 &&
+             number <= static_cast<double>(std::numeric_limits<size_t>::max()) &&
+             number == std::floor(number)) {
+    index = static_cast<size_t>(number);
+  }
+  if (!index || *index >= heights_.size()) return false;
+  set_selected_row(index);
+  return true;
 }
 
 bool ListView::cache_clean() const {
@@ -525,6 +649,8 @@ void ListView::prepare_estimates(float width, float scroll_hint_value,
 }
 
 void ListView::reload() {
+  const std::optional<size_t> previous = selected_row_;
+  const std::optional<uint64_t> selected_id = selected_item_id_;
   if (uses_estimates_ && model_ && !pending_anchor_valid_ &&
       !heights_.empty() && offsets_.size() == heights_.size() + 1) {
     const ScrollAnchor anchor = capture_scroll_anchor();
@@ -545,6 +671,21 @@ void ListView::reload() {
   height_plan_mode_ = HeightPlanMode::None;
   layout_valid_ = false;
   relayout(*this);
+  std::optional<size_t> next;
+  if (model_) {
+    if (selected_id) {
+      const size_t index = model_->index_of(*selected_id);
+      if (index != Model::kNoIndex && index < model_->row_count())
+        next = index;
+    } else if (previous && *previous < model_->row_count()) {
+      next = previous;
+    }
+  }
+  if (next != selected_row_)
+    set_selected_row(next);
+  else
+    sync_realized_selection();
+  a11y::notify(*this, a11y::Change::Structure);
 }
 
 void ListView::row_appended() { rows_appended(1); }
@@ -560,6 +701,7 @@ void ListView::rows_appended(size_t count) {
   if (!uses_estimates_) {
     const ScrollAnchor anchor = capture_scroll_anchor();
     relayout_anchored(anchor, anchor.row, anchor.valid);
+    a11y::notify(*this, a11y::Change::Structure);
     return;
   }
   const ScrollAnchor anchor = capture_scroll_anchor();
@@ -581,6 +723,7 @@ void ListView::rows_appended(size_t count) {
   layout_valid_ = false;
   pending_scroll_set_ = false;
   relayout(*this);
+  a11y::notify(*this, a11y::Change::Structure);
 }
 
 void ListView::rows_inserted(size_t index, size_t count) {
@@ -594,6 +737,8 @@ void ListView::rows_inserted(size_t index, size_t count) {
   const ScrollAnchor anchor = capture_scroll_anchor();
   const size_t mapped =
       (anchor.valid && anchor.row >= index) ? anchor.row + count : anchor.row;
+  std::optional<size_t> adjusted = selected_row_;
+  if (adjusted && *adjusted >= index) *adjusted += count;
   if (!uses_estimates_) {
     // Shift the existing suffix right and measure only the inserted rows.
     heights_.resize(n);
@@ -616,6 +761,11 @@ void ListView::rows_inserted(size_t index, size_t count) {
     }
     rebind_from_ = std::min(rebind_from_, index);
     relayout_anchored(anchor, mapped, anchor.valid);
+    if (adjusted != selected_row_)
+      set_selected_row(adjusted);
+    else
+      sync_realized_selection();
+    a11y::notify(*this, a11y::Change::Structure);
     return;
   }
   const float width = measured_width_;
@@ -642,6 +792,11 @@ void ListView::rows_inserted(size_t index, size_t count) {
   layout_valid_ = false;
   pending_scroll_set_ = false;
   relayout(*this);
+  if (adjusted != selected_row_)
+    set_selected_row(adjusted);
+  else
+    sync_realized_selection();
+  a11y::notify(*this, a11y::Change::Structure);
 }
 
 void ListView::rows_changed(size_t index, size_t count) {
@@ -669,6 +824,7 @@ void ListView::rows_changed(size_t index, size_t count) {
     for (size_t i = index; i < index + count; ++i)
       pending_rebind_.insert(i);
     relayout_anchored(anchor, anchor.row, anchor.valid);
+    a11y::notify(*this, a11y::Change::Structure);
     return;
   }
   for (size_t i = index; i < index + count; ++i) {
@@ -691,6 +847,7 @@ void ListView::rows_changed(size_t index, size_t count) {
   layout_valid_ = false;
   pending_scroll_set_ = false;
   relayout(*this);
+  a11y::notify(*this, a11y::Change::Structure);
 }
 
 void ListView::rows_removed(size_t index, size_t count) {
@@ -712,6 +869,13 @@ void ListView::rows_removed(size_t index, size_t count) {
       keep_anchor = false;
   }
   const float removed = offsets_[index + count] - offsets_[index];
+  std::optional<size_t> adjusted = selected_row_;
+  if (adjusted) {
+    if (*adjusted >= index && *adjusted < index + count)
+      adjusted.reset();
+    else if (*adjusted >= index + count)
+      *adjusted -= count;
+  }
   heights_.erase(heights_.begin() + index,
                  heights_.begin() + index + count);
   measured_.erase(measured_.begin() + index,
@@ -727,6 +891,11 @@ void ListView::rows_removed(size_t index, size_t count) {
   rebind_from_ = std::min(rebind_from_, index);
   if (!uses_estimates_) {
     relayout_anchored(anchor, mapped, keep_anchor);
+    if (adjusted != selected_row_)
+      set_selected_row(adjusted);
+    else
+      sync_realized_selection();
+    a11y::notify(*this, a11y::Change::Structure);
     return;
   }
   if (anchor.scroll) {
@@ -738,6 +907,11 @@ void ListView::rows_removed(size_t index, size_t count) {
   layout_valid_ = false;
   pending_scroll_set_ = false;
   relayout(*this);
+  if (adjusted != selected_row_)
+    set_selected_row(adjusted);
+  else
+    sync_realized_selection();
+  a11y::notify(*this, a11y::Change::Structure);
 }
 
 float ListView::total_height() const {
@@ -1038,6 +1212,7 @@ void ListView::sync_rows_window(float width, float scroll, float viewport_h) {
     }
     if (fresh) model_->bind_row(*row, i);
     row->set_bounds({0, offsets_[i], width, heights_[i]});
+    update_row_a11y(*row, i);
   }
   rebind_all_ = false;
   rebind_from_ = kNoRebind;
@@ -1048,6 +1223,52 @@ void ListView::on_paint(Canvas& canvas) {
   const Size s = size();
   canvas.fill_rect({0, 0, s.w, s.h},
                    background_.value_or(Theme::colors().chrome));
+}
+
+SimpleListRow::SimpleListRow(std::string label)
+    : label_(std::move(label)) {}
+
+void SimpleListRow::set_label(std::string label) {
+  if (label_ == label) return;
+  label_ = std::move(label);
+  invalidate();
+}
+
+void SimpleListRow::set_selected(bool selected) {
+  if (selected_ == selected) return;
+  selected_ = selected;
+  invalidate();
+}
+
+void SimpleListRow::set_on_select(std::function<void()> cb) {
+  on_select_ = std::move(cb);
+}
+
+bool SimpleListRow::a11y_perform(a11y::Action action, std::string_view value,
+                                 double number) {
+  if (action == a11y::Action::Select) {
+    const auto list_select = list_select_;
+    const auto on_select = on_select_;
+    if (list_select) {
+      list_select();
+    } else if (!selected_) {
+      selected_ = true;
+      invalidate();
+    }
+    if (on_select) on_select();
+    return true;
+  }
+  return View::a11y_perform(action, value, number);
+}
+
+void SimpleListRow::on_paint(Canvas& canvas) {
+  const ThemeColors& theme = Theme::colors();
+  if (selected_)
+    canvas.fill_rect({0, 0, size().w, size().h}, theme.selection);
+  if (!label_.empty()) {
+    const float baseline = size().h * 0.5f + 13.0f * 0.35f;
+    canvas.draw_text(label_, {8.0f, baseline}, 13.0f, theme.text);
+  }
 }
 
 }  // namespace kumiko

@@ -37,6 +37,7 @@ inline uint32_t map_keysym(xkb_keysym_t sym) {
     case XKB_KEY_KP_Up: return kKeyUp;
     case XKB_KEY_Down:
     case XKB_KEY_KP_Down: return kKeyDown;
+    case XKB_KEY_F10: return kKeyF10;
     default:
       // Fold a-z to the uppercase vk used by win32, so shortcuts compare
       // uniformly regardless of shift state.

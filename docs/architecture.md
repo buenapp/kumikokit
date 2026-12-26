@@ -91,8 +91,10 @@ loop services: portable LoopCore + per-backend hooks (src/core)
 
 * Push controls: `Button` (text, default/primary emphasis, keyboard
   activation, optional leading icon), `IconButton` (vector glyph with
-  accessible name and hover callback for tooltips), `CheckBox`, `RadioButton`
-  and `Switch` with optional tri-state support on check boxes.
+  accessible name and hover callback for tooltips), `ToolbarButton` (built-in,
+  image or draw-callback icon with optional beside/below label, checkable and
+  emphasized states), `CheckBox`, `RadioButton` and `Switch` with optional
+  tri-state support on check boxes.
 * Input and selection: `TextField` (editing, grapheme-aware caret/selection,
   clipboard, password masking, disabled state, IME composition), `TextArea`
   (multi-line UTF-8 editing with LF-normalized hard breaks, soft wrap,
@@ -100,7 +102,9 @@ loop services: portable LoopCore + per-backend hooks (src/core)
   selection, clipboard, grouped bounded undo/redo, inline IME preedit, key
   hook and accessibility; shares `TextEditModel` text/caret/selection/history
   with `TextField`), `ComboBox`
-  (in-window popup list overlay), `Slider`, `ProgressBar` and `Tabs`.
+  (in-window popup list overlay), `Slider`, `ProgressBar`, form `Tabs` and
+  document `TabStrip` (application-owned closable/addable tabs, overflow
+  scrolling, virtual accessibility children).
 * Content: `Label`, `TextView` (multi-style wrapping rich text, grapheme
   selection, clickable links, copy), `CodeView` (read-only monospace
   rich-text code surface with optional line-number gutter, padded wrapping
@@ -184,8 +188,10 @@ into the live view tree.
   marshals actions to the UI thread with `post_to_ui`.
 * **Haiku**: no system accessibility bridge yet.
 
-Snapshot publishing and action dispatch are implemented; live change
-notifications (focus/value/state events) are still a follow-up.
+Snapshot publishing, action dispatch and live change notifications are
+implemented. Virtual-child controls such as `TabStrip` expose their tabs and
+close/add/scroll buttons as separate accessibility elements and forward the
+focused state to the selected tab.
 
 ## Clipboard, IME and notifications
 

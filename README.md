@@ -16,8 +16,10 @@ accessibility seams sit in per-platform backends.
 * **View tree**: owned children, layout passes, retained damage tracking, focus
   traversal and focus traps, mouse/keyboard/wheel routing, pointer-shape
   requests for resize cursors, DPI scaling.
-* **Controls**: Button, IconButton, TextField (editing, selection, clipboard,
+* **Controls**: Button, IconButton, ToolbarButton (icon plus optional label,
+  checkable and emphasized states), TextField (editing, selection, clipboard,
   password masking, IME), CheckBox, RadioButton, Switch, ComboBox, Tabs,
+  document TabStrip (closable and addable tabs with overflow scrolling),
   ProgressBar, Slider, GroupBox, Tooltip, Label, TextView, CodeView,
   ImageView, ScrollView, virtualized ListView, SplitView and styleable
   tree-row helpers (connectors, expanders, icons, labels and pluggable icon
@@ -84,8 +86,9 @@ ctest --test-dir build --output-on-failure
 * `kumikokit-gallery` - classic-modern widget gallery with buttons, inputs,
   selection controls, combo box, slider, progress bar, tabs, group boxes,
   tree/list/table specimens, menus, dialogs, tooltips, an icon-only toolbar
-  row and shell chrome. It installs `Theme::set_override(classic_modern_theme())`
-  so the look is deterministic across backends.
+  row, ToolbarButton and document TabStrip specimens, and shell chrome. It
+  installs `Theme::set_override(classic_modern_theme())` so the look is
+  deterministic across backends.
 
 ## Install
 

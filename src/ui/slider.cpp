@@ -26,12 +26,14 @@ void Slider::set_range(double min_value, double max_value) {
   min_ = min_value;
   max_ = max_value == min_value ? min_value + 1.0 : max_value;
   set_value(value_);
+  a11y::notify(*this, a11y::Change::Value);
 }
 
 void Slider::set_value(double value) {
   const double clamped = std::clamp(value, min_, max_);
   if (value_ == clamped) return;
   value_ = clamped;
+  a11y::notify(*this, a11y::Change::Value);
   invalidate();
 }
 
@@ -39,6 +41,7 @@ void Slider::set_enabled(bool enabled) {
   if (enabled_ == enabled) return;
   enabled_ = enabled;
   if (!enabled_) dragging_ = false;
+  a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
 }
 

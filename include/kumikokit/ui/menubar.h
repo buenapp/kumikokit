@@ -37,10 +37,21 @@ class MenuBarView : public View {
   void layout() override;
   void on_paint(Canvas& canvas) override;
   bool on_mouse(const MouseEvent& e) override;
+  bool on_root_key(const KeyEvent& e) override;
   // Chrome: pressing the bar must not blur the focused widget.
   bool steals_focus_on_press() const override { return false; }
 
+  bool a11y_exposed() const override { return true; }
+  a11y::Role a11y_role() const override { return a11y::Role::MenuBar; }
+  std::string a11y_name() const override { return "Menu bar"; }
+  void a11y_virtual_children(const RootView& root, Point origin,
+                             std::vector<a11y::Node>& out) const override;
+  bool a11y_perform_virtual(uint64_t id, a11y::Action action,
+                            std::string_view value, double number) override;
+
  private:
+  void open_menu_impl(int index, bool highlight_first);
+  void switch_open_menu(int delta);
   void on_layer_closed();
 
   std::vector<Menu> menus_;
@@ -50,6 +61,7 @@ class MenuBarView : public View {
   int pressed_ = -1;
   int open_ = -1;
   float titles_width_ = 0;
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
 // Full-window transparent overlay hosting an open menu popup cascade.
@@ -60,13 +72,19 @@ class MenuLayer : public OverlayLayer {
   explicit MenuLayer(MenuHandler handler);
 
   // Opens the root popup at `anchor` (root coordinates).
-  void open(const std::vector<MenuItem>& items, Point anchor);
+  void open(const std::vector<MenuItem>& items, Point anchor,
+            std::string name = {});
   // True when `p` (root coordinates) is outside every popup.
   bool hit_outside(Point p) const;
   bool empty() const { return popups_.empty(); }
   int popup_count() const { return static_cast<int>(popups_.size()); }
   // Cascade in open order (root popup first); for tests/inspection.
   const std::vector<MenuPopupView*>& popups() const { return popups_; }
+  bool on_key(const KeyEvent& e) override;
+  void focus_first_enabled();
+  void set_switch_bar(std::function<void(int)> cb) {
+    switch_bar_ = std::move(cb);
+  }
 
  protected:
   View* hit_content(Point p) override;
@@ -76,11 +94,18 @@ class MenuLayer : public OverlayLayer {
   friend class MenuPopupView;
 
   // Popup cascade management (submenus open to the right of their row).
-  void open_submenu(MenuPopupView* parent, const MenuItem& item, Rect row);
+  void open_submenu(MenuPopupView* parent, const MenuItem& item, Rect row,
+                    bool highlight_first = false);
   void close_after(MenuPopupView* popup);
+  void close_top_submenu();
+  MenuPopupView* focused_popup() const;
+  void sync_a11y_focus();
+  void switch_bar_menu(int delta);
 
   MenuHandler handler_;
   std::vector<MenuPopupView*> popups_;
+  std::function<void(int)> switch_bar_;
+  uint64_t focused_a11y_node_ = 0;
 };
 
 // One dropdown column of menu items; owned by a MenuLayer.
@@ -90,7 +115,8 @@ class MenuPopupView : public View {
   static constexpr float kSeparatorHeight = 9;
   static constexpr float kFontSize = 13;
 
-  MenuPopupView(MenuLayer* layer, const std::vector<MenuItem>& items);
+  MenuPopupView(MenuLayer* layer, const std::vector<MenuItem>& items,
+                std::string name = {});
 
   // Preferred extent: widest label + shortcut + padding, summed rows.
   // Also computes the row offsets used by row_at/row_rect.
@@ -104,10 +130,30 @@ class MenuPopupView : public View {
   void on_paint(Canvas& canvas) override;
   bool on_mouse(const MouseEvent& e) override;
 
+  bool a11y_exposed() const override { return true; }
+  a11y::Role a11y_role() const override { return a11y::Role::Menu; }
+  std::string a11y_name() const override { return name_; }
+  void a11y_virtual_children(const RootView& root, Point origin,
+                             std::vector<a11y::Node>& out) const override;
+  bool a11y_perform_virtual(uint64_t id, a11y::Action action,
+                            std::string_view value, double number) override;
+
+  void move_highlight(int delta);
+  void highlight_first();
+  void highlight_last();
+  void type_letter(char32_t ch);
+  void activate_highlighted();
+  bool open_highlighted_submenu();
+
  private:
+  friend class MenuLayer;
+  int focused_row() const;
+  void set_hot(int row);
+  void show_submenu(int row, bool highlight_first = false);
 
   MenuLayer* layer_;
   std::vector<MenuItem> items_;
+  std::string name_;
   std::vector<float> row_y_;  // row top offsets
   int hot_ = -1;              // hovered/armed row
   int submenu_from_ = -1;     // row that opened the child popup

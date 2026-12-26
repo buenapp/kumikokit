@@ -16,6 +16,10 @@ class WindowDelegate;
 LRESULT a11y_wm_getobject(HWND hwnd, WindowDelegate& delegate, WPARAM wp,
                           LPARAM lp);
 
+// Marks the cached tree for `hwnd` stale so the next client request takes
+// one fresh snapshot. Called when the window paints or changes size.
+void a11y_window_stale(HWND hwnd);
+
 // Disconnects providers that clients still hold for `hwnd`: they outlive
 // the window and its delegate. Call while handling WM_DESTROY.
 void a11y_window_destroyed(HWND hwnd);

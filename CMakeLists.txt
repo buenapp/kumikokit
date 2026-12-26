@@ -41,6 +41,8 @@ add_library(kumikokit-core STATIC
   src/ui/widget.cpp
   src/ui/button.cpp
   src/ui/icon_button.cpp
+  src/ui/toolbar_button.cpp
+  src/ui/tab_strip.cpp
   src/ui/text_edit.cpp
   src/ui/textfield.cpp
   src/ui/textarea.cpp
@@ -287,6 +289,24 @@ if(KUMIKOKIT_BUILD_TESTS)
   add_executable(widgets_test tests/widgets_test.cpp)
   target_include_directories(widgets_test PRIVATE src)
   target_link_libraries(widgets_test PRIVATE kumikokit-core)
+  if(KUMIKOKIT_HAVE_BACKEND AND DBUS_FOUND AND UNIX AND NOT APPLE
+     AND NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    add_executable(atspi_runtime_test tests/atspi_runtime_test.cpp)
+    target_link_libraries(atspi_runtime_test PRIVATE kumikokit-core)
+    find_program(DBUS_RUN_SESSION dbus-run-session)
+    find_program(AT_SPI_BUS_LAUNCHER at-spi-bus-launcher
+      PATHS /usr/libexec /usr/local/libexec)
+    if(DBUS_RUN_SESSION AND AT_SPI_BUS_LAUNCHER)
+      add_test(NAME atspi_runtime_test
+        COMMAND ${DBUS_RUN_SESSION} -- /bin/sh
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_atspi_runtime.sh
+          ${AT_SPI_BUS_LAUNCHER} $<TARGET_FILE:atspi_runtime_test>)
+    else()
+      add_test(NAME atspi_runtime_test COMMAND atspi_runtime_test)
+    endif()
+    set_tests_properties(atspi_runtime_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+  endif()
   if(KUMIKOKIT_HAVE_BACKEND)
     add_executable(file_dialog_api_test tests/file_dialog_api_test.cpp)
     target_link_libraries(file_dialog_api_test PRIVATE kumikokit-core)
@@ -356,6 +376,12 @@ if(KUMIKOKIT_BUILD_TESTS)
     add_executable(smoke_d2d tests/smoke_d2d.cpp)
     target_include_directories(smoke_d2d PRIVATE src)
     target_link_libraries(smoke_d2d PRIVATE kumikokit-core)
+    add_executable(win32_a11y_test tests/win32_a11y_test.cpp)
+    target_link_libraries(win32_a11y_test PRIVATE kumikokit-core
+      uiautomationcore ole32 oleaut32)
+    add_test(NAME win32_a11y_test COMMAND win32_a11y_test)
+    set_tests_properties(win32_a11y_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
   if(APPLE)
     add_executable(smoke_cg tests/smoke_cg.cpp)
@@ -363,6 +389,13 @@ if(KUMIKOKIT_BUILD_TESTS)
     target_link_libraries(smoke_cg PRIVATE kumikokit-core)
     add_test(NAME smoke_cg
              COMMAND smoke_cg ${CMAKE_CURRENT_BINARY_DIR}/smoke_cg.png)
+    add_executable(macos_a11y_test tests/macos_a11y_test.mm)
+    set_source_files_properties(tests/macos_a11y_test.mm PROPERTIES
+      LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    target_link_libraries(macos_a11y_test PRIVATE kumikokit-core)
+    add_test(NAME macos_a11y_test COMMAND macos_a11y_test)
+    set_tests_properties(macos_a11y_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
     add_executable(smoke_haiku tests/smoke_haiku.cpp)

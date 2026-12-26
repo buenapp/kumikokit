@@ -22,6 +22,7 @@ class ComboBox : public View {
   std::string value() const;
   void set_placeholder(std::string placeholder) {
     placeholder_ = std::move(placeholder);
+    a11y::notify(*this, a11y::Change::Name);
     invalidate();
   }
   void set_enabled(bool enabled);

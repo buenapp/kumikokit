@@ -17,6 +17,7 @@ Button::Button(std::string label) : label_(std::move(label)) {}
 void Button::set_label(std::string label) {
   if (label_ == label) return;
   label_ = std::move(label);
+  a11y::notify(*this, a11y::Change::Name);
   invalidate();
 }
 
@@ -24,6 +25,7 @@ void Button::set_enabled(bool enabled) {
   if (enabled_ == enabled) return;
   enabled_ = enabled;
   if (!enabled_) hovered_ = pressed_ = false;
+  a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
 }
 

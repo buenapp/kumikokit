@@ -9,9 +9,11 @@
 #include <uiautomation.h>
 #include <uiautomationcoreapi.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "kumikokit/window.h"
@@ -38,6 +40,9 @@ long control_type(a11y::Role role) {
     case a11y::Role::Image: return UIA_ImageControlTypeId;
     case a11y::Role::Tree: return UIA_TreeControlTypeId;
     case a11y::Role::TreeItem: return UIA_TreeItemControlTypeId;
+    case a11y::Role::MenuBar: return UIA_MenuBarControlTypeId;
+    case a11y::Role::Menu: return UIA_MenuControlTypeId;
+    case a11y::Role::MenuItem: return UIA_MenuItemControlTypeId;
     case a11y::Role::Group: return UIA_GroupControlTypeId;
   }
   return UIA_GroupControlTypeId;
@@ -109,10 +114,11 @@ bool enter_ui_apartment() {
   return entered;
 }
 
-// Fragment root for the client area. The widget subtree is built once,
-// on first navigation, from the delegate's a11y snapshot. The root and its
-// nodes share one reference count, so any reference keeps the whole
-// fragment alive.
+// Fragment root for the client area. One root serves each window for its
+// lifetime; the subtree is reconciled from the delegate's snapshot so
+// clients holding elements keep seeing updates. The root and its nodes
+// have independent COM lifetimes; removed nodes stay alive while held and
+// report UIA_E_ELEMENTNOTAVAILABLE.
 // The SDK's MIDL declarations flatten IRawElementProviderFragment(Root)
 // to IUnknown, so IRawElementProviderSimple is inherited explicitly.
 class RootProvider final : public IRawElementProviderSimple,
@@ -124,8 +130,19 @@ class RootProvider final : public IRawElementProviderSimple,
     live_roots().push_back(this);
   }
 
-  // The window is gone; answer from the snapshot and refuse actions.
-  void disconnect() { delegate_ = nullptr; }
+  // The window is gone; refuse actions and mark all nodes unavailable.
+  void disconnect() {
+    available_ = false;
+    delegate_ = nullptr;
+    release_tree();
+  }
+
+  // Drops the registry's reference once; true the first time.
+  bool take_registry_ref() {
+    if (!registry_owned_) return false;
+    registry_owned_ = false;
+    return true;
+  }
 
   // IUnknown
   ULONG STDMETHODCALLTYPE AddRef() override {
@@ -156,17 +173,20 @@ class RootProvider final : public IRawElementProviderSimple,
   // IRawElementProviderSimple
   HRESULT STDMETHODCALLTYPE
   get_ProviderOptions(ProviderOptions* out) override {
+    if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = kProviderOptions;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetPatternProvider(PATTERNID,
                                                IUnknown** out) override {
     *out = nullptr;
+    if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetPropertyValue(PROPERTYID id,
                                              VARIANT* out) override {
     VariantInit(out);
+    if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
     switch (id) {
       case UIA_ControlTypePropertyId:
         out->vt = VT_I4;
@@ -183,6 +203,10 @@ class RootProvider final : public IRawElementProviderSimple,
   }
   HRESULT STDMETHODCALLTYPE get_HostRawElementProvider(
       IRawElementProviderSimple** out) override {
+    if (!available_) {
+      *out = nullptr;
+      return UIA_E_ELEMENTNOTAVAILABLE;
+    }
     return UiaHostProviderFromHwnd(hwnd_, out);
   }
 
@@ -191,10 +215,12 @@ class RootProvider final : public IRawElementProviderSimple,
       NavigateDirection dir, IRawElementProviderFragment** out) override;
   HRESULT STDMETHODCALLTYPE GetRuntimeId(SAFEARRAY** out) override {
     *out = nullptr;  // partial provider; UIA uses the host HWND id
+    if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE
   get_BoundingRectangle(UiaRect* out) override {
+    if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
     RECT rc;
     GetClientRect(hwnd_, &rc);
     POINT tl{rc.left, rc.top};
@@ -208,9 +234,12 @@ class RootProvider final : public IRawElementProviderSimple,
   HRESULT STDMETHODCALLTYPE
   GetEmbeddedFragmentRoots(SAFEARRAY** out) override {
     *out = nullptr;
+    if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE SetFocus() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE SetFocus() override {
+    return available_ ? S_OK : UIA_E_ELEMENTNOTAVAILABLE;
+  }
   HRESULT STDMETHODCALLTYPE get_FragmentRoot(
       IRawElementProviderFragmentRoot** out) override {
     return QueryInterface(__uuidof(IRawElementProviderFragmentRoot),
@@ -226,19 +255,43 @@ class RootProvider final : public IRawElementProviderSimple,
   HWND hwnd() const { return hwnd_; }
   bool perform(uint64_t id, a11y::Action action, std::string_view value = {},
                double number = 0.0) {
-    return delegate_ && delegate_->on_a11y_action(id, action, value, number);
+    return available_ && delegate_ &&
+           delegate_->on_a11y_action(id, action, value, number);
   }
-  const std::vector<std::unique_ptr<NodeProvider>>& children();
+  using NodeSnapshotMap = std::unordered_map<uint64_t, a11y::Node>;
+  void mark_stale() {
+    if (available_) stale_ = true;
+  }
+  void refresh_if_stale();
+  const std::vector<NodeProvider*>& children();
   NodeProvider* focused_child();
+  NodeProvider* find_node(uint64_t id);
+  a11y::Node snapshot_tree();
+  NodeSnapshotMap capture_old_nodes(
+      const std::vector<a11y::ChangeEvent>& events);
+  bool structure_differs(const a11y::Node& fresh) const;
+  void reconcile_tree(const a11y::Node& tree);
+  void dispatch_batch(const a11y::Node& fresh,
+                      const std::vector<a11y::ChangeEvent>& events,
+                      const NodeSnapshotMap& old_nodes);
+  bool active() const { return available_ && delegate_ != nullptr; }
 
  private:
-  ~RootProvider() { std::erase(live_roots(), this); }
+  ~RootProvider();
+  void release_tree();
+  void reconcile_from(const a11y::Node& tree);
+  void sync_children(std::vector<NodeProvider*>& current,
+                     const std::vector<a11y::Node>& fresh,
+                     NodeProvider* owner);
 
   HWND hwnd_;
   WindowDelegate* delegate_;  // null once the window is destroyed
-  LONG refs_ = 1;
+  LONG refs_ = 1;             // registry owns one until window destroy
+  bool available_ = true;
+  bool registry_owned_ = true;
   bool built_ = false;
-  std::vector<std::unique_ptr<NodeProvider>> kids_;
+  bool stale_ = false;
+  std::vector<NodeProvider*> kids_;
 };
 
 // One exposed widget node. Children (if any) are other exposed widgets.
@@ -252,26 +305,28 @@ class NodeProvider final : public IRawElementProviderSimple,
                            public IValueProvider,
                            public IExpandCollapseProvider {
  public:
-  NodeProvider(RootProvider* root, a11y::Node node, NodeProvider* parent,
-               size_t index, int& next_id)
+  NodeProvider(RootProvider* root, const a11y::Node& node, NodeProvider* parent,
+               size_t index)
       : root_(root),
-        node_(std::move(node)),
+        node_(node),
         parent_(parent),
-        index_(index),
-        id_(next_id++) {
-    kids_.reserve(node_.children.size());
-    for (size_t i = 0; i < node_.children.size(); ++i) {
-      kids_.push_back(std::make_unique<NodeProvider>(
-          root, std::move(node_.children[i]), this, i, next_id));
-    }
+        index_(index) {
     node_.children.clear();
+    root_->AddRef();
   }
 
-  // IUnknown: the root owns this node, so references count on the root.
-  ULONG STDMETHODCALLTYPE AddRef() override { return root_->AddRef(); }
-  ULONG STDMETHODCALLTYPE Release() override { return root_->Release(); }
+  // IUnknown: each node has its own lifetime; held nodes outlive removal.
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return InterlockedIncrement(&refs_);
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = InterlockedDecrement(&refs_);
+    if (!r) delete this;
+    return r;
+  }
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,
                                            void** out) override {
+    if (root_) root_->refresh_if_stale();
     if (iid == __uuidof(IUnknown) ||
         iid == __uuidof(IRawElementProviderSimple)) {
       *out = static_cast<IRawElementProviderSimple*>(this);
@@ -281,7 +336,9 @@ class NodeProvider final : public IRawElementProviderSimple,
                has_action(node_.actions, a11y::Action::Press)) {
       *out = static_cast<IInvokeProvider*>(this);
     } else if (iid == __uuidof(IToggleProvider) && node_.checkable &&
-               has_action(node_.actions, a11y::Action::Toggle)) {
+               (has_action(node_.actions, a11y::Action::Toggle) ||
+                (node_.role == a11y::Role::MenuItem &&
+                 has_action(node_.actions, a11y::Action::Press)))) {
       *out = static_cast<IToggleProvider*>(this);
     } else if (iid == __uuidof(ISelectionItemProvider) &&
                has_action(node_.actions, a11y::Action::Select)) {
@@ -305,19 +362,23 @@ class NodeProvider final : public IRawElementProviderSimple,
   // IRawElementProviderSimple
   HRESULT STDMETHODCALLTYPE
   get_ProviderOptions(ProviderOptions* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = kProviderOptions;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetPatternProvider(PATTERNID id,
                                                IUnknown** out) override {
     *out = nullptr;
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     if (id == UIA_InvokePatternId &&
         has_action(node_.actions, a11y::Action::Press)) {
       return QueryInterface(__uuidof(IInvokeProvider),
                             reinterpret_cast<void**>(out));
     }
     if (id == UIA_TogglePatternId && node_.checkable &&
-        has_action(node_.actions, a11y::Action::Toggle)) {
+        (has_action(node_.actions, a11y::Action::Toggle) ||
+         (node_.role == a11y::Role::MenuItem &&
+          has_action(node_.actions, a11y::Action::Press)))) {
       return QueryInterface(__uuidof(IToggleProvider),
                             reinterpret_cast<void**>(out));
     }
@@ -343,6 +404,7 @@ class NodeProvider final : public IRawElementProviderSimple,
   HRESULT STDMETHODCALLTYPE GetPropertyValue(PROPERTYID id,
                                              VARIANT* out) override {
     VariantInit(out);
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     switch (id) {
       case UIA_ControlTypePropertyId:
         out->vt = VT_I4;
@@ -404,6 +466,24 @@ class NodeProvider final : public IRawElementProviderSimple,
                                                            : VARIANT_FALSE;
         }
         return S_OK;
+      case UIA_PositionInSetPropertyId:
+        if (node_.item_count > 0 &&
+            (node_.role == a11y::Role::ListItem ||
+             node_.role == a11y::Role::TreeItem ||
+             node_.role == a11y::Role::Tab)) {
+          out->vt = VT_I4;
+          out->lVal = static_cast<LONG>(node_.index_in_set + 1);
+        }
+        return S_OK;
+      case UIA_SizeOfSetPropertyId:
+        if (node_.item_count > 0 &&
+            (node_.role == a11y::Role::ListItem ||
+             node_.role == a11y::Role::TreeItem ||
+             node_.role == a11y::Role::Tab)) {
+          out->vt = VT_I4;
+          out->lVal = static_cast<LONG>(node_.item_count);
+        }
+        return S_OK;
       case UIA_RangeValueValuePropertyId:
         if (node_.has_range) {
           out->vt = VT_R8;
@@ -456,6 +536,7 @@ class NodeProvider final : public IRawElementProviderSimple,
   HRESULT STDMETHODCALLTYPE get_HostRawElementProvider(
       IRawElementProviderSimple** out) override {
     *out = nullptr;
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return S_OK;
   }
 
@@ -463,6 +544,7 @@ class NodeProvider final : public IRawElementProviderSimple,
   HRESULT STDMETHODCALLTYPE Navigate(
       NavigateDirection dir, IRawElementProviderFragment** out) override {
     *out = nullptr;
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     IRawElementProviderFragment* target = nullptr;
     switch (dir) {
       case NavigateDirection_Parent:
@@ -470,10 +552,10 @@ class NodeProvider final : public IRawElementProviderSimple,
                          : static_cast<IRawElementProviderFragment*>(root_);
         break;
       case NavigateDirection_FirstChild:
-        if (!kids_.empty()) target = kids_.front().get();
+        if (!kids_.empty()) target = kids_.front();
         break;
       case NavigateDirection_LastChild:
-        if (!kids_.empty()) target = kids_.back().get();
+        if (!kids_.empty()) target = kids_.back();
         break;
       case NavigateDirection_NextSibling:
       case NavigateDirection_PreviousSibling: {
@@ -482,7 +564,7 @@ class NodeProvider final : public IRawElementProviderSimple,
         size_t next = index_ + (dir == NavigateDirection_NextSibling ? 1 : 0);
         size_t prev = index_ > 0 ? index_ - 1 : SIZE_MAX;
         size_t idx = dir == NavigateDirection_NextSibling ? next : prev;
-        if (idx < siblings.size()) target = siblings[idx].get();
+        if (idx < siblings.size()) target = siblings[idx];
         break;
       }
     }
@@ -492,16 +574,23 @@ class NodeProvider final : public IRawElementProviderSimple,
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetRuntimeId(SAFEARRAY** out) override {
-    *out = SafeArrayCreateVector(VT_I4, 0, 2);
+    *out = nullptr;
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
+    *out = SafeArrayCreateVector(VT_I4, 0, 3);
     if (!*out) return E_OUTOFMEMORY;
-    LONG i0 = 0, i1 = 1;
-    int tag = UiaAppendRuntimeId;
+    LONG i0 = 0, i1 = 1, i2 = 2;
+    LONG tag = UiaAppendRuntimeId;
+    LONG lo = static_cast<LONG>(static_cast<uint32_t>(node_.id & 0xffffffffu));
+    LONG hi =
+        static_cast<LONG>(static_cast<uint32_t>((node_.id >> 32) & 0xffffffffu));
     SafeArrayPutElement(*out, &i0, &tag);
-    SafeArrayPutElement(*out, &i1, &id_);
+    SafeArrayPutElement(*out, &i1, &lo);
+    SafeArrayPutElement(*out, &i2, &hi);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE
   get_BoundingRectangle(UiaRect* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     const RECT rc = node_screen_rect(root_->hwnd(), node_);
     out->left = rc.left;
     out->top = rc.top;
@@ -512,13 +601,16 @@ class NodeProvider final : public IRawElementProviderSimple,
   HRESULT STDMETHODCALLTYPE
   GetEmbeddedFragmentRoots(SAFEARRAY** out) override {
     *out = nullptr;
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE SetFocus() override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return perform(node_.id, a11y::Action::Focus) ? S_OK : E_FAIL;
   }
   HRESULT STDMETHODCALLTYPE get_FragmentRoot(
       IRawElementProviderFragmentRoot** out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return root_->QueryInterface(
         __uuidof(IRawElementProviderFragmentRoot),
         reinterpret_cast<void**>(out));
@@ -526,14 +618,19 @@ class NodeProvider final : public IRawElementProviderSimple,
 
   // IInvokeProvider
   HRESULT STDMETHODCALLTYPE Invoke() override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return perform(node_.id, a11y::Action::Press) ? S_OK : E_FAIL;
   }
 
   // IToggleProvider
   HRESULT STDMETHODCALLTYPE Toggle() override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
+    if (node_.role == a11y::Role::MenuItem)
+      return perform(node_.id, a11y::Action::Press) ? S_OK : E_FAIL;
     return perform(node_.id, a11y::Action::Toggle) ? S_OK : E_FAIL;
   }
   HRESULT STDMETHODCALLTYPE get_ToggleState(ToggleState* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = node_.mixed ? ToggleState_Indeterminate
            : node_.checked ? ToggleState_On
                            : ToggleState_Off;
@@ -542,50 +639,61 @@ class NodeProvider final : public IRawElementProviderSimple,
 
   // ISelectionItemProvider
   HRESULT STDMETHODCALLTYPE Select() override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return perform(node_.id, a11y::Action::Select) ? S_OK : E_FAIL;
   }
   HRESULT STDMETHODCALLTYPE AddToSelection() override { return Select(); }
   HRESULT STDMETHODCALLTYPE RemoveFromSelection() override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return E_NOTIMPL;
   }
   HRESULT STDMETHODCALLTYPE get_IsSelected(BOOL* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = (node_.selected || node_.checked) ? TRUE : FALSE;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE
   get_SelectionContainer(IRawElementProviderSimple** out) override {
     *out = nullptr;
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return S_OK;
   }
 
   // IRangeValueProvider
   HRESULT STDMETHODCALLTYPE SetValue(double value) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     if (node_.read_only) return E_FAIL;
     return perform(node_.id, a11y::Action::SetValue, {}, value) ? S_OK
                                                                 : E_FAIL;
   }
   HRESULT STDMETHODCALLTYPE get_Value(double* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = node_.range_value;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_Minimum(double* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = node_.min_value;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_Maximum(double* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = node_.max_value;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_SmallChange(double* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = node_.step;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_LargeChange(double* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = node_.step > 0.0 ? node_.step * 10.0
                            : (node_.max_value - node_.min_value) / 10.0;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_IsReadOnly(BOOL* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     if (node_.role == a11y::Role::TextField) {
       *out = (node_.read_only || !node_.editable) ? TRUE : FALSE;
     } else {
@@ -596,44 +704,55 @@ class NodeProvider final : public IRawElementProviderSimple,
 
   // IValueProvider (TextField only)
   HRESULT STDMETHODCALLTYPE SetValue(LPCWSTR value) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     if (node_.read_only || !node_.editable) return E_FAIL;
     return perform(node_.id, a11y::Action::SetValue, from_wide(value)) ? S_OK
                                                                        : E_FAIL;
   }
   HRESULT STDMETHODCALLTYPE get_Value(BSTR* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = to_bstr(node_.value);
     return S_OK;
   }
 
   // IExpandCollapseProvider
   HRESULT STDMETHODCALLTYPE Expand() override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return perform(node_.id, a11y::Action::Expand) ? S_OK : E_FAIL;
   }
   HRESULT STDMETHODCALLTYPE Collapse() override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     return perform(node_.id, a11y::Action::Collapse) ? S_OK : E_FAIL;
   }
   HRESULT STDMETHODCALLTYPE get_ExpandCollapseState(
       ExpandCollapseState* out) override {
+    if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
     *out = node_.expanded ? ExpandCollapseState_Expanded
                           : ExpandCollapseState_Collapsed;
     return S_OK;
   }
 
+  bool usable() {
+    if (root_) root_->refresh_if_stale();
+    return available_ && root_ && root_->active();
+  }
   bool perform(uint64_t id, a11y::Action action, std::string_view value = {},
                double number = 0.0) {
-    if (!node_.enabled) return false;
+    if (!usable() || !node_.enabled) return false;
     return root_->perform(id, action, value, number);
   }
 
   NodeProvider* find_focused() {
+    if (!usable()) return nullptr;
     if (node_.focused) return this;
-    for (const auto& kid : kids_) {
+    for (NodeProvider* kid : kids_) {
       if (NodeProvider* hit = kid->find_focused()) return hit;
     }
     return nullptr;
   }
 
   NodeProvider* hit_test(POINT pt) {
+    if (!usable()) return nullptr;
     const RECT rc = node_screen_rect(root_->hwnd(), node_);
     if (!PtInRect(&rc, pt)) return nullptr;
     for (auto it = kids_.rbegin(); it != kids_.rend(); ++it) {
@@ -643,50 +762,339 @@ class NodeProvider final : public IRawElementProviderSimple,
   }
 
   const a11y::Node& node() const { return node_; }
+  NodeProvider* find_node(uint64_t id) {
+    if (!available_) return nullptr;
+    if (node_.id == id) return this;
+    for (NodeProvider* kid : kids_) {
+      if (NodeProvider* hit = kid->find_node(id)) return hit;
+    }
+    return nullptr;
+  }
+  void update_node(const a11y::Node& fresh) {
+    node_ = fresh;
+    node_.children.clear();
+  }
+  bool same_structure(const a11y::Node& fresh) const {
+    if (!available_ || node_.id != fresh.id ||
+        kids_.size() != fresh.children.size())
+      return false;
+    for (size_t i = 0; i < kids_.size(); ++i) {
+      if (!kids_[i]->same_structure(fresh.children[i])) return false;
+    }
+    return true;
+  }
+  void make_unavailable() {
+    available_ = false;
+    parent_ = nullptr;
+    auto kids = std::move(kids_);
+    kids_.clear();
+    for (NodeProvider* kid : kids) {
+      kid->make_unavailable();
+      kid->Release();
+    }
+  }
 
  private:
-  friend struct std::default_delete<NodeProvider>;
-  ~NodeProvider() = default;
+  ~NodeProvider() {
+    auto kids = std::move(kids_);
+    kids_.clear();
+    for (NodeProvider* kid : kids) {
+      kid->make_unavailable();
+      kid->Release();
+    }
+    if (root_) root_->Release();
+  }
 
-  RootProvider* root_;     // owns this via kids_
+  RootProvider* root_;     // keeps the root alive while this node is held
   NodeProvider* parent_;   // nullptr for top-level nodes
   size_t index_;           // within parent's child list
-  int id_;                 // fragment-unique runtime id
+  bool available_ = true;
+  LONG refs_ = 1;          // owned by parent/root until tree removal
   a11y::Node node_;
-  std::vector<std::unique_ptr<NodeProvider>> kids_;
+  std::vector<NodeProvider*> kids_;
 
   friend class RootProvider;
 };
 
-const std::vector<std::unique_ptr<NodeProvider>>& RootProvider::children() {
+RootProvider::~RootProvider() {
+  release_tree();
+  std::erase(live_roots(), this);
+}
+
+void RootProvider::release_tree() {
+  auto kids = std::move(kids_);
+  kids_.clear();
+  for (NodeProvider* kid : kids) {
+    kid->make_unavailable();
+    kid->Release();
+  }
+  built_ = true;
+  stale_ = false;
+}
+
+const std::vector<NodeProvider*>& RootProvider::children() {
   if (!built_ && delegate_) {
-    built_ = true;
     a11y::Node tree = delegate_->on_a11y_snapshot();
-    kids_.reserve(tree.children.size());
-    int next_id = 1;
-    for (size_t i = 0; i < tree.children.size(); ++i) {
-      kids_.push_back(std::make_unique<NodeProvider>(
-          this, std::move(tree.children[i]), nullptr, i, next_id));
-    }
+    reconcile_from(tree);
   }
   return kids_;
 }
 
+void RootProvider::refresh_if_stale() {
+  if (!stale_ || !available_ || !delegate_) return;
+  a11y::Node tree = delegate_->on_a11y_snapshot();
+  reconcile_from(tree);
+}
+
+void RootProvider::reconcile_from(const a11y::Node& tree) {
+  if (!available_) {
+    release_tree();
+    return;
+  }
+  sync_children(kids_, tree.children, nullptr);
+  built_ = true;
+  stale_ = false;
+}
+
+void RootProvider::sync_children(std::vector<NodeProvider*>& current,
+                                 const std::vector<a11y::Node>& fresh,
+                                 NodeProvider* owner) {
+  std::unordered_map<uint64_t, NodeProvider*> existing;
+  existing.reserve(current.size());
+  for (NodeProvider* kid : current) existing.emplace(kid->node_.id, kid);
+  std::vector<NodeProvider*> next;
+  next.reserve(fresh.size());
+  for (size_t i = 0; i < fresh.size(); ++i) {
+    const a11y::Node& fn = fresh[i];
+    NodeProvider* provider = nullptr;
+    auto it = existing.find(fn.id);
+    if (it != existing.end()) {
+      provider = it->second;
+      existing.erase(it);
+      provider->update_node(fn);
+    } else {
+      provider = new NodeProvider(this, fn, owner, i);
+    }
+    provider->parent_ = owner;
+    provider->index_ = i;
+    provider->available_ = true;
+    sync_children(provider->kids_, fn.children, provider);
+    next.push_back(provider);
+  }
+  for (auto& [id, old] : existing) {
+    (void)id;
+    old->make_unavailable();
+    old->Release();
+  }
+  current.swap(next);
+}
+
+NodeProvider* RootProvider::find_node(uint64_t id) {
+  for (NodeProvider* kid : children()) {
+    if (NodeProvider* hit = kid->find_node(id)) return hit;
+  }
+  return nullptr;
+}
+
+a11y::Node RootProvider::snapshot_tree() {
+  return delegate_ ? delegate_->on_a11y_snapshot() : a11y::Node{};
+}
+
+RootProvider::NodeSnapshotMap RootProvider::capture_old_nodes(
+    const std::vector<a11y::ChangeEvent>& events) {
+  NodeSnapshotMap out;
+  if (!built_ || !available_) return out;
+  for (const a11y::ChangeEvent& event : events) {
+    if (!event.node_id) continue;
+    if (NodeProvider* old = find_node(event.node_id))
+      out.emplace(event.node_id, old->node());
+  }
+  return out;
+}
+
+bool RootProvider::structure_differs(const a11y::Node& fresh) const {
+  if (!available_ || kids_.size() != fresh.children.size()) return true;
+  for (size_t i = 0; i < kids_.size(); ++i) {
+    if (!kids_[i]->same_structure(fresh.children[i])) return true;
+  }
+  return false;
+}
+
+void RootProvider::reconcile_tree(const a11y::Node& tree) {
+  reconcile_from(tree);
+}
+
 NodeProvider* RootProvider::focused_child() {
-  for (const auto& kid : children()) {
+  for (NodeProvider* kid : children()) {
     if (NodeProvider* hit = kid->find_focused()) return hit;
   }
   return nullptr;
 }
 
+namespace {
+
+const a11y::Node* find_snapshot_node(const a11y::Node& node, uint64_t id) {
+  if (node.id == id) return &node;
+  for (const a11y::Node& child : node.children) {
+    if (const a11y::Node* found = find_snapshot_node(child, id))
+      return found;
+  }
+  return nullptr;
+}
+
+VARIANT variant_bool(bool value) {
+  VARIANT variant;
+  VariantInit(&variant);
+  variant.vt = VT_BOOL;
+  variant.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
+  return variant;
+}
+
+VARIANT variant_long(LONG value) {
+  VARIANT variant;
+  VariantInit(&variant);
+  variant.vt = VT_I4;
+  variant.lVal = value;
+  return variant;
+}
+
+VARIANT variant_double(double value) {
+  VARIANT variant;
+  VariantInit(&variant);
+  variant.vt = VT_R8;
+  variant.dblVal = value;
+  return variant;
+}
+
+VARIANT variant_bstr(const std::string& value) {
+  VARIANT variant;
+  VariantInit(&variant);
+  variant.vt = VT_BSTR;
+  variant.bstrVal = to_bstr(value);
+  if (!variant.bstrVal) variant.bstrVal = SysAllocString(L"");
+  return variant;
+}
+
+void raise_property(IRawElementProviderSimple* provider, PROPERTYID property,
+                    VARIANT old_value, VARIANT new_value) {
+  UiaRaiseAutomationPropertyChangedEvent(provider, property, old_value,
+                                         new_value);
+  VariantClear(&old_value);
+  VariantClear(&new_value);
+}
+
+LONG toggle_state(const a11y::Node& node) {
+  if (node.mixed) return ToggleState_Indeterminate;
+  return node.checked ? ToggleState_On : ToggleState_Off;
+}
+
+}  // namespace
+
+void RootProvider::dispatch_batch(
+    const a11y::Node& fresh, const std::vector<a11y::ChangeEvent>& events,
+    const NodeSnapshotMap& old_nodes) {
+  if (!available_ || !delegate_) return;
+  for (const a11y::ChangeEvent& event : events) {
+    if (!available_) break;
+    const a11y::Change changes = event.changes;
+    NodeProvider* target = event.node_id ? find_node(event.node_id) : nullptr;
+    if (target) target->AddRef();
+    const a11y::Node* fresh_node =
+        event.node_id ? find_snapshot_node(fresh, event.node_id) : nullptr;
+    IRawElementProviderSimple* provider =
+        target ? static_cast<IRawElementProviderSimple*>(target)
+               : static_cast<IRawElementProviderSimple*>(this);
+    if (a11y::has_change(changes, a11y::Change::Structure)) {
+      UiaRaiseStructureChangedEvent(
+          provider, StructureChangeType_ChildrenInvalidated, nullptr, 0);
+    }
+    if (target && fresh_node) {
+      if (a11y::has_change(changes, a11y::Change::Focused) &&
+          fresh_node->focused) {
+        UiaRaiseAutomationEvent(provider, UIA_AutomationFocusChangedEventId);
+      }
+      const auto old_it = old_nodes.find(event.node_id);
+      if (old_it != old_nodes.end()) {
+        const a11y::Node& old = old_it->second;
+        if (a11y::has_change(changes, a11y::Change::Name) &&
+            old.name != fresh_node->name) {
+          raise_property(provider, UIA_NamePropertyId, variant_bstr(old.name),
+                         variant_bstr(fresh_node->name));
+        }
+        if (a11y::has_change(changes, a11y::Change::Description) &&
+            old.description != fresh_node->description) {
+          raise_property(provider, UIA_HelpTextPropertyId,
+                         variant_bstr(old.description),
+                         variant_bstr(fresh_node->description));
+        }
+        if ((a11y::has_change(changes, a11y::Change::Value) ||
+             a11y::has_change(changes, a11y::Change::Text))) {
+          if (fresh_node->has_range &&
+              old.range_value != fresh_node->range_value) {
+            raise_property(provider, UIA_RangeValueValuePropertyId,
+                           variant_double(old.range_value),
+                           variant_double(fresh_node->range_value));
+          } else if (fresh_node->role == a11y::Role::TextField &&
+                     old.value != fresh_node->value) {
+            raise_property(provider, UIA_ValueValuePropertyId,
+                           variant_bstr(old.value),
+                           variant_bstr(fresh_node->value));
+          }
+        }
+        if (a11y::has_change(changes, a11y::Change::Enabled) &&
+            old.enabled != fresh_node->enabled) {
+          raise_property(provider, UIA_IsEnabledPropertyId,
+                         variant_bool(old.enabled),
+                         variant_bool(fresh_node->enabled));
+        }
+        if (a11y::has_change(changes, a11y::Change::Checked) &&
+            toggle_state(old) != toggle_state(*fresh_node)) {
+          raise_property(provider, UIA_ToggleToggleStatePropertyId,
+                         variant_long(toggle_state(old)),
+                         variant_long(toggle_state(*fresh_node)));
+        }
+        if (a11y::has_change(changes, a11y::Change::Selected) ||
+            a11y::has_change(changes, a11y::Change::Selection)) {
+          const bool old_selected = old.selected || old.checked;
+          const bool new_selected =
+              fresh_node->selected || fresh_node->checked;
+          if (old_selected != new_selected) {
+            raise_property(provider, UIA_SelectionItemIsSelectedPropertyId,
+                           variant_bool(old_selected),
+                           variant_bool(new_selected));
+            if (new_selected)
+              UiaRaiseAutomationEvent(
+                  provider, UIA_SelectionItem_ElementSelectedEventId);
+          } else if (a11y::has_change(changes, a11y::Change::Selection)) {
+            UiaRaiseAutomationEvent(provider,
+                                    UIA_Selection_InvalidatedEventId);
+          }
+        }
+        if (a11y::has_change(changes, a11y::Change::Expanded) &&
+            old.expanded != fresh_node->expanded) {
+          raise_property(
+              provider, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+              variant_long(old.expanded ? ExpandCollapseState_Expanded
+                                        : ExpandCollapseState_Collapsed),
+              variant_long(fresh_node->expanded ? ExpandCollapseState_Expanded
+                                                : ExpandCollapseState_Collapsed));
+        }
+      }
+    }
+    if (target) target->Release();
+  }
+}
+
 HRESULT RootProvider::Navigate(NavigateDirection dir,
                                IRawElementProviderFragment** out) {
   *out = nullptr;
+  if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
+  refresh_if_stale();
   const auto& kids = children();
   if (dir == NavigateDirection_FirstChild && !kids.empty()) {
-    *out = kids.front().get();
+    *out = kids.front();
   } else if (dir == NavigateDirection_LastChild && !kids.empty()) {
-    *out = kids.back().get();
+    *out = kids.back();
   }
   if (!*out) return S_OK;
   (*out)->AddRef();
@@ -696,6 +1104,8 @@ HRESULT RootProvider::Navigate(NavigateDirection dir,
 HRESULT RootProvider::ElementProviderFromPoint(
     double x, double y, IRawElementProviderFragment** out) {
   *out = nullptr;
+  if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
+  refresh_if_stale();
   const POINT pt{static_cast<LONG>(x), static_cast<LONG>(y)};
   for (auto it = children().rbegin(); it != children().rend(); ++it) {
     if (NodeProvider* hit = (*it)->hit_test(pt)) {
@@ -709,6 +1119,9 @@ HRESULT RootProvider::ElementProviderFromPoint(
 }
 
 HRESULT RootProvider::GetFocus(IRawElementProviderFragment** out) {
+  *out = nullptr;
+  if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
+  refresh_if_stale();
   NodeProvider* focused = focused_child();
   if (!focused) {
     *out = nullptr;
@@ -719,24 +1132,98 @@ HRESULT RootProvider::GetFocus(IRawElementProviderFragment** out) {
   return S_OK;
 }
 
+class Win32A11ySink final : public a11y::ChangeSink {
+ public:
+  void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+    if (events.empty() || !UiaClientsAreListening()) return;
+    std::vector<RootProvider*> roots = live_roots();
+    for (RootProvider* root : roots) root->AddRef();
+    std::vector<a11y::Node> fresh(roots.size());
+    std::vector<RootProvider::NodeSnapshotMap> old_nodes(roots.size());
+    std::vector<bool> structure_changed(roots.size(), false);
+    for (size_t i = 0; i < roots.size(); ++i) {
+      if (!roots[i]->active()) continue;
+      old_nodes[i] = roots[i]->capture_old_nodes(events);
+      fresh[i] = roots[i]->snapshot_tree();
+      structure_changed[i] = roots[i]->structure_differs(fresh[i]);
+      roots[i]->reconcile_tree(fresh[i]);
+    }
+    std::vector<std::vector<a11y::ChangeEvent>> per_root(roots.size());
+    for (const a11y::ChangeEvent& event : events) {
+      bool matched = false;
+      for (size_t i = 0; i < roots.size(); ++i) {
+        if (!roots[i]->active()) continue;
+        if (roots[i]->find_node(event.node_id)) {
+          per_root[i].push_back(event);
+          matched = true;
+        }
+      }
+      if (!matched &&
+          a11y::has_change(event.changes, a11y::Change::Structure)) {
+        for (size_t i = 0; i < roots.size(); ++i) {
+          if (!roots[i]->active() || !structure_changed[i]) continue;
+          per_root[i].push_back(event);
+        }
+      }
+    }
+    for (size_t i = 0; i < roots.size(); ++i) {
+      if (per_root[i].empty() || !roots[i]->active()) continue;
+      roots[i]->dispatch_batch(fresh[i], per_root[i], old_nodes[i]);
+    }
+    for (RootProvider* root : roots) root->Release();
+  }
+};
+
+Win32A11ySink& win32_sink() {
+  static Win32A11ySink sink;
+  return sink;
+}
+
 }  // namespace
 
 LRESULT a11y_wm_getobject(HWND hwnd, WindowDelegate& delegate, WPARAM wp,
                           LPARAM lp) {
   if (static_cast<DWORD>(lp) != UiaRootObjectId) return 0;
   if (!enter_ui_apartment()) return 0;
-  auto* root = new RootProvider(hwnd, delegate);
+  RootProvider* root = nullptr;
+  for (RootProvider* candidate : live_roots()) {
+    if (candidate->hwnd() == hwnd && candidate->active()) {
+      root = candidate;
+      break;
+    }
+  }
+  if (!root) root = new RootProvider(hwnd, delegate);
+  a11y::set_change_sink(&win32_sink());
+  root->AddRef();
   LRESULT result = UiaReturnRawElementProvider(
       hwnd, wp, lp, static_cast<IRawElementProviderSimple*>(root));
   root->Release();
   return result;
 }
 
+void a11y_window_stale(HWND hwnd) {
+  for (RootProvider* root : live_roots()) {
+    if (root->hwnd() == hwnd) root->mark_stale();
+  }
+}
+
 void a11y_window_destroyed(HWND hwnd) {
-  for (RootProvider* root : live_roots())
-    if (root->hwnd() == hwnd) root->disconnect();
+  std::vector<RootProvider*> roots = live_roots();
+  for (RootProvider* root : roots) root->AddRef();
+  for (RootProvider* root : roots) {
+    if (root->hwnd() == hwnd && root->active()) root->disconnect();
+  }
   // Lets UIA drop what it cached for the window.
   UiaReturnRawElementProvider(hwnd, 0, 0, nullptr);
+  for (RootProvider* root : roots) {
+    if (root->hwnd() == hwnd && root->take_registry_ref())
+      root->Release();
+  }
+  for (RootProvider* root : roots) root->Release();
+  bool any_active = false;
+  for (RootProvider* root : live_roots())
+    if (root->active()) any_active = true;
+  if (!any_active) a11y::set_change_sink(nullptr);
 }
 
 }  // namespace kumiko

@@ -22,12 +22,15 @@ RadioButton::RadioButton(std::string label, bool selected)
 void RadioButton::set_label(std::string label) {
   if (label_ == label) return;
   label_ = std::move(label);
+  a11y::notify(*this, a11y::Change::Name);
   invalidate();
 }
 
 void RadioButton::set_selected(bool selected) {
   if (selected_ == selected) return;
   selected_ = selected;
+  a11y::notify(*this, a11y::Change::Checked | a11y::Change::Selected |
+                           a11y::Change::Value);
   invalidate();
 }
 
@@ -35,6 +38,7 @@ void RadioButton::set_enabled(bool enabled) {
   if (enabled_ == enabled) return;
   enabled_ = enabled;
   if (!enabled_) hovered_ = false;
+  a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
 }
 
@@ -42,6 +46,8 @@ void RadioButton::choose() {
   if (!enabled_) return;
   if (!selected_) {
     selected_ = true;
+    a11y::notify(*this, a11y::Change::Checked | a11y::Change::Selected |
+                             a11y::Change::Value);
     invalidate();
   }
   if (on_selected_) on_selected_();

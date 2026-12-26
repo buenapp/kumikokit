@@ -19,9 +19,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "kumikokit/app.h"
@@ -42,6 +45,8 @@ constexpr const char* kAction = "org.a11y.atspi.Action";
 constexpr const char* kValue = "org.a11y.atspi.Value";
 constexpr const char* kText = "org.a11y.atspi.Text";
 constexpr const char* kEditableText = "org.a11y.atspi.EditableText";
+constexpr const char* kSelection = "org.a11y.atspi.Selection";
+constexpr const char* kCollection = "org.a11y.atspi.Collection";
 constexpr const char* kCache = "org.a11y.atspi.Cache";
 constexpr const char* kProperties = "org.freedesktop.DBus.Properties";
 
@@ -52,6 +57,9 @@ constexpr uint32_t kRoleImage = 27;
 constexpr uint32_t kRoleLabel = 29;
 constexpr uint32_t kRoleList = 31;
 constexpr uint32_t kRoleListItem = 32;
+constexpr uint32_t kRoleMenu = 33;
+constexpr uint32_t kRoleMenuBar = 34;
+constexpr uint32_t kRoleMenuItem = 35;
 constexpr uint32_t kRolePageTab = 37;
 constexpr uint32_t kRolePageTabList = 38;
 constexpr uint32_t kRolePanel = 39;
@@ -121,6 +129,10 @@ struct WindowState {
   a11y::Node tree;
 };
 
+class AtspiChangeSink;
+void enable_atspi_sink();
+void disable_atspi_sink();
+
 a11y::Node copy_node_fields(const a11y::Node& n) {
   a11y::Node out;
   out.id = n.id;
@@ -150,6 +162,9 @@ a11y::Node copy_node_fields(const a11y::Node& n) {
   out.has_text_selection = n.has_text_selection;
   out.selection_start = n.selection_start;
   out.selection_end = n.selection_end;
+  out.item_count = n.item_count;
+  out.index_in_set = n.index_in_set;
+  out.item_id = n.item_id;
   return out;
 }
 
@@ -173,6 +188,9 @@ uint32_t role_to_atspi(a11y::Role role) {
     case a11y::Role::Image: return kRoleImage;
     case a11y::Role::Tree: return kRoleTree;
     case a11y::Role::TreeItem: return kRoleTreeItem;
+    case a11y::Role::MenuBar: return kRoleMenuBar;
+    case a11y::Role::Menu: return kRoleMenu;
+    case a11y::Role::MenuItem: return kRoleMenuItem;
   }
   return kRolePanel;
 }
@@ -199,6 +217,9 @@ const char* role_name(uint32_t role) {
     case kRoleImage: return "image";
     case kRoleTree: return "tree";
     case kRoleTreeItem: return "tree item";
+    case kRoleMenuBar: return "menu bar";
+    case kRoleMenu: return "menu";
+    case kRoleMenuItem: return "menu item";
     case kRolePanel: return "panel";
   }
   return "unknown";
@@ -257,6 +278,10 @@ std::vector<std::string> interfaces_for(const Entry& e) {
     if (e.node.editable && !e.node.read_only &&
         a11y::has_action(e.node.actions, a11y::Action::SetValue))
       out.push_back(kEditableText);
+  }
+  if (e.node.role == a11y::Role::List || e.node.role == a11y::Role::Tree) {
+    out.push_back(kSelection);
+    out.push_back(kCollection);
   }
   return out;
 }
@@ -390,6 +415,12 @@ void append_empty_ss_dict(DBusMessageIter* it) {
   DBusMessageIter arr;
   dbus_message_iter_open_container(it, DBUS_TYPE_ARRAY, "{ss}", &arr);
   dbus_message_iter_close_container(it, &arr);
+}
+
+void append_empty_dict(DBusMessageIter* it) {
+  DBusMessageIter dict;
+  dbus_message_iter_open_container(it, DBUS_TYPE_ARRAY, "{sv}", &dict);
+  dbus_message_iter_close_container(it, &dict);
 }
 
 std::pair<uint32_t, uint32_t> states_for(const Entry& e) {
@@ -571,6 +602,11 @@ const char* property_signature(const std::string& iface,
     if (prop == "Text") return "s";
   } else if (iface == kText) {
     if (prop == "CharacterCount" || prop == "CaretOffset") return "i";
+  } else if (iface == kSelection) {
+    if (prop == "NSelectedChildren") return "i";
+    if (prop == "version") return "u";
+  } else if (iface == kCollection) {
+    if (prop == "version") return "u";
   }
   return nullptr;
 }
@@ -586,7 +622,19 @@ std::vector<std::string> property_names(const std::string& iface) {
     return {"MinimumValue", "MaximumValue", "MinimumIncrement",
             "CurrentValue", "Text"};
   if (iface == kText) return {"CharacterCount", "CaretOffset"};
+  if (iface == kSelection) return {"NSelectedChildren", "version"};
+  if (iface == kCollection) return {"version"};
   return {};
+}
+
+std::vector<size_t> selection_children(const Snapshot& snap,
+                                       const Entry& e) {
+  std::vector<size_t> out;
+  for (const size_t child : e.children) {
+    if (child < snap.entries.size() && snap.entries[child].node.selected)
+      out.push_back(child);
+  }
+  return out;
 }
 
 void append_property_value(DBusMessageIter* it, const Snapshot& snap,
@@ -644,15 +692,239 @@ void append_property_value(DBusMessageIter* it, const Snapshot& snap,
       const size_t caret = e.node.has_text_selection ? e.node.selection_end : 0;
       append_int32(it, static_cast<int32_t>(byte_to_cp(bounds, caret)));
     }
+  } else if (iface == kSelection) {
+    if (prop == "NSelectedChildren")
+      append_int32(it,
+                   static_cast<int32_t>(selection_children(snap, e).size()));
+    else if (prop == "version")
+      append_uint32(it, 1);
+  } else if (iface == kCollection) {
+    if (prop == "version") append_uint32(it, 1);
   }
+}
+
+struct CollectionRule {
+  std::vector<uint32_t> states;
+  int32_t state_match = 0;
+  std::map<std::string, std::string> attributes;
+  int32_t attribute_match = 0;
+  std::vector<uint32_t> roles;
+  int32_t role_match = 0;
+  std::vector<std::string> interfaces;
+  int32_t interface_match = 0;
+  bool invert = false;
+};
+
+bool iter_read_i32(DBusMessageIter* it, int32_t* out) {
+  if (dbus_message_iter_get_arg_type(it) != DBUS_TYPE_INT32) return false;
+  dbus_message_iter_get_basic(it, out);
+  return true;
+}
+
+bool iter_read_u32(DBusMessageIter* it, uint32_t* out) {
+  if (dbus_message_iter_get_arg_type(it) != DBUS_TYPE_UINT32) return false;
+  dbus_message_iter_get_basic(it, out);
+  return true;
+}
+
+bool iter_read_bool(DBusMessageIter* it, bool* out) {
+  if (dbus_message_iter_get_arg_type(it) != DBUS_TYPE_BOOLEAN) return false;
+  dbus_bool_t value = FALSE;
+  dbus_message_iter_get_basic(it, &value);
+  *out = value != FALSE;
+  return true;
+}
+
+bool iter_read_i32_array(DBusMessageIter* it, std::vector<uint32_t>* out) {
+  if (dbus_message_iter_get_arg_type(it) != DBUS_TYPE_ARRAY) return false;
+  DBusMessageIter arr;
+  dbus_message_iter_recurse(it, &arr);
+  while (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_INT32) {
+    int32_t value = 0;
+    dbus_message_iter_get_basic(&arr, &value);
+    out->push_back(static_cast<uint32_t>(value));
+    if (!dbus_message_iter_next(&arr)) break;
+  }
+  return true;
+}
+
+bool iter_read_string_array(DBusMessageIter* it,
+                            std::vector<std::string>* out) {
+  if (dbus_message_iter_get_arg_type(it) != DBUS_TYPE_ARRAY) return false;
+  DBusMessageIter arr;
+  dbus_message_iter_recurse(it, &arr);
+  while (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_STRING) {
+    const char* value = nullptr;
+    dbus_message_iter_get_basic(&arr, &value);
+    out->push_back(value ? value : "");
+    if (!dbus_message_iter_next(&arr)) break;
+  }
+  return true;
+}
+
+bool iter_read_string_dict(DBusMessageIter* it,
+                           std::map<std::string, std::string>* out) {
+  if (dbus_message_iter_get_arg_type(it) != DBUS_TYPE_ARRAY) return false;
+  DBusMessageIter arr;
+  dbus_message_iter_recurse(it, &arr);
+  while (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_DICT_ENTRY) {
+    DBusMessageIter entry;
+    dbus_message_iter_recurse(&arr, &entry);
+    std::string key;
+    std::string value;
+    if (!iter_read_string(&entry, &key)) return false;
+    if (!dbus_message_iter_next(&entry) || !iter_read_string(&entry, &value))
+      return false;
+    (*out)[key] = value;
+    if (!dbus_message_iter_next(&arr)) break;
+  }
+  return true;
+}
+
+bool parse_collection_rule(DBusMessageIter* args, CollectionRule* rule,
+                           uint32_t* sortby, int32_t* count, bool* traverse) {
+  if (dbus_message_iter_get_arg_type(args) != DBUS_TYPE_STRUCT) return false;
+  DBusMessageIter st;
+  dbus_message_iter_recurse(args, &st);
+  if (!iter_read_i32_array(&st, &rule->states)) return false;
+  if (!dbus_message_iter_next(&st) ||
+      !iter_read_i32(&st, &rule->state_match))
+    return false;
+  if (!dbus_message_iter_next(&st) ||
+      !iter_read_string_dict(&st, &rule->attributes))
+    return false;
+  if (!dbus_message_iter_next(&st) ||
+      !iter_read_i32(&st, &rule->attribute_match))
+    return false;
+  if (!dbus_message_iter_next(&st) || !iter_read_i32_array(&st, &rule->roles))
+    return false;
+  if (!dbus_message_iter_next(&st) || !iter_read_i32(&st, &rule->role_match))
+    return false;
+  if (!dbus_message_iter_next(&st) ||
+      !iter_read_string_array(&st, &rule->interfaces))
+    return false;
+  if (!dbus_message_iter_next(&st) ||
+      !iter_read_i32(&st, &rule->interface_match))
+    return false;
+  if (!dbus_message_iter_next(&st) || !iter_read_bool(&st, &rule->invert))
+    return false;
+  if (!dbus_message_iter_next(args) || !iter_read_u32(args, sortby))
+    return false;
+  if (!dbus_message_iter_next(args) || !iter_read_i32(args, count))
+    return false;
+  if (!dbus_message_iter_next(args) || !iter_read_bool(args, traverse))
+    return false;
+  return true;
+}
+
+bool bitset_group_match(const std::vector<uint32_t>& candidate,
+                        const std::vector<uint32_t>& required,
+                        int32_t match_type) {
+  bool any = false;
+  bool all = true;
+  bool required_empty = true;
+  bool candidate_empty = true;
+  const size_t words = std::max(candidate.size(), required.size());
+  for (size_t i = 0; i < words; ++i) {
+    const uint32_t have = i < candidate.size() ? candidate[i] : 0;
+    const uint32_t want = i < required.size() ? required[i] : 0;
+    if (have) candidate_empty = false;
+    if (want) required_empty = false;
+    if ((have & want) != 0) any = true;
+    if ((have & want) != want) all = false;
+  }
+  switch (match_type) {
+    case 1: return all;           // ALL
+    case 2: return required_empty || any;  // ANY
+    case 3: return !any;          // NONE
+    case 4: return required_empty ? candidate_empty : all;  // EMPTY
+    default: return true;         // INVALID: no constraint
+  }
+}
+
+std::map<std::string, std::string> entry_attributes(const Entry& e) {
+  std::map<std::string, std::string> out;
+  if (e.node.item_count > 0 && e.role == kRoleListItem) {
+    out["posinset"] = std::to_string(e.node.index_in_set + 1);
+    out["setsize"] = std::to_string(e.node.item_count);
+  }
+  return out;
+}
+
+bool strings_group_match(const std::vector<std::string>& candidate,
+                         const std::vector<std::string>& required,
+                         int32_t match_type) {
+  const auto has = [&](const std::string& value) {
+    return std::find(candidate.begin(), candidate.end(), value) !=
+           candidate.end();
+  };
+  bool any = false;
+  bool all = true;
+  for (const std::string& value : required) {
+    if (has(value))
+      any = true;
+    else
+      all = false;
+  }
+  switch (match_type) {
+    case 1: return required.empty() || all;
+    case 2: return required.empty() || any;
+    case 3: return !any;
+    case 4: return required.empty() ? candidate.empty() : all;
+    default: return true;
+  }
+}
+
+bool rule_matches(const CollectionRule& rule, const Entry& e) {
+  std::vector<uint32_t> states;
+  const auto state = states_for(e);
+  states.push_back(state.first);
+  states.push_back(state.second);
+  std::vector<uint32_t> roles;
+  const size_t role_word = e.role / 32;
+  roles.resize(role_word + 1, 0);
+  roles[role_word] = 1u << (e.role % 32);
+  const auto attrs = entry_attributes(e);
+  const auto ifaces = interfaces_for(e);
+  bool states_match = bitset_group_match(states, rule.states, rule.state_match);
+  bool roles_match = bitset_group_match(roles, rule.roles, rule.role_match);
+  bool attrs_match = true;
+  {
+    // Compare maps directly for the common ALL/ANY/NONE/EMPTY modes.
+    bool all_attrs = true;
+    bool any_attrs = false;
+    for (const auto& [k, v] : rule.attributes) {
+      auto it = attrs.find(k);
+      if (it != attrs.end() && it->second == v)
+        any_attrs = true;
+      else
+        all_attrs = false;
+    }
+    switch (rule.attribute_match) {
+      case 1: attrs_match = rule.attributes.empty() || all_attrs; break;
+      case 2: attrs_match = rule.attributes.empty() || any_attrs; break;
+      case 3: attrs_match = !any_attrs; break;
+      case 4:
+        attrs_match = rule.attributes.empty() ? attrs.empty() : all_attrs;
+        break;
+      default: attrs_match = true; break;
+    }
+  }
+  bool interfaces_match =
+      strings_group_match(ifaces, rule.interfaces, rule.interface_match);
+  bool result =
+      states_match && roles_match && attrs_match && interfaces_match;
+  return rule.invert ? !result : result;
 }
 
 class Bridge {
  public:
+  friend class AtspiChangeSink;
   bool enabled() const { return !failed_.load(); }
 
   void publish(uintptr_t key, WindowDelegate* delegate, std::string title,
                int origin_x, int origin_y, float scale, a11y::Node tree) {
+    if (!failed_.load()) enable_atspi_sink();
     bool start_thread = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -664,6 +936,7 @@ class Bridge {
       w.scale = scale > 0.0f ? scale : 1.0f;
       w.tree = std::move(tree);
       snapshot_ = rebuild_locked();
+      if (!baseline_snapshot_) baseline_snapshot_ = snapshot_;
       if (!thread_started_.exchange(true)) start_thread = true;
     }
     if (start_thread) {
@@ -673,9 +946,15 @@ class Bridge {
   }
 
   void remove(uintptr_t key) {
-    std::lock_guard<std::mutex> lock(mu_);
-    windows_.erase(key);
-    snapshot_ = rebuild_locked();
+    bool empty = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      windows_.erase(key);
+      snapshot_ = rebuild_locked();
+      baseline_snapshot_ = snapshot_;
+      empty = windows_.empty();
+    }
+    if (empty) disable_atspi_sink();
   }
 
   ~Bridge() {
@@ -757,12 +1036,511 @@ class Bridge {
                window_key, scale, origin_x, origin_y);
   }
 
+  bool watches_locked(const char* major, const char* detail = nullptr) const {
+    const auto normalize = [](std::string_view value) {
+      std::string out;
+      out.reserve(value.size());
+      for (char ch : value) {
+        if (ch == '-') continue;
+        if (ch >= 'A' && ch <= 'Z')
+          ch = static_cast<char>(ch - 'A' + 'a');
+        out.push_back(ch);
+      }
+      return out;
+    };
+    const std::string wanted_major = normalize(major);
+    const std::string wanted_detail =
+        detail ? normalize(detail) : std::string();
+    for (const auto& [bus, events] : registered_events_) {
+      (void)bus;
+      for (const std::string& raw : events) {
+        std::vector<std::string_view> parts;
+        std::string_view view(raw);
+        size_t start = 0;
+        while (start <= view.size()) {
+          const size_t colon = view.find(':', start);
+          if (colon == std::string_view::npos) {
+            parts.push_back(view.substr(start));
+            break;
+          }
+          parts.push_back(view.substr(start, colon - start));
+          start = colon + 1;
+        }
+        if (parts.size() < 2 || normalize(parts[0]) != "object" ||
+            normalize(parts[1]) != wanted_major)
+          continue;
+        if (!detail) return true;
+        const std::string_view minor =
+            parts.size() > 2 ? parts[2] : std::string_view{};
+        const std::string_view extra =
+            parts.size() > 3 ? parts[3] : std::string_view{};
+        const bool minor_matches =
+            minor.empty() || normalize(minor) == wanted_detail;
+        const bool extra_matches =
+            extra.empty() || normalize(extra) == wanted_detail;
+        const bool have_specific_minor = !minor.empty() || !extra.empty();
+        if (minor_matches && extra_matches && have_specific_minor)
+          return true;
+        if (minor.empty() && extra.empty()) return true;
+      }
+    }
+    return false;
+  }
+
+  void emit_changes(const std::vector<a11y::ChangeEvent>& events) {
+    if (events.empty()) return;
+    std::shared_ptr<const Snapshot> old_snap;
+    std::set<uintptr_t> changed_windows;
+    bool unknown_event = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      old_snap = baseline_snapshot_ ? baseline_snapshot_ : snapshot_;
+      if (old_snap) {
+        for (const a11y::ChangeEvent& event : events) {
+          const std::string path = node_path(event.node_id);
+          const auto found = old_snap->by_path.find(path);
+          if (found == old_snap->by_path.end()) {
+            unknown_event = true;
+            continue;
+          }
+          const uintptr_t key = old_snap->entries[found->second].window_key;
+          if (key != 0) changed_windows.insert(key);
+        }
+      } else {
+        unknown_event = true;
+      }
+    }
+    // Refresh only the windows that own a changed node; events on nodes
+    // outside the cached tree (new or unexposed parents) refresh all.
+    std::vector<std::pair<uintptr_t, WindowDelegate*>> delegates;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (unknown_event) {
+        for (const auto& [key, w] : windows_) {
+          if (w.delegate) delegates.push_back({key, w.delegate});
+        }
+      } else {
+        for (uintptr_t key : changed_windows) {
+          auto it = windows_.find(key);
+          if (it != windows_.end() && it->second.delegate)
+            delegates.push_back({key, it->second.delegate});
+        }
+      }
+    }
+    for (auto& [key, delegate] : delegates) {
+      a11y::Node tree = delegate->on_a11y_snapshot();
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = windows_.find(key);
+      if (it != windows_.end()) it->second.tree = std::move(tree);
+    }
+
+    DBusConnection* send_conn = nullptr;
+    std::vector<DBusMessage*> messages;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      const auto new_snap = rebuild_locked();
+      snapshot_ = new_snap;
+      baseline_snapshot_ = new_snap;
+      if (conn_) {
+        send_conn = conn_;
+        dbus_connection_ref(send_conn);
+      }
+      if (!send_conn) return;
+      const std::string bus_name = self_name();
+      const auto signal = [&](const std::string& path, const char* member) {
+        return dbus_message_new_signal(path.c_str(),
+                                       "org.a11y.atspi.Event.Object", member);
+      };
+      for (const a11y::ChangeEvent& event : events) {
+        const std::string path = node_path(event.node_id);
+        const Entry* old_entry = nullptr;
+        if (old_snap) {
+          const auto found = old_snap->by_path.find(path);
+          if (found != old_snap->by_path.end())
+            old_entry = &old_snap->entries[found->second];
+        }
+        const Entry* new_entry = nullptr;
+        const auto new_found = new_snap->by_path.find(path);
+        if (new_found != new_snap->by_path.end())
+          new_entry = &new_snap->entries[new_found->second];
+        const a11y::Node* node = new_entry ? &new_entry->node : nullptr;
+        using a11y::Change;
+        const Change changes = event.changes;
+
+        if (node && (a11y::has_change(changes, Change::Name) ||
+                     a11y::has_change(changes, Change::Description))) {
+          const bool name = a11y::has_change(changes, Change::Name);
+          const char* prop =
+              name ? "accessible-name" : "accessible-description";
+          if (watches_locked("property-change", prop)) {
+            DBusMessage* msg = signal(path, "PropertyChange");
+            if (msg) {
+              DBusMessageIter it;
+              dbus_message_iter_init_append(msg, &it);
+              append_string(&it, prop);
+              append_int32(&it, 0);
+              append_int32(&it, 0);
+              DBusMessageIter var;
+              dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "s",
+                                               &var);
+              append_string(&var, name ? node->name : node->description);
+              dbus_message_iter_close_container(&it, &var);
+              append_empty_dict(&it);
+              messages.push_back(msg);
+            }
+          }
+        }
+        if (node && a11y::has_change(changes, Change::Value) &&
+            watches_locked("property-change", "accessible-value")) {
+          DBusMessage* msg = signal(path, "PropertyChange");
+          if (msg) {
+            DBusMessageIter it;
+            dbus_message_iter_init_append(msg, &it);
+            append_string(&it, "accessible-value");
+            append_int32(&it, 0);
+            append_int32(&it, 0);
+            DBusMessageIter var;
+            if (node->has_range) {
+              dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "d",
+                                               &var);
+              append_double(&var, node->range_value);
+            } else {
+              dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "s",
+                                               &var);
+              append_string(&var, node->value);
+            }
+            dbus_message_iter_close_container(&it, &var);
+            append_empty_dict(&it);
+            messages.push_back(msg);
+          }
+        }
+
+        // Text widgets report insert/delete ranges and caret movement.
+        const bool is_text = node && (node->role == a11y::Role::TextField ||
+                                      node->has_text_selection);
+        if (is_text && a11y::has_change(changes, Change::Text)) {
+          const std::string old_text =
+              old_entry ? old_entry->node.value : std::string();
+          const std::string new_text = node->value;
+          const auto emit_text_changed = [&](const char* detail,
+                                             size_t start, size_t length,
+                                             const std::string& text) {
+            if (!watches_locked("text-changed", detail)) return;
+            DBusMessage* msg = signal(path, "TextChanged");
+            if (!msg) return;
+            DBusMessageIter it;
+            dbus_message_iter_init_append(msg, &it);
+            append_string(&it, detail);
+            append_int32(&it, static_cast<int32_t>(start));
+            append_int32(&it, static_cast<int32_t>(length));
+            DBusMessageIter var;
+            dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "s",
+                                             &var);
+            append_string(&var, text);
+            dbus_message_iter_close_container(&it, &var);
+            append_empty_dict(&it);
+            messages.push_back(msg);
+          };
+          if (old_text != new_text) {
+            const auto ob = utf8_boundaries(old_text);
+            const auto nb = utf8_boundaries(new_text);
+            const size_t oc = ob.size() > 0 ? ob.size() - 1 : 0;
+            const size_t nc = nb.size() > 0 ? nb.size() - 1 : 0;
+            size_t prefix = 0;
+            while (prefix < oc && prefix < nc) {
+              const size_t oa = ob[prefix];
+              const size_t na = nb[prefix];
+              const size_t ol = ob[prefix + 1] - oa;
+              const size_t nl = nb[prefix + 1] - na;
+              if (ol != nl ||
+                  old_text.compare(oa, ol, new_text, na, nl) != 0)
+                break;
+              ++prefix;
+            }
+            size_t suffix = 0;
+            while (suffix < oc - prefix && suffix < nc - prefix) {
+              const size_t oi = oc - 1 - suffix;
+              const size_t ni = nc - 1 - suffix;
+              const size_t oa = ob[oi];
+              const size_t na = nb[ni];
+              const size_t ol = ob[oi + 1] - oa;
+              const size_t nl = nb[ni + 1] - na;
+              if (ol != nl ||
+                  old_text.compare(oa, ol, new_text, na, nl) != 0)
+                break;
+              ++suffix;
+            }
+            const size_t old_mid = oc - prefix - suffix;
+            const size_t new_mid = nc - prefix - suffix;
+            if (old_mid > 0) {
+              const size_t a = ob[prefix];
+              const size_t b = ob[prefix + old_mid];
+              emit_text_changed("delete", prefix, old_mid,
+                                old_text.substr(a, b - a));
+            }
+            if (new_mid > 0) {
+              const size_t a = nb[prefix];
+              const size_t b = nb[prefix + new_mid];
+              emit_text_changed("insert", prefix, new_mid,
+                                new_text.substr(a, b - a));
+            }
+          }
+          if (node->has_text_selection) {
+            const auto nb = utf8_boundaries(new_text);
+            const bool old_has = old_entry &&
+                                 old_entry->node.has_text_selection;
+            const size_t old_caret =
+                old_has ? old_entry->node.selection_end : 0;
+            const size_t new_caret = node->selection_end;
+            if ((!old_has || old_caret != new_caret) &&
+                watches_locked("text-caret-moved")) {
+              DBusMessage* msg = signal(path, "TextCaretMoved");
+              if (msg) {
+                DBusMessageIter it;
+                dbus_message_iter_init_append(msg, &it);
+                append_string(&it, "");
+                append_int32(
+                    &it, static_cast<int32_t>(byte_to_cp(nb, new_caret)));
+                append_int32(&it, 0);
+                DBusMessageIter var;
+                dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "i",
+                                                 &var);
+                append_int32(&var, 0);
+                dbus_message_iter_close_container(&it, &var);
+                append_empty_dict(&it);
+                messages.push_back(msg);
+              }
+            }
+            const bool old_sel =
+                old_has && old_entry->node.selection_start !=
+                               old_entry->node.selection_end;
+            const bool new_sel = node->selection_start != node->selection_end;
+            if (old_has && (old_sel || new_sel) &&
+                (old_entry->node.selection_start != node->selection_start ||
+                 old_entry->node.selection_end != node->selection_end) &&
+                watches_locked("text-selection-changed")) {
+              DBusMessage* msg = signal(path, "TextSelectionChanged");
+              if (msg) {
+                DBusMessageIter it;
+                dbus_message_iter_init_append(msg, &it);
+                append_string(&it, "");
+                append_int32(&it, 0);
+                append_int32(&it, 0);
+                DBusMessageIter var;
+                dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "s",
+                                                 &var);
+                append_string(&var, "");
+                dbus_message_iter_close_container(&it, &var);
+                append_empty_dict(&it);
+                messages.push_back(msg);
+              }
+            }
+          }
+        }
+
+        const auto state_changed = [&](const char* state, bool value) {
+          if (!watches_locked("state-changed", state)) return;
+          DBusMessage* msg = signal(path, "StateChanged");
+          if (!msg) return;
+          DBusMessageIter it;
+          dbus_message_iter_init_append(msg, &it);
+          append_string(&it, state);
+          append_int32(&it, value ? 1 : 0);
+          append_int32(&it, 0);
+          DBusMessageIter var;
+          dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "i", &var);
+          append_int32(&var, 0);
+          dbus_message_iter_close_container(&it, &var);
+          append_empty_dict(&it);
+          messages.push_back(msg);
+        };
+        if (node && a11y::has_change(changes, Change::Focused))
+          state_changed("focused", node->focused);
+        if (node && a11y::has_change(changes, Change::Enabled))
+          state_changed("enabled", node->enabled);
+        if (node && a11y::has_change(changes, Change::Checked)) {
+          state_changed("checked", node->checked);
+          if (node->mixed) state_changed("indeterminate", true);
+        }
+        if (node && a11y::has_change(changes, Change::Selected))
+          state_changed("selected", node->selected || node->checked);
+        if (node && a11y::has_change(changes, Change::Selection) &&
+            watches_locked("selection-changed")) {
+          DBusMessage* msg = signal(path, "SelectionChanged");
+          if (msg) {
+            DBusMessageIter it;
+            dbus_message_iter_init_append(msg, &it);
+            append_string(&it, "");
+            append_int32(&it, 0);
+            append_int32(&it, 0);
+            DBusMessageIter var;
+            dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "s",
+                                             &var);
+            append_string(&var, "");
+            dbus_message_iter_close_container(&it, &var);
+            append_empty_dict(&it);
+            messages.push_back(msg);
+          }
+        }
+        if (node && a11y::has_change(changes, Change::Expanded))
+          state_changed("expanded", node->expanded);
+
+        if (old_entry && new_entry &&
+            a11y::has_change(changes, Change::Structure)) {
+          const auto child_paths = [](const Snapshot& snap,
+                                      const Entry& entry) {
+            std::vector<std::string> paths;
+            paths.reserve(entry.children.size());
+            for (size_t child : entry.children)
+              paths.push_back(snap.entries[child].path);
+            return paths;
+          };
+          const std::vector<std::string> old_children =
+              child_paths(*old_snap, *old_entry);
+          const std::vector<std::string> new_children =
+              child_paths(*new_snap, *new_entry);
+          const std::set<std::string> old_set(old_children.begin(),
+                                              old_children.end());
+          const std::set<std::string> new_set(new_children.begin(),
+                                              new_children.end());
+          const auto emit_children_changed = [&](const char* operation,
+                                                 size_t index,
+                                                 const std::string& child) {
+            if (!watches_locked("children-changed", operation)) return;
+            DBusMessage* msg = signal(path, "ChildrenChanged");
+            if (!msg) return;
+            DBusMessageIter it;
+            dbus_message_iter_init_append(msg, &it);
+            append_string(&it, operation);
+            append_int32(&it, static_cast<int32_t>(index));
+            append_int32(&it, 0);
+            DBusMessageIter var;
+            dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "(so)",
+                                             &var);
+            append_ref(&var, bus_name, child);
+            dbus_message_iter_close_container(&it, &var);
+            append_empty_dict(&it);
+            messages.push_back(msg);
+          };
+          for (size_t i = 0; i < old_children.size(); ++i) {
+            if (!new_set.count(old_children[i]))
+              emit_children_changed("remove", i, old_children[i]);
+          }
+          for (size_t i = 0; i < new_children.size(); ++i) {
+            if (!old_set.count(new_children[i]))
+              emit_children_changed("add", i, new_children[i]);
+          }
+        }
+      }
+    }
+    if (send_conn) {
+      for (DBusMessage* msg : messages) {
+        dbus_connection_send(send_conn, msg, nullptr);
+        dbus_message_unref(msg);
+      }
+      dbus_connection_unref(send_conn);
+    } else {
+      for (DBusMessage* msg : messages) dbus_message_unref(msg);
+    }
+  }
+
   std::shared_ptr<const Snapshot> current_snapshot() {
     std::lock_guard<std::mutex> lock(mu_);
     return snapshot_;
   }
 
   std::string self_name() const { return unique_name_; }
+
+  void apply_registered_events(DBusMessage* reply) {
+    DBusMessageIter it;
+    if (!dbus_message_iter_init(reply, &it) ||
+        dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_ARRAY)
+      return;
+    DBusMessageIter arr;
+    dbus_message_iter_recurse(&it, &arr);
+    std::lock_guard<std::mutex> lock(mu_);
+    while (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_STRUCT) {
+      DBusMessageIter entry;
+      dbus_message_iter_recurse(&arr, &entry);
+      const int type = dbus_message_iter_get_arg_type(&entry);
+      if (type == DBUS_TYPE_STRING) {
+        const char* bus = nullptr;
+        dbus_message_iter_get_basic(&entry, &bus);
+        if (dbus_message_iter_next(&entry) &&
+            dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
+          const char* event = nullptr;
+          dbus_message_iter_get_basic(&entry, &event);
+          if (event && *event)
+            registered_events_[bus ? bus : ""].insert(event);
+        }
+      }
+      if (!dbus_message_iter_next(&arr)) break;
+    }
+  }
+
+  static void on_registered_reply(DBusPendingCall* pending, void* data) {
+    DBusMessage* reply = dbus_pending_call_steal_reply(pending);
+    if (reply) {
+      if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN)
+        static_cast<Bridge*>(data)->apply_registered_events(reply);
+      dbus_message_unref(reply);
+    }
+  }
+
+  void fetch_registered_events(DBusConnection* conn) {
+    DBusMessage* msg = dbus_message_new_method_call(
+        "org.a11y.atspi.Registry", "/org/a11y/atspi/registry",
+        "org.a11y.atspi.Registry", "GetRegisteredEvents");
+    if (!msg) return;
+    DBusPendingCall* pending = nullptr;
+    if (!dbus_connection_send_with_reply(conn, msg, &pending, 2000) ||
+        !pending) {
+      if (pending) dbus_pending_call_unref(pending);
+      dbus_message_unref(msg);
+      return;
+    }
+    dbus_pending_call_set_notify(pending, &Bridge::on_registered_reply, this,
+                                 nullptr);
+    dbus_pending_call_unref(pending);
+    dbus_message_unref(msg);
+  }
+
+  static DBusHandlerResult on_filter(DBusConnection*, DBusMessage* msg,
+                                     void* data) {
+    if (dbus_message_get_type(msg) != DBUS_MESSAGE_TYPE_SIGNAL)
+      return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    const char* iface = dbus_message_get_interface(msg);
+    if (!iface || std::strcmp(iface, "org.a11y.atspi.Registry") != 0)
+      return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    const char* member = dbus_message_get_member(msg);
+    if (!member) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    std::string bus;
+    std::string event;
+    if (!read_two_strings(msg, &bus, &event))
+      return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    Bridge* self = static_cast<Bridge*>(data);
+    if (std::strcmp(member, "EventListenerRegistered") == 0) {
+      if (!event.empty()) {
+        std::lock_guard<std::mutex> lock(self->mu_);
+        self->registered_events_[bus].insert(event);
+      }
+      return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (std::strcmp(member, "EventListenerDeregistered") == 0) {
+      std::lock_guard<std::mutex> lock(self->mu_);
+      if (event.empty()) {
+        self->registered_events_.erase(bus);
+      } else {
+        auto it = self->registered_events_.find(bus);
+        if (it != self->registered_events_.end()) {
+          it->second.erase(event);
+          if (it->second.empty()) self->registered_events_.erase(it);
+        }
+      }
+      return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+  }
 
   bool queue_action(const Entry& e, a11y::Action action,
                     std::string value = {}, double number = 0.0) {
@@ -790,6 +1568,8 @@ class Bridge {
       if (*env) return env;
     if (const char* env = std::getenv("AT_SPI_BUS"))
       if (*env) return env;
+    const char* session_env = std::getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (!session_env || !*session_env) return {};
     DBusError err;
     dbus_error_init(&err);
     DBusConnection* session = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
@@ -841,6 +1621,7 @@ class Bridge {
     const std::string addr = get_bus_address();
     if (addr.empty()) {
       failed_.store(true);
+      post_to_ui([] { disable_atspi_sink(); });
       return;
     }
     DBusError err;
@@ -849,6 +1630,7 @@ class Bridge {
     if (!conn) {
       dbus_error_free(&err);
       failed_.store(true);
+      post_to_ui([] { disable_atspi_sink(); });
       return;
     }
     dbus_connection_set_exit_on_disconnect(conn, FALSE);
@@ -857,6 +1639,7 @@ class Bridge {
       dbus_connection_close(conn);
       dbus_connection_unref(conn);
       failed_.store(true);
+      post_to_ui([] { disable_atspi_sink(); });
       return;
     }
     const char* unique = dbus_bus_get_unique_name(conn);
@@ -874,11 +1657,26 @@ class Bridge {
       dbus_connection_close(conn);
       dbus_connection_unref(conn);
       failed_.store(true);
+      post_to_ui([] { disable_atspi_sink(); });
       return;
     }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      unique_name_ = unique ? unique : "";
+      conn_ = conn;
+    }
+    dbus_bus_add_match(
+        conn, "type='signal',interface='org.a11y.atspi.Registry'", &err);
+    dbus_error_free(&err);
+    dbus_connection_add_filter(conn, &Bridge::on_filter, this, nullptr);
     embed_with_registry(conn);
+    fetch_registered_events(conn);
     while (!stop_.load()) {
       if (!dbus_connection_read_write_dispatch(conn, 100)) break;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      conn_ = nullptr;
     }
     dbus_connection_close(conn);
     dbus_connection_unref(conn);
@@ -945,6 +1743,10 @@ class Bridge {
       handle_text(conn, msg, *snap, idx, member);
     } else if (iface == kEditableText) {
       handle_editable_text(conn, msg, *snap, idx, member);
+    } else if (iface == kSelection) {
+      handle_selection(conn, msg, *snap, idx, member);
+    } else if (iface == kCollection) {
+      handle_collection(conn, msg, *snap, idx, member);
     } else {
       send_error(conn, msg, DBUS_ERROR_UNKNOWN_INTERFACE,
                  "Unknown interface");
@@ -1018,7 +1820,24 @@ class Bridge {
       DBusMessage* reply = dbus_message_new_method_return(msg);
       DBusMessageIter it;
       dbus_message_iter_init_append(reply, &it);
-      append_empty_ss_dict(&it);
+      DBusMessageIter arr;
+      dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{ss}", &arr);
+      auto add = [&](const char* key, const std::string& value) {
+        DBusMessageIter entry;
+        dbus_message_iter_open_container(&arr, DBUS_TYPE_DICT_ENTRY, nullptr,
+                                         &entry);
+        append_string(&entry, key);
+        append_string(&entry, value);
+        dbus_message_iter_close_container(&arr, &entry);
+      };
+      if (e.node.item_count > 0) {
+        if (e.role == kRoleListItem || e.role == kRoleTreeItem ||
+            e.role == kRolePageTab) {
+          add("posinset", std::to_string(e.node.index_in_set + 1));
+          add("setsize", std::to_string(e.node.item_count));
+        }
+      }
+      dbus_message_iter_close_container(&it, &arr);
       send_reply(conn, reply);
     } else if (member == "GetApplication") {
       DBusMessage* reply = dbus_message_new_method_return(msg);
@@ -1035,6 +1854,195 @@ class Bridge {
     } else {
       send_error(conn, msg, DBUS_ERROR_UNKNOWN_METHOD, "Unknown method");
     }
+  }
+
+  void handle_selection(DBusConnection* conn, DBusMessage* msg,
+                        const Snapshot& snap, size_t idx,
+                        const std::string& member) {
+    const Entry& e = snap.entries[idx];
+    if (member == "GetNSelectedChildren" ||
+        member == "GetSelectedChildCount") {
+      DBusMessage* reply = dbus_message_new_method_return(msg);
+      DBusMessageIter it;
+      dbus_message_iter_init_append(reply, &it);
+      append_int32(&it,
+                   static_cast<int32_t>(selection_children(snap, e).size()));
+      send_reply(conn, reply);
+      return;
+    }
+    if (member == "GetSelectedChild") {
+      int32_t selected_index = -1;
+      const auto selected = selection_children(snap, e);
+      DBusMessage* reply = dbus_message_new_method_return(msg);
+      DBusMessageIter it;
+      dbus_message_iter_init_append(reply, &it);
+      if (read_one_int32(msg, &selected_index) && selected_index >= 0 &&
+          static_cast<size_t>(selected_index) < selected.size()) {
+        append_ref(&it, self_name(),
+                   snap.entries[selected[static_cast<size_t>(selected_index)]]
+                       .path);
+      } else {
+        append_null_ref(&it);
+      }
+      send_reply(conn, reply);
+      return;
+    }
+    if (member == "SelectChild") {
+      int32_t child_index = -1;
+      bool ok = false;
+      if (read_one_int32(msg, &child_index) && child_index >= 0 &&
+          static_cast<size_t>(child_index) < e.children.size()) {
+        const Entry& child =
+            snap.entries[e.children[static_cast<size_t>(child_index)]];
+        // The row's own action wins when it has one; the list action is
+        // the fallback for rows without their own Select.
+        if (a11y::has_action(child.node.actions, a11y::Action::Select)) {
+          ok = queue_action(child, a11y::Action::Select);
+        } else if (a11y::has_action(e.node.actions, a11y::Action::Select) &&
+                   e.node.id) {
+          const size_t row_index = child.node.item_count > 0
+                                       ? child.node.index_in_set
+                                       : static_cast<size_t>(child_index);
+          ok = queue_action(e, a11y::Action::Select,
+                            std::to_string(row_index));
+        }
+      }
+      DBusMessage* reply = dbus_message_new_method_return(msg);
+      DBusMessageIter it;
+      dbus_message_iter_init_append(reply, &it);
+      append_bool(&it, ok);
+      send_reply(conn, reply);
+      return;
+    }
+    if (member == "IsChildSelected") {
+      int32_t child_index = -1;
+      bool selected = false;
+      if (read_one_int32(msg, &child_index) && child_index >= 0 &&
+          static_cast<size_t>(child_index) < e.children.size()) {
+        selected =
+            snap.entries[e.children[static_cast<size_t>(child_index)]]
+                .node.selected;
+      }
+      DBusMessage* reply = dbus_message_new_method_return(msg);
+      DBusMessageIter it;
+      dbus_message_iter_init_append(reply, &it);
+      append_bool(&it, selected);
+      send_reply(conn, reply);
+      return;
+    }
+    if (member == "ClearSelection") {
+      const bool ok =
+          a11y::has_action(e.node.actions, a11y::Action::ClearSelection) &&
+          e.node.id && queue_action(e, a11y::Action::ClearSelection);
+      DBusMessage* reply = dbus_message_new_method_return(msg);
+      DBusMessageIter it;
+      dbus_message_iter_init_append(reply, &it);
+      append_bool(&it, ok);
+      send_reply(conn, reply);
+      return;
+    }
+    if (member == "DeselectChild" || member == "DeselectSelectedChild") {
+      int32_t index = -1;
+      bool ok = false;
+      if (read_one_int32(msg, &index) && index >= 0 &&
+          a11y::has_action(e.node.actions,
+                           a11y::Action::ClearSelection) &&
+          e.node.id) {
+        if (member == "DeselectChild") {
+          ok = static_cast<size_t>(index) < e.children.size() &&
+               snap.entries[e.children[static_cast<size_t>(index)]]
+                   .node.selected &&
+               queue_action(e, a11y::Action::ClearSelection);
+        } else {
+          const auto selected = selection_children(snap, e);
+          ok = static_cast<size_t>(index) < selected.size() &&
+               queue_action(e, a11y::Action::ClearSelection);
+        }
+      }
+      DBusMessage* reply = dbus_message_new_method_return(msg);
+      DBusMessageIter it;
+      dbus_message_iter_init_append(reply, &it);
+      append_bool(&it, ok);
+      send_reply(conn, reply);
+      return;
+    }
+    if (member == "SelectAll") {
+      DBusMessage* reply = dbus_message_new_method_return(msg);
+      DBusMessageIter it;
+      dbus_message_iter_init_append(reply, &it);
+      append_bool(&it, false);
+      send_reply(conn, reply);
+      return;
+    }
+    send_error(conn, msg, DBUS_ERROR_UNKNOWN_METHOD, "Unknown method");
+  }
+
+  void handle_collection(DBusConnection* conn, DBusMessage* msg,
+                         const Snapshot& snap, size_t idx,
+                         const std::string& member) {
+    if (member == "GetMatches") {
+      DBusMessageIter args;
+      if (!dbus_message_iter_init(msg, &args)) {
+        send_error(conn, msg, DBUS_ERROR_INVALID_ARGS, "Expected match rule");
+        return;
+      }
+      CollectionRule rule;
+      uint32_t sortby = 0;
+      int32_t count = 0;
+      bool traverse = false;
+      if (!parse_collection_rule(&args, &rule, &sortby, &count, &traverse)) {
+        send_error(conn, msg, DBUS_ERROR_INVALID_ARGS, "Invalid match rule");
+        return;
+      }
+      const Entry& e = snap.entries[idx];
+      std::vector<size_t> matches;
+      const auto consider = [&](size_t candidate) {
+        if (candidate < snap.entries.size() &&
+            rule_matches(rule, snap.entries[candidate])) {
+          matches.push_back(candidate);
+        }
+      };
+      if (traverse) {
+        const auto walk = [&](const auto& self, size_t node) -> void {
+          const Entry& entry = snap.entries[node];
+          for (const size_t child : entry.children) {
+            consider(child);
+            self(self, child);
+          }
+        };
+        walk(walk, idx);
+      } else {
+        for (const size_t child : e.children) consider(child);
+      }
+      if (sortby >= 4) std::reverse(matches.begin(), matches.end());
+      DBusMessage* reply = dbus_message_new_method_return(msg);
+      DBusMessageIter it;
+      dbus_message_iter_init_append(reply, &it);
+      DBusMessageIter arr;
+      dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "(so)", &arr);
+      size_t emitted = 0;
+      for (const size_t match : matches) {
+        if (count > 0 && emitted >= static_cast<size_t>(count)) break;
+        append_ref(&arr, self_name(), snap.entries[match].path);
+        ++emitted;
+      }
+      dbus_message_iter_close_container(&it, &arr);
+      send_reply(conn, reply);
+      return;
+    }
+    if (member == "GetMatchesFrom" || member == "GetMatchesTo") {
+      send_error(conn, msg, DBUS_ERROR_UNKNOWN_METHOD, "Unknown method");
+      return;
+    }
+    if (member == "GetActiveDescendant") {
+      DBusMessage* reply = dbus_message_new_method_return(msg);
+      DBusMessageIter it;
+      dbus_message_iter_init_append(reply, &it);
+      append_null_ref(&it);
+      send_reply(conn, reply);
+      return;
+    }
+    send_error(conn, msg, DBUS_ERROR_UNKNOWN_METHOD, "Unknown method");
   }
 
   void handle_application(DBusConnection* conn, DBusMessage* msg,
@@ -1640,14 +2648,35 @@ class Bridge {
 
   std::mutex mu_;
   std::map<uintptr_t, WindowState> windows_;
+  std::unordered_map<std::string, std::unordered_set<std::string>>
+      registered_events_;
   std::shared_ptr<const Snapshot> snapshot_;
+  std::shared_ptr<const Snapshot> baseline_snapshot_;
   std::thread thread_;
   std::atomic<bool> thread_started_{false};
   std::atomic<bool> failed_{false};
   std::atomic<bool> stop_{false};
   std::atomic<int32_t> app_id_{0};
   std::string unique_name_;
+  DBusConnection* conn_ = nullptr;
 };
+
+Bridge& instance();
+
+class AtspiChangeSink final : public a11y::ChangeSink {
+ public:
+  void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+    instance().emit_changes(events);
+  }
+};
+
+AtspiChangeSink& atspi_sink() {
+  static AtspiChangeSink sink;
+  return sink;
+}
+
+void enable_atspi_sink() { a11y::set_change_sink(&atspi_sink()); }
+void disable_atspi_sink() { a11y::set_change_sink(nullptr); }
 
 Bridge& instance() {
   static Bridge bridge;

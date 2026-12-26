@@ -1,10 +1,28 @@
 #include "kumikokit/a11y.h"
 
+#include <map>
+#include <utility>
+
+#include "kumikokit/app.h"
 #include "kumikokit/ui/root_view.h"
 
 namespace kumiko::a11y {
 
 namespace {
+
+std::map<uint64_t, Change> g_pending_changes;
+ChangeSink* g_change_sink = nullptr;
+bool g_flush_scheduled = false;
+
+void schedule_flush() {
+  if (g_flush_scheduled) return;
+  g_flush_scheduled = true;
+  try {
+    post_to_ui([] { flush_changes(); });
+  } catch (...) {
+    g_flush_scheduled = false;
+  }
+}
 
 void walk(const View& v, const RootView& root, Point origin,
           std::vector<Node>& out) {
@@ -19,7 +37,7 @@ void walk(const View& v, const RootView& root, Point origin,
     self.value = v.a11y_value();
     self.bounds = {abs.x, abs.y, v.bounds().w, v.bounds().h};
     self.enabled = v.a11y_enabled();
-    self.focused = root.focused() == &v;
+    self.focused = v.a11y_report_focused() && root.focused() == &v;
     self.selected = v.a11y_selected();
     self.checkable = v.a11y_checkable();
     self.checked = v.a11y_checked();
@@ -51,8 +69,12 @@ void walk(const View& v, const RootView& root, Point origin,
       self.selection_start = start;
       self.selection_end = end;
     }
+    self.item_count = v.a11y_item_count();
+    self.index_in_set = v.a11y_index_in_set();
+    self.item_id = v.a11y_item_id();
     sink = &self.children;
   }
+  v.a11y_virtual_children(root, abs, *sink);
   for (const auto& child : v.children()) {
     if (child->visible()) walk(*child, root, abs, *sink);
   }
@@ -68,6 +90,16 @@ View* find_view(View& v, uint64_t id) {
   return nullptr;
 }
 
+bool perform_virtual(View& v, uint64_t id, Action action,
+                     std::string_view value, double number) {
+  if (!v.visible()) return false;
+  if (v.a11y_perform_virtual(id, action, value, number)) return true;
+  for (const auto& child : v.children()) {
+    if (perform_virtual(*child, id, action, value, number)) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 Node snapshot(const RootView& root) {
@@ -80,11 +112,45 @@ Node snapshot(const RootView& root) {
 bool perform(RootView& root, uint64_t id, Action action, std::string_view value,
              double number) {
   View* view = find_view(root, id);
-  if (!view || !view->a11y_enabled()) return false;
+  if (!view) return perform_virtual(root, id, action, value, number);
+  if (!view->a11y_enabled()) return false;
   Action actions = view->a11y_actions();
   if (view->can_focus()) actions = actions | Action::Focus;
   if (!has_action(actions, action)) return false;
   return view->a11y_perform(action, value, number);
+}
+
+void set_change_sink(ChangeSink* sink) {
+  if (g_change_sink == sink) return;
+  g_change_sink = sink;
+  g_pending_changes.clear();
+  g_flush_scheduled = false;
+}
+
+void notify_node(uint64_t node_id, Change changes) {
+  if (!g_change_sink || node_id == 0 || changes == Change::None) return;
+  g_pending_changes[node_id] = g_pending_changes[node_id] | changes;
+  schedule_flush();
+}
+
+void notify(const View& view, Change changes) {
+  notify_node(view.a11y_id(), changes);
+}
+
+void flush_changes() {
+  g_flush_scheduled = false;
+  ChangeSink* sink = g_change_sink;
+  if (!sink) {
+    g_pending_changes.clear();
+    return;
+  }
+  if (g_pending_changes.empty()) return;
+  std::vector<ChangeEvent> events;
+  events.reserve(g_pending_changes.size());
+  for (const auto& [node_id, changes] : g_pending_changes)
+    events.push_back({node_id, changes});
+  g_pending_changes.clear();
+  sink->on_changes(events);
 }
 
 }  // namespace kumiko::a11y

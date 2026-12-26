@@ -36,6 +36,7 @@ class View {
     // Damage the area a newly attached view covers (overlays and rows are
     // often sized before they are inserted into a live tree).
     raw->invalidate();
+    if (root()) a11y::notify(*this, a11y::Change::Structure);
     return raw;
   }
   // Detaches and returns `child` (no-op if not a direct child).
@@ -112,6 +113,8 @@ class View {
 
   virtual bool on_mouse(const MouseEvent&) { return false; }
   virtual bool on_key(const KeyEvent&) { return false; }
+  // Root fallback for keys the focused view did not handle (menu bar F10).
+  virtual bool on_root_key(const KeyEvent&) { return false; }
 
   // Pointer shape requested while this view is hovered or has the mouse
   // grab. SplitView returns a resize shape over its divider strip.
@@ -149,6 +152,9 @@ class View {
   // unexposed views. Defaults: an unexposed plain container.
   uint64_t a11y_id() const { return a11y_id_; }
   virtual bool a11y_exposed() const { return false; }
+  // False when this view forwards keyboard focus to a virtual a11y child
+  // (TabStrip reports its selected tab focused instead of the group).
+  virtual bool a11y_report_focused() const { return true; }
   virtual a11y::Role a11y_role() const { return a11y::Role::Group; }
   virtual std::string a11y_name() const { return {}; }
   virtual std::string a11y_description() const { return {}; }
@@ -174,20 +180,40 @@ class View {
   virtual bool a11y_text_selection(size_t* /*start*/, size_t* /*end*/) const {
     return false;
   }
+  // Optional collection metadata. Zero means unset; index_in_set is
+  // meaningful when item_count > 0. ListView populates these on its rows.
+  virtual size_t a11y_item_count() const { return a11y_item_count_; }
+  virtual size_t a11y_index_in_set() const { return a11y_index_in_set_; }
+  virtual uint64_t a11y_item_id() const { return a11y_item_id_; }
   // Dispatches an accessibility action. The default handles Focus.
   virtual bool a11y_perform(a11y::Action action, std::string_view value,
                             double number);
+  // Optional semantic children not backed by child View objects (menus).
+  // `origin` is this view's top-left in root-client coordinates.
+  virtual void a11y_virtual_children(const RootView& /*root*/,
+                                     Point /*origin*/,
+                                     std::vector<a11y::Node>& /*out*/) const {}
+  virtual bool a11y_perform_virtual(uint64_t /*id*/,
+                                    a11y::Action /*action*/,
+                                    std::string_view /*value*/,
+                                    double /*number*/) {
+    return false;
+  }
 
   // IME (M7): text-input widgets override to return themselves so the
   // platform backend can drive composition updates on the focused widget.
   virtual IMETarget* as_ime_target() { return nullptr; }
 
  private:
+  friend class ListView;
   View* parent_ = nullptr;
   std::vector<std::unique_ptr<View>> children_;
   Rect bounds_;
   uint64_t a11y_id_ = 0;
   bool visible_ = true;
+  size_t a11y_item_count_ = 0;
+  size_t a11y_index_in_set_ = 0;
+  uint64_t a11y_item_id_ = 0;
 };
 
 }  // namespace kumiko

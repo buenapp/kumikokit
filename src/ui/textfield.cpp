@@ -33,13 +33,17 @@ void TextField::reset_blink() {
 }
 
 void TextField::set_text(std::string text) {
+  const bool changed = edit_.text() != text;
   edit_.set_text(std::move(text));
   scroll_to_caret();
+  if (changed) a11y::notify(*this, a11y::Change::Value | a11y::Change::Text);
   invalidate();
 }
 
 void TextField::set_placeholder(std::string text) {
+  const bool changed = placeholder_ != text;
   placeholder_ = std::move(text);
+  if (changed) a11y::notify(*this, a11y::Change::Name);
   if (edit_.text().empty()) invalidate();
 }
 
@@ -50,12 +54,22 @@ void TextField::set_enabled(bool enabled) {
     dragging_ = false;
     if (focused_) ime_composition_cancel();
   }
+  a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
 }
 
 void TextField::set_password(bool password) {
   if (password_ == password) return;
   password_ = password;
+  scroll_to_caret();
+  a11y::notify(*this, a11y::Change::Value | a11y::Change::Text);
+  invalidate();
+}
+
+void TextField::set_padding(float horizontal) {
+  horizontal = std::max(0.0f, horizontal);
+  if (padding_ == horizontal) return;
+  padding_ = horizontal;
   scroll_to_caret();
   invalidate();
 }
@@ -151,6 +165,7 @@ bool TextField::a11y_text_selection(size_t* start, size_t* end) const {
 void TextField::select_all() {
   edit_.select_all();
   scroll_to_caret();
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 
@@ -182,12 +197,14 @@ void TextField::on_blur() {
 void TextField::ime_composition_begin() {
   composing_ = true;
   composition_ = {};
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 
 void TextField::ime_composition_update(const IMEComposition& comp) {
   composition_ = comp;
   composing_ = true;
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 
@@ -201,6 +218,7 @@ void TextField::ime_composition_cancel() {
   if (!composing_) return;
   composing_ = false;
   composition_ = {};
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 
@@ -209,7 +227,7 @@ Rect TextField::ime_caret_rect() const {
 }
 
 Rect TextField::ime_rect_at(size_t offset) const {
-  float cx = kPadX - scroll_x_ + offset_for(edit_.caret());
+  float cx = padding_ - scroll_x_ + offset_for(edit_.caret());
   if (composing_) {
     const size_t end = std::min(offset, composition_.text.size());
     cx += measure_ui_text({composition_.text.data(), end}, kFontSize);
@@ -336,7 +354,7 @@ void TextField::on_paint(Canvas& canvas) {
                                    enabled_);
   const Color text_color = enabled_ ? theme.text : theme.text_disabled;
 
-  Rect content{kPadX, 2, s.w - 2 * kPadX, s.h - 4};
+  Rect content{padding_, 2, s.w - 2 * padding_, s.h - 4};
   canvas.push_clip(content);
 
   const std::string shown = displayed_text();
@@ -345,9 +363,9 @@ void TextField::on_paint(Canvas& canvas) {
   const bool show_selection = enabled_ && focused_ && sel.begin != sel.end;
 
   const size_t caret = edit_.caret();
-  const float text_x = kPadX - scroll_x_;
+  const float text_x = padding_ - scroll_x_;
   if (edit_.text().empty() && !composing_) {
-    canvas.draw_text(placeholder_, {kPadX, baseline}, kFontSize,
+    canvas.draw_text(placeholder_, {padding_, baseline}, kFontSize,
                      enabled_ ? theme.text_dim : theme.text_disabled);
   } else if (composing_ && !composition_.text.empty()) {
     // Inline composition: text before the caret, the underlined preedit,
@@ -469,6 +487,7 @@ void TextField::paste() {
 void TextField::move_caret(size_t pos, bool selecting) {
   edit_.set_caret(pos, selecting);
   scroll_to_caret();
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 
@@ -485,7 +504,7 @@ void TextField::set_caret(size_t pos, bool selecting) {
 }
 
 size_t TextField::index_at(float local_x) const {
-  const float x = local_x - kPadX + scroll_x_;
+  const float x = local_x - padding_ + scroll_x_;
   if (password_) {
     const float pitch = mask_pitch();
     const size_t count = codepoint_count();
@@ -509,7 +528,7 @@ size_t TextField::index_at(float local_x) const {
 }
 
 void TextField::scroll_to_caret() {
-  float content_w = size().w - 2 * kPadX;
+  float content_w = size().w - 2 * padding_;
   if (content_w <= 0) return;
   float total = offset_for(edit_.text().size());
   if (total <= content_w) {
@@ -524,6 +543,7 @@ void TextField::scroll_to_caret() {
 }
 
 void TextField::changed() {
+  a11y::notify(*this, a11y::Change::Value | a11y::Change::Text);
   invalidate();
   if (on_changed_) {
     const auto cb = on_changed_;

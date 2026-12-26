@@ -63,6 +63,7 @@ View* Widget::set_contents(std::unique_ptr<View> contents) {
 
 void Widget::set_menu_bar(std::vector<Menu> menus, MenuHandler handler) {
   if (window_->supports_native_menu_bar()) {
+    // Native bars remain OS-native for painting and accessibility.
     window_->set_native_menu_bar(std::move(menus), std::move(handler));
     return;
   }
@@ -77,7 +78,7 @@ void Widget::show_context_menu(const Menu& menu, Point at,
       std::make_unique<MenuLayer>(std::move(handler)));
   const Size s = root_.size();
   layer->set_bounds({0, 0, s.w, s.h});
-  layer->open(menu.items, at);
+  layer->open(menu.items, at, menu.title);
 }
 
 DialogLayer* Widget::show_dialog(std::unique_ptr<View> panel,

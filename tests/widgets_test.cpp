@@ -44,6 +44,7 @@
 #include "kumikokit/ui/radio.h"
 #include "kumikokit/ui/slider.h"
 #include "kumikokit/ui/switch.h"
+#include "kumikokit/ui/tab_strip.h"
 #include "kumikokit/ui/tabs.h"
 #include "kumikokit/ui/text_edit.h"
 #include "kumikokit/ui/textarea.h"
@@ -56,6 +57,7 @@
 #include "kumikokit/ui/splitview.h"
 #include "kumikokit/ui/textfield.h"
 #include "kumikokit/ui/textview.h"
+#include "kumikokit/ui/toolbar_button.h"
 #include "kumikokit/ui/tooltip.h"
 #include "kumikokit/ui/tree_row.h"
 #include "kumikokit/ui/widget.h"
@@ -98,6 +100,7 @@ class NullCanvas final : public Canvas {
   int rounded_rects = 0;
   int fills = 0;
   std::vector<Rect> rounded_bounds;
+  std::vector<Rect> fill_bounds;
   std::vector<Color> fill_colors;
   std::vector<Color> rounded_colors;
   std::vector<Color> line_colors;
@@ -105,8 +108,9 @@ class NullCanvas final : public Canvas {
   std::vector<std::pair<Color, Color>> gradient_colors;
   int images = 0;
   Rect last_image_dest;
-  void fill_rect(const Rect&, Color c) override {
+  void fill_rect(const Rect& r, Color c) override {
     ++fills;
+    fill_bounds.push_back(r);
     fill_colors.push_back(c);
   }
   void stroke_rect(const Rect&, Color c, float) override {
@@ -188,7 +192,27 @@ KeyEvent key_down(uint32_t vk, bool ctrl = false, bool shift = false,
   return {KeyKind::Down, 0, vk, ctrl, false, shift, accel};
 }
 
+KeyEvent key_up(uint32_t vk, bool shift = false) {
+  return {KeyKind::Up, 0, vk, false, false, shift, false};
+}
 KeyEvent char_key(char32_t ch) { return {KeyKind::Char, ch, 0, false, false, false}; }
+void press_key(RootView& root, uint32_t vk, char32_t ch = 0) {
+  root.dispatch_key(key_down(vk));
+  if (ch != 0) root.dispatch_key(char_key(ch));
+  root.dispatch_key(key_up(vk));
+}
+void press_char(RootView& root, char32_t ch) {
+  uint32_t vk = ch;
+  bool shift = false;
+  if (ch >= 'a' && ch <= 'z') {
+    vk = ch - ('a' - 'A');
+  } else if (ch >= 'A' && ch <= 'Z') {
+    shift = true;
+  }
+  root.dispatch_key({KeyKind::Down, 0, vk, false, false, shift, false});
+  root.dispatch_key({KeyKind::Char, ch, 0, false, false, shift, false});
+  root.dispatch_key({KeyKind::Up, 0, vk, false, false, shift, false});
+}
 KeyEvent key_alt(uint32_t vk, bool shift = false) {
   return {KeyKind::Down, 0, vk, false, true, shift, false};
 }
@@ -2422,6 +2446,232 @@ void test_a11y_actions() {
   check->set_visible(true);
 }
 
+class ChangeListModel final : public ListView::Model {
+ public:
+  size_t count = 2;
+  size_t row_count() const override { return count; }
+  float row_height(size_t, float) const override { return 20.0f; }
+  void bind_row(View&, size_t) override {}
+};
+
+void test_a11y_change_notifications() {
+  class MockSink final : public a11y::ChangeSink {
+   public:
+    std::vector<std::vector<a11y::ChangeEvent>> batches;
+    void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+      batches.push_back(events);
+    }
+  };
+
+  RootView root;
+  root.set_size({400, 300});
+  auto* tf = root.add_child(std::make_unique<TextField>());
+  tf->set_bounds({10, 10, 160, 30});
+  tf->set_placeholder("Name");
+  tf->set_text("Ada");
+  auto* cb = root.add_child(std::make_unique<CheckBox>("Wrap", false));
+  cb->set_bounds({10, 46, 140, 24});
+  auto* tabs = root.add_child(std::make_unique<Tabs>());
+  tabs->set_bounds({220, 10, 160, 140});
+  tabs->add_tab("One", std::make_unique<View>());
+  tabs->add_tab("Two", std::make_unique<View>());
+  auto* sv = root.add_child(std::make_unique<ScrollView>());
+  sv->set_bounds({10, 80, 180, 60});
+  auto* lv = static_cast<ListView*>(
+      sv->set_contents(std::make_unique<ListView>()));
+  ChangeListModel model;
+  lv->set_model(&model);
+  lv->set_row_factory([] { return std::make_unique<View>(); });
+  sv->layout();
+  root.set_focus(nullptr);
+
+  MockSink sink;
+  a11y::set_change_sink(&sink);
+  auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+
+  // Focus changes notify both the old and new node.
+  root.set_focus(tf);
+  CHECK(sink.batches.empty());
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == tf->a11y_id());
+    CHECK(e.changes == a11y::Change::Focused);
+  }
+  sink.batches.clear();
+
+  // Multiple text mutations in one UI step coalesce per node and property.
+  tf->set_text("A");
+  tf->set_text("Al");
+  tf->select_all();
+  CHECK(sink.batches.empty());
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == tf->a11y_id());
+    CHECK(e.changes ==
+          (a11y::Change::Value | a11y::Change::Text));
+  }
+  sink.batches.clear();
+
+  // Toggling a checkbox several times in the same step yields one event.
+  cb->set_checked(true);
+  cb->set_checked(false);
+  cb->set_checked(true);
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == cb->a11y_id());
+    CHECK(e.changes == (a11y::Change::Checked | a11y::Change::Value));
+  }
+  sink.batches.clear();
+
+  // Selection changes coalesce on the tab group.
+  tabs->set_selected(1);
+  tabs->set_selected(0);
+  tabs->set_selected(1);
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == tabs->a11y_id());
+    CHECK(e.changes == (a11y::Change::Selection | a11y::Change::Value |
+                        a11y::Change::Structure));
+  }
+  sink.batches.clear();
+
+  // Appending and removing rows notify the list structure once per step.
+  model.count = 3;
+  lv->row_appended();
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == lv->a11y_id());
+    CHECK(e.changes == a11y::Change::Structure);
+  }
+  sink.batches.clear();
+  model.count = 2;
+  lv->rows_removed(2, 1);
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == lv->a11y_id());
+    CHECK(e.changes == a11y::Change::Structure);
+  }
+  sink.batches.clear();
+
+  // Independent nodes coalesce into one batch with one entry each.
+  tf->set_text("Grace");
+  tf->set_text("Grace Hopper");
+  cb->set_checked(false);
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 2);
+  if (!sink.batches.empty() && sink.batches[0].size() == 2) {
+    const a11y::ChangeEvent& a = sink.batches[0][0];
+    const a11y::ChangeEvent& b = sink.batches[0][1];
+    CHECK(a.node_id == tf->a11y_id() && b.node_id == cb->a11y_id());
+    CHECK(a.changes == (a11y::Change::Value | a11y::Change::Text));
+    CHECK(b.changes == (a11y::Change::Checked | a11y::Change::Value));
+  }
+  sink.batches.clear();
+
+  // Showing or hiding a view changes its parent's accessibility children.
+  class ExposedBox final : public View {
+   public:
+    bool a11y_exposed() const override { return true; }
+  };
+  auto* box = root.add_child(std::make_unique<ExposedBox>());
+  auto* optional = box->add_child(std::make_unique<Label>("Optional"));
+  pump();
+  sink.batches.clear();
+  optional->set_visible(false);
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == box->a11y_id());
+    CHECK(e.changes == a11y::Change::Structure);
+  }
+  sink.batches.clear();
+  optional->set_visible(true);
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == box->a11y_id());
+    CHECK(e.changes == a11y::Change::Structure);
+  }
+  sink.batches.clear();
+
+  // Setting the same text or placeholder again is not a change.
+  auto* label = root.add_child(std::make_unique<Label>("Status"));
+  auto* area = root.add_child(std::make_unique<TextArea>());
+  area->set_placeholder("Notes");
+  area->set_text("Body");
+  pump();
+  sink.batches.clear();
+  label->set_text("Status");
+  tf->set_text(tf->text());
+  tf->set_placeholder("Name");
+  area->set_text("Body");
+  area->set_placeholder("Notes");
+  pump();
+  CHECK(sink.batches.empty());
+
+  label->set_text("Ready");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == label->a11y_id());
+    CHECK(e.changes == a11y::Change::Name);
+  }
+  sink.batches.clear();
+  tf->set_text("Ada Lovelace");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == tf->a11y_id());
+    CHECK(e.changes == (a11y::Change::Value | a11y::Change::Text));
+  }
+  sink.batches.clear();
+  tf->set_placeholder("Full name");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == tf->a11y_id());
+    CHECK(e.changes == a11y::Change::Name);
+  }
+  sink.batches.clear();
+  area->set_text("Body\nMore");
+  area->set_placeholder("Notes here");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == area->a11y_id());
+    CHECK(e.changes ==
+          (a11y::Change::Name | a11y::Change::Value | a11y::Change::Text));
+  }
+  sink.batches.clear();
+
+  // With no sink registered, mutations schedule no notification work.
+  a11y::set_change_sink(nullptr);
+  tf->set_text("No listener");
+  cb->set_checked(false);
+  pump();
+  CHECK(sink.batches.empty());
+}
+
 void test_ime_composition() {
   RootView root;
   root.set_size({300, 200});
@@ -2909,6 +3159,358 @@ class ListProbe final : public ListView::Model {
   }
   void bind_row(View& row, size_t i) override { binds.push_back({i, &row}); }
 };
+
+class A11yListModel final : public ListView::Model {
+ public:
+  size_t count = 1000;
+  std::vector<size_t> select_calls;
+
+  size_t row_count() const override { return count; }
+  float row_height(size_t, float) const override { return 20.0f; }
+  float estimated_row_height(size_t, float) const override { return 20.0f; }
+  void bind_row(View& row, size_t index) override {
+    auto* simple = static_cast<SimpleListRow*>(&row);
+    simple->set_label("Row " + std::to_string(index));
+    simple->set_on_select([this, index] { select_calls.push_back(index); });
+  }
+  uint64_t item_id(size_t index) const override {
+    return index < count ? 5000 + index * 2 : 0;
+  }
+  size_t index_of(uint64_t id) const override {
+    if (id < 5000 || (id - 5000) % 2 != 0) return kNoIndex;
+    const size_t index = static_cast<size_t>((id - 5000) / 2);
+    return index < count ? index : kNoIndex;
+  }
+};
+
+class StableListModel final : public ListView::Model {
+ public:
+  std::vector<std::string> names;
+  std::vector<uint64_t> ids;
+  size_t row_count() const override { return names.size(); }
+  float row_height(size_t, float) const override { return 20.0f; }
+  float estimated_row_height(size_t, float) const override { return 20.0f; }
+  void bind_row(View& row, size_t index) override {
+    static_cast<SimpleListRow&>(row).set_label(names[index]);
+  }
+  uint64_t item_id(size_t index) const override { return ids[index]; }
+  size_t index_of(uint64_t id) const override {
+    for (size_t i = 0; i < ids.size(); ++i)
+      if (ids[i] == id) return i;
+    return kNoIndex;
+  }
+};
+
+int own_selects = 0;
+
+class OwnRow final : public View {
+ public:
+  size_t index = 0;
+  bool a11y_exposed() const override { return true; }
+  a11y::Role a11y_role() const override { return a11y::Role::ListItem; }
+  std::string a11y_name() const override {
+    return "own " + std::to_string(index);
+  }
+  a11y::Action a11y_actions() const override { return a11y::Action::Select; }
+  bool a11y_perform(a11y::Action action, std::string_view,
+                    double) override {
+    if (action != a11y::Action::Select) return false;
+    ++own_selects;
+    return true;
+  }
+};
+
+class OwnRowModel final : public ListView::Model {
+ public:
+  size_t count = 5;
+  size_t row_count() const override { return count; }
+  float row_height(size_t, float) const override { return 20.0f; }
+  void bind_row(View& row, size_t index) override {
+    static_cast<OwnRow&>(row).index = index;
+  }
+};
+
+void test_list_a11y() {
+  // Node collection fields default to unset on ordinary widgets.
+  {
+    RootView root;
+    root.set_size({200, 100});
+    auto* button = root.add_child(std::make_unique<Button>("Plain"));
+    button->set_bounds({0, 0, 80, 24});
+    const a11y::Node snap = a11y::snapshot(root);
+    const a11y::Node* node = &snap;
+    for (const a11y::Node& child : snap.children)
+      if (child.name == "Plain") node = &child;
+    CHECK(node->role == a11y::Role::Button);
+    CHECK(node->item_count == 0);
+    CHECK(node->index_in_set == 0);
+    CHECK(node->item_id == 0);
+  }
+
+  RootView root;
+  root.set_size({200, 100});
+  auto* sv = root.add_child(std::make_unique<ScrollView>());
+  sv->set_bounds({0, 0, 200, 100});
+  auto* lv = static_cast<ListView*>(
+      sv->set_contents(std::make_unique<ListView>()));
+  A11yListModel model;
+  lv->set_model(&model);
+  lv->set_row_factory([] { return std::make_unique<SimpleListRow>(); });
+  std::vector<std::optional<size_t>> selection_events;
+  lv->set_on_selection_changed(
+      [&](std::optional<size_t> row) { selection_events.push_back(row); });
+  sv->layout();
+
+  auto find_role = [](const auto& self, const a11y::Node& node,
+                      a11y::Role role) -> const a11y::Node* {
+    if (node.role == role) return &node;
+    for (const a11y::Node& child : node.children)
+      if (const a11y::Node* found = self(self, child, role)) return found;
+    return nullptr;
+  };
+  auto find_name = [](const auto& self, const a11y::Node& node,
+                      std::string_view name) -> const a11y::Node* {
+    if (node.name == name) return &node;
+    for (const a11y::Node& child : node.children)
+      if (const a11y::Node* found = self(self, child, name)) return found;
+    return nullptr;
+  };
+  auto find_id = [](const auto& self, const a11y::Node& node,
+                    uint64_t id) -> const a11y::Node* {
+    if (node.id == id) return &node;
+    for (const a11y::Node& child : node.children)
+      if (const a11y::Node* found = self(self, child, id)) return found;
+    return nullptr;
+  };
+
+  a11y::Node snap = a11y::snapshot(root);
+  const a11y::Node* list = find_role(find_role, snap, a11y::Role::List);
+  CHECK(list != nullptr);
+  if (!list) return;
+  CHECK(list->item_count == 1000);
+  CHECK(!list->selected);
+  CHECK(list->value.empty());
+  CHECK(a11y::has_action(list->actions, a11y::Action::Select));
+  CHECK(list->children.size() < 1000);
+  CHECK(!list->children.empty());
+  for (const a11y::Node& row : list->children) {
+    CHECK(row.role == a11y::Role::ListItem);
+    CHECK(row.item_count == 1000);
+    CHECK(row.index_in_set < 1000);
+    CHECK(row.item_id == 5000 + row.index_in_set * 2);
+    CHECK(row.name == "Row " + std::to_string(row.index_in_set));
+    CHECK(a11y::has_action(row.actions, a11y::Action::Select));
+    const size_t index = row.index_in_set;
+    CHECK(model.index_of(row.item_id) == index);
+  }
+
+  // Model hook default and explicit reverse lookup.
+  CHECK(model.index_of(5003) == ListView::Model::kNoIndex);
+  CHECK(model.index_of(5000 + 999 * 2) == 999);
+  CHECK(lv->a11y_item_count() == 1000);
+
+  // Selecting a realized row through its Select action updates both the row
+  // and the List container, and fires the model callback and list callback.
+  const a11y::Node* row2 = find_name(find_name, snap, "Row 2");
+  CHECK(row2 != nullptr);
+  if (row2) {
+    CHECK(a11y::perform(root, row2->id, a11y::Action::Select));
+    CHECK(lv->selected_row() == std::optional<size_t>(2));
+    CHECK(model.select_calls.size() == 1 && model.select_calls[0] == 2);
+    CHECK(selection_events.size() >= 1 &&
+          selection_events.back() == std::optional<size_t>(2));
+    a11y::Node selected = a11y::snapshot(root);
+    list = find_role(find_role, selected, a11y::Role::List);
+    row2 = find_name(find_name, selected, "Row 2");
+    CHECK(list && !list->selected && list->value == "Row 2");
+    CHECK(row2 && row2->selected);
+  }
+
+  // A request with no row given must be refused.
+  snap = a11y::snapshot(root);
+  list = find_role(find_role, snap, a11y::Role::List);
+  CHECK(list && !a11y::perform(root, list->id, a11y::Action::Select));
+  CHECK(lv->selected_row() == std::optional<size_t>(2));
+
+  // Container Select accepts a row index as value or as number.
+  snap = a11y::snapshot(root);
+  list = find_role(find_role, snap, a11y::Role::List);
+  CHECK(list && a11y::perform(root, list->id, a11y::Action::Select, "4"));
+  CHECK(lv->selected_row() == std::optional<size_t>(4));
+  snap = a11y::snapshot(root);
+  list = find_role(find_role, snap, a11y::Role::List);
+  CHECK(list && list->value == "Row 4");
+  CHECK(list &&
+        a11y::perform(root, list->id, a11y::Action::Select, {}, 1.0));
+  CHECK(lv->selected_row() == std::optional<size_t>(1));
+  snap = a11y::snapshot(root);
+  list = find_role(find_role, snap, a11y::Role::List);
+  CHECK(list && list->value == "Row 1");
+
+  // Selecting an off-screen row still reports its index.
+  lv->set_selected_row(7);
+  snap = a11y::snapshot(root);
+  list = find_role(find_role, snap, a11y::Role::List);
+  CHECK(list && !list->selected && list->value == "7");
+
+  // Scrolling recycles realized views; collection metadata follows the new
+  // model rows and stable item IDs instead of the old bindings.
+  snap = a11y::snapshot(root);
+  list = find_role(find_role, snap, a11y::Role::List);
+  uint64_t recycled_id = 0;
+  size_t old_index = 0;
+  if (list && !list->children.empty()) {
+    recycled_id = list->children.front().id;
+    old_index = list->children.front().index_in_set;
+    CHECK(list->children.front().item_id == 5000 + old_index * 2);
+  }
+  sv->set_scroll_offset(2000.0f);
+  sv->layout();
+  snap = a11y::snapshot(root);
+  list = find_role(find_role, snap, a11y::Role::List);
+  CHECK(list != nullptr);
+  if (!list) return;
+  CHECK(!list->children.empty());
+  for (const a11y::Node& row : list->children) {
+    CHECK(row.role == a11y::Role::ListItem);
+    CHECK(row.item_count == 1000);
+    CHECK(row.index_in_set >= 100);
+    CHECK(row.item_id == 5000 + row.index_in_set * 2);
+    CHECK(row.name == "Row " + std::to_string(row.index_in_set));
+    CHECK(model.index_of(row.item_id) == row.index_in_set);
+  }
+  const a11y::Node* moved = find_id(find_id, *list, recycled_id);
+  CHECK(moved != nullptr);
+  if (moved) {
+    CHECK(moved->index_in_set != old_index);
+    CHECK(moved->item_id == 5000 + moved->index_in_set * 2);
+    const size_t new_index = moved->index_in_set;
+    CHECK(a11y::perform(root, moved->id, a11y::Action::Select));
+    CHECK(lv->selected_row() == std::optional<size_t>(new_index));
+    a11y::Node after = a11y::snapshot(root);
+    const a11y::Node* selected_list =
+        find_role(find_role, after, a11y::Role::List);
+    CHECK(selected_list &&
+          selected_list->value == "Row " + std::to_string(new_index));
+  }
+
+  // Plain rows remain unexposed unless the list opts into SimpleListRow or
+  // the app exposes its row views itself.
+  RootView plain_root;
+  plain_root.set_size({200, 100});
+  auto* plain_sv = plain_root.add_child(std::make_unique<ScrollView>());
+  plain_sv->set_bounds({0, 0, 200, 100});
+  auto* plain_lv = static_cast<ListView*>(
+      plain_sv->set_contents(std::make_unique<ListView>()));
+  ListProbe plain_model;
+  plain_lv->set_model(&plain_model);
+  plain_lv->set_row_factory([] { return std::make_unique<ProbeView>(); });
+  plain_sv->layout();
+  a11y::Node plain_snap = a11y::snapshot(plain_root);
+  const a11y::Node* plain_list =
+      find_role(find_role, plain_snap, a11y::Role::List);
+  CHECK(plain_list != nullptr);
+  if (plain_list) {
+    CHECK(plain_list->item_count == 10000);
+    CHECK(plain_list->children.empty());
+    CHECK(!plain_list->selected);
+    CHECK(plain_list->value.empty());
+    CHECK(!a11y::has_action(plain_list->actions, a11y::Action::Select));
+  }
+
+  // Existing lists with their own row Select actions keep their previous
+  // list actions and the app's row actions win.
+  {
+    RootView own_root;
+    own_root.set_size({200, 100});
+    auto* own_sv = own_root.add_child(std::make_unique<ScrollView>());
+    own_sv->set_bounds({0, 0, 200, 100});
+    auto* own_lv = static_cast<ListView*>(
+        own_sv->set_contents(std::make_unique<ListView>()));
+    OwnRowModel own_model;
+    own_lv->set_model(&own_model);
+    own_lv->set_row_factory([] { return std::make_unique<OwnRow>(); });
+    own_sv->layout();
+    a11y::Node own_snap = a11y::snapshot(own_root);
+    const a11y::Node* own_list =
+        find_role(find_role, own_snap, a11y::Role::List);
+    CHECK(own_list != nullptr);
+    if (own_list) {
+      CHECK(!own_list->selected);
+      CHECK(own_list->value.empty());
+      CHECK(!a11y::has_action(own_list->actions, a11y::Action::Select));
+      const a11y::Node* own_row =
+          find_name(find_name, own_snap, "own 1");
+      CHECK(own_row && own_row->selected == false);
+      const int before = own_selects;
+      CHECK(own_row &&
+            a11y::perform(own_root, own_row->id, a11y::Action::Select));
+      CHECK(own_selects == before + 1);
+      CHECK(!own_lv->selected_row());
+      CHECK(!a11y::perform(own_root, own_list->id, a11y::Action::Select));
+      CHECK(!own_lv->selected_row());
+      CHECK(own_selects == before + 1);
+    }
+  }
+
+  // Selection stays on its row across incremental updates and reloads.
+  {
+    RootView follow_root;
+    follow_root.set_size({200, 100});
+    auto* follow_sv = follow_root.add_child(std::make_unique<ScrollView>());
+    follow_sv->set_bounds({0, 0, 200, 100});
+    auto* follow_lv = static_cast<ListView*>(
+        follow_sv->set_contents(std::make_unique<ListView>()));
+    StableListModel stable;
+    stable.names = {"a", "b", "c", "d", "e"};
+    stable.ids = {10, 20, 30, 40, 50};
+    follow_lv->set_model(&stable);
+    follow_lv->set_row_factory([] { return std::make_unique<SimpleListRow>(); });
+    std::vector<std::optional<size_t>> events;
+    follow_lv->set_on_selection_changed(
+        [&](std::optional<size_t> row) { events.push_back(row); });
+    follow_sv->layout();
+    follow_lv->set_selected_row(3);
+    CHECK(follow_lv->selected_row() == std::optional<size_t>(3));
+    CHECK(follow_lv->a11y_value() == "d");
+    events.clear();
+    stable.names.insert(stable.names.begin(), "new");
+    stable.ids.insert(stable.ids.begin(), 5);
+    follow_lv->rows_inserted(0, 1);
+    CHECK(follow_lv->selected_row() == std::optional<size_t>(4));
+    CHECK(follow_lv->a11y_value() == "d");
+    CHECK(!events.empty() && events.back() == std::optional<size_t>(4));
+
+    follow_lv->set_selected_row(stable.names.size() - 1);
+    CHECK(follow_lv->selected_row() == std::optional<size_t>(5));
+    events.clear();
+    stable.names.pop_back();
+    stable.ids.pop_back();
+    follow_lv->rows_removed(5, 1);
+    CHECK(!follow_lv->selected_row());
+    CHECK(!events.empty() && events.back() == std::nullopt);
+
+    follow_lv->set_selected_row(2);
+    CHECK(follow_lv->a11y_value() == "b");
+    events.clear();
+    stable.names.erase(stable.names.begin() + 2);
+    stable.ids.erase(stable.ids.begin() + 2);
+    stable.names.push_back("b");
+    stable.ids.push_back(20);
+    follow_lv->reload();
+    CHECK(follow_lv->selected_row() == std::optional<size_t>(4));
+    CHECK(follow_lv->a11y_value() == "b");
+    CHECK(!events.empty() && events.back() == std::optional<size_t>(4));
+
+    StableListModel smaller;
+    smaller.names = {"x"};
+    smaller.ids = {99};
+    events.clear();
+    follow_lv->set_model(&smaller);
+    CHECK(!follow_lv->selected_row());
+    CHECK(!events.empty() && events.back() == std::nullopt);
+  }
+}
 
 void test_list_view_virtualization() {
   RootView root;
@@ -5553,6 +6155,983 @@ void test_context_menu_layer() {
   CHECK(dispatched == 42);
 }
 
+void test_menu_a11y() {
+  auto find_node = [](const auto& self, const a11y::Node& node,
+                      a11y::Role role,
+                      std::string_view name) -> const a11y::Node* {
+    if (node.role == role && node.name == name) return &node;
+    for (const a11y::Node& child : node.children) {
+      if (const a11y::Node* found = self(self, child, role, name))
+        return found;
+    }
+    return nullptr;
+  };
+  auto count_role = [](const auto& self, const a11y::Node& node,
+                       a11y::Role role) -> int {
+    int count = node.role == role ? 1 : 0;
+    for (const a11y::Node& child : node.children)
+      count += self(self, child, role);
+    return count;
+  };
+
+  RootView root;
+  root.set_size({400, 300});
+  int last_id = -1;
+  int calls = 0;
+  Menu file;
+  file.title = "File";
+  MenuItem open;
+  open.id = 1;
+  open.label = "Open";
+  open.shortcut = "Ctrl+O";
+  file.add(open);
+  MenuItem nope;
+  nope.id = 2;
+  nope.label = "Nope";
+  nope.enabled = false;
+  file.add(nope);
+  MenuItem wrap;
+  wrap.id = 3;
+  wrap.label = "Wrap";
+  wrap.checked = true;
+  file.add(wrap);
+  file.add(MenuItem::make_separator());
+  MenuItem recent;
+  recent.label = "Recent";
+  MenuItem alpha;
+  alpha.id = 10;
+  alpha.label = "Alpha";
+  recent.submenu.push_back(alpha);
+  file.add(recent);
+
+  auto* bar = root.add_child(std::make_unique<MenuBarView>());
+  bar->set_bounds({0, 0, 400, MenuBarView::kHeight});
+  bar->set_menus({file}, [&](int id) {
+    last_id = id;
+    ++calls;
+  });
+
+  a11y::Node snap = a11y::snapshot(root);
+  const a11y::Node* bar_node =
+      find_node(find_node, snap, a11y::Role::MenuBar, "Menu bar");
+  const a11y::Node* file_node =
+      find_node(find_node, snap, a11y::Role::Menu, "File");
+  CHECK(bar_node && file_node);
+  CHECK(file_node && file_node->expandable && !file_node->expanded);
+  CHECK(file_node && a11y::has_action(file_node->actions, a11y::Action::Press));
+  CHECK(file_node &&
+        a11y::has_action(file_node->actions, a11y::Action::Expand));
+  CHECK(file_node &&
+        a11y::has_action(file_node->actions, a11y::Action::Collapse));
+  CHECK(find_node(find_node, snap, a11y::Role::MenuItem, "Open") == nullptr);
+
+  CHECK(file_node &&
+        a11y::perform(root, file_node->id, a11y::Action::Expand));
+  CHECK(bar->menu_open());
+
+  snap = a11y::snapshot(root);
+  const a11y::Node* open_node =
+      find_node(find_node, snap, a11y::Role::MenuItem, "Open");
+  const a11y::Node* nope_node =
+      find_node(find_node, snap, a11y::Role::MenuItem, "Nope");
+  const a11y::Node* wrap_node =
+      find_node(find_node, snap, a11y::Role::MenuItem, "Wrap");
+  const a11y::Node* recent_node =
+      find_node(find_node, snap, a11y::Role::MenuItem, "Recent");
+  const a11y::Node* popup_node =
+      find_node(find_node, snap, a11y::Role::Menu, "File");
+  CHECK(open_node && nope_node && wrap_node && recent_node && popup_node);
+  CHECK(open_node && open_node->enabled &&
+        a11y::has_action(open_node->actions, a11y::Action::Press));
+  CHECK(nope_node && !nope_node->enabled);
+  CHECK(wrap_node && wrap_node->checked);
+  CHECK(recent_node && recent_node->expandable && !recent_node->expanded);
+  CHECK(recent_node &&
+        a11y::has_action(recent_node->actions, a11y::Action::Expand));
+  CHECK(recent_node &&
+        a11y::has_action(recent_node->actions, a11y::Action::Collapse));
+  CHECK(count_role(count_role, snap, a11y::Role::MenuItem) == 4);
+
+  CHECK(nope_node &&
+        !a11y::perform(root, nope_node->id, a11y::Action::Press));
+  CHECK(calls == 0);
+  CHECK(bar->menu_open());
+
+  CHECK(recent_node &&
+        a11y::perform(root, recent_node->id, a11y::Action::Expand));
+  snap = a11y::snapshot(root);
+  const a11y::Node* alpha_node =
+      find_node(find_node, snap, a11y::Role::MenuItem, "Alpha");
+  const a11y::Node* recent_open =
+      find_node(find_node, snap, a11y::Role::MenuItem, "Recent");
+  CHECK(alpha_node && recent_open && recent_open->expanded);
+  CHECK(alpha_node &&
+        a11y::perform(root, alpha_node->id, a11y::Action::Press));
+  CHECK(calls == 1 && last_id == 10);
+  CHECK(!bar->menu_open());
+
+  // Reopen through the top-level Menu node and invoke a leaf item.
+  snap = a11y::snapshot(root);
+  file_node = find_node(find_node, snap, a11y::Role::Menu, "File");
+  CHECK(file_node && a11y::perform(root, file_node->id, a11y::Action::Press));
+  CHECK(bar->menu_open());
+  snap = a11y::snapshot(root);
+  open_node = find_node(find_node, snap, a11y::Role::MenuItem, "Open");
+  CHECK(open_node &&
+        a11y::perform(root, open_node->id, a11y::Action::Press));
+  CHECK(calls == 2 && last_id == 1);
+  CHECK(!bar->menu_open());
+
+  // Collapse on the top-level menu closes it.
+  snap = a11y::snapshot(root);
+  file_node = find_node(find_node, snap, a11y::Role::Menu, "File");
+  CHECK(file_node && a11y::perform(root, file_node->id, a11y::Action::Expand));
+  snap = a11y::snapshot(root);
+  file_node = find_node(find_node, snap, a11y::Role::Menu, "File");
+  CHECK(file_node && file_node->expanded);
+  CHECK(file_node &&
+        a11y::perform(root, file_node->id, a11y::Action::Collapse));
+  CHECK(!bar->menu_open());
+
+  // Toggle on a checked item reaches the handler once with its id.
+  snap = a11y::snapshot(root);
+  file_node = find_node(find_node, snap, a11y::Role::Menu, "File");
+  CHECK(file_node && a11y::perform(root, file_node->id, a11y::Action::Expand));
+  snap = a11y::snapshot(root);
+  wrap_node = find_node(find_node, snap, a11y::Role::MenuItem, "Wrap");
+  CHECK(wrap_node &&
+        a11y::has_action(wrap_node->actions, a11y::Action::Toggle));
+  const int toggle_before = calls;
+  last_id = -1;
+  CHECK(wrap_node &&
+        a11y::perform(root, wrap_node->id, a11y::Action::Toggle));
+  CHECK(calls == toggle_before + 1 && last_id == 3);
+  CHECK(!bar->menu_open());
+
+  // A focus callback may delete the bar while switching menus.
+  {
+    RootView switch_root;
+    switch_root.set_size({400, 300});
+    auto* switch_bar =
+        switch_root.add_child(std::make_unique<MenuBarView>());
+    switch_bar->set_bounds({0, 0, 400, MenuBarView::kHeight});
+    Menu first;
+    first.title = "File";
+    MenuItem open_first;
+    open_first.id = 1;
+    open_first.label = "Open";
+    first.add(open_first);
+    Menu second;
+    second.title = "Edit";
+    MenuItem open_second;
+    open_second.id = 2;
+    open_second.label = "Open";
+    second.add(open_second);
+    switch_bar->set_menus({first, second}, [](int) {});
+    struct DeleteBarOnFocus final : public View {
+      RootView* root = nullptr;
+      MenuBarView* bar = nullptr;
+      bool armed = false;
+      int fired = 0;
+      bool can_focus() const override { return true; }
+      void on_focus() override {
+        if (!armed || !root || !bar) return;
+        armed = false;
+        ++fired;
+        root->remove_child(bar);
+        bar = nullptr;
+      }
+    };
+    auto* focus_view =
+        switch_root.add_child(std::make_unique<DeleteBarOnFocus>());
+    focus_view->root = &switch_root;
+    focus_view->bar = switch_bar;
+    focus_view->set_bounds({0, 40, 100, 30});
+    switch_root.set_focus(focus_view);
+    focus_view->armed = true;
+    switch_bar->open_menu(0);
+    a11y::Node switch_snap = a11y::snapshot(switch_root);
+    const a11y::Node* edit_node =
+        find_node(find_node, switch_snap, a11y::Role::Menu, "Edit");
+    CHECK(edit_node &&
+          a11y::perform(switch_root, edit_node->id,
+                        a11y::Action::Expand));
+    CHECK(focus_view->fired == 1);
+    CHECK(switch_root.focused() == focus_view);
+    a11y::Node after = a11y::snapshot(switch_root);
+    CHECK(find_node(find_node, after, a11y::Role::MenuBar, "Menu bar") ==
+          nullptr);
+  }
+
+  // Context menu popup on a MenuLayer exposes its items and dispatches ids.
+  RootView context_root;
+  context_root.set_size({400, 300});
+  int context_id = -1;
+  int context_calls = 0;
+  Menu context_menu;
+  context_menu.title = "Context";
+  MenuItem copy;
+  copy.id = 42;
+  copy.label = "Copy";
+  context_menu.add(copy);
+  MenuItem disabled;
+  disabled.id = 43;
+  disabled.label = "Disabled";
+  disabled.enabled = false;
+  context_menu.add(disabled);
+  context_menu.add(MenuItem::make_separator());
+  MenuItem pin;
+  pin.id = 44;
+  pin.label = "Pin";
+  pin.checked = true;
+  context_menu.add(pin);
+
+  auto* layer = context_root.add_child(std::make_unique<MenuLayer>(
+      [&](int id) {
+        context_id = id;
+        ++context_calls;
+      }));
+  layer->set_bounds({0, 0, 400, 300});
+  layer->open(context_menu.items, {10, 10}, context_menu.title);
+  snap = a11y::snapshot(context_root);
+  const a11y::Node* context_popup_node =
+      find_node(find_node, snap, a11y::Role::Menu, "Context");
+  const a11y::Node* copy_node =
+      find_node(find_node, snap, a11y::Role::MenuItem, "Copy");
+  const a11y::Node* disabled_node =
+      find_node(find_node, snap, a11y::Role::MenuItem, "Disabled");
+  const a11y::Node* pin_node =
+      find_node(find_node, snap, a11y::Role::MenuItem, "Pin");
+  CHECK(context_popup_node && copy_node && disabled_node && pin_node);
+  CHECK(context_popup_node && !context_popup_node->expandable &&
+        !context_popup_node->expanded);
+  CHECK(context_popup_node &&
+        !a11y::has_action(context_popup_node->actions,
+                          a11y::Action::Expand) &&
+        !a11y::has_action(context_popup_node->actions,
+                          a11y::Action::Collapse));
+  CHECK(pin_node && pin_node->checked);
+  CHECK(count_role(count_role, snap, a11y::Role::MenuItem) == 3);
+  CHECK(disabled_node &&
+        !a11y::perform(context_root, disabled_node->id, a11y::Action::Press));
+  CHECK(context_calls == 0);
+  CHECK(copy_node &&
+        a11y::perform(context_root, copy_node->id, a11y::Action::Press));
+  CHECK(context_calls == 1 && context_id == 42);
+}
+
+std::string focused_menu_item_name(RootView& root) {
+  const a11y::Node snap = a11y::snapshot(root);
+  const auto find = [](const auto& self, const a11y::Node& node) -> std::string {
+    if (node.role == a11y::Role::MenuItem && node.focused)
+      return node.name;
+    for (const a11y::Node& child : node.children) {
+      std::string found = self(self, child);
+      if (!found.empty()) return found;
+    }
+    return {};
+  };
+  return find(find, snap);
+}
+
+bool menu_item_expanded(RootView& root, std::string_view name) {
+  const a11y::Node snap = a11y::snapshot(root);
+  const auto find = [name](const auto& self, const a11y::Node& node) -> bool {
+    if (node.role == a11y::Role::MenuItem && node.name == name)
+      return node.expanded;
+    for (const a11y::Node& child : node.children) {
+      if (self(self, child)) return true;
+    }
+    return false;
+  };
+  return find(find, snap);
+}
+
+MenuItem test_menu_item(int id, std::string label) {
+  MenuItem item;
+  item.id = id;
+  item.label = std::move(label);
+  return item;
+}
+
+void test_menu_keyboard_navigation() {
+  RootView root;
+  root.set_size({400, 300});
+  int calls = 0;
+  int last_id = -1;
+  Menu file;
+  file.title = "File";
+  MenuItem zero = test_menu_item(9, "Zero");
+  zero.enabled = false;
+  file.add(zero);
+  file.add(test_menu_item(1, "Open"));
+  file.add(MenuItem::make_separator());
+  file.add(test_menu_item(2, "Copy"));
+  file.add(test_menu_item(3, "Paste"));
+  MenuItem print = test_menu_item(4, "Print");
+  print.enabled = false;
+  file.add(print);
+  file.add(test_menu_item(5, "Preview"));
+  file.add(test_menu_item(6, "Quit"));
+  MenuItem zed = test_menu_item(7, "Zed");
+  zed.enabled = false;
+  file.add(zed);
+
+  auto* bar = root.add_child(std::make_unique<MenuBarView>());
+  bar->set_bounds({0, 0, 400, MenuBarView::kHeight});
+  bar->set_menus({file}, [&](int id) {
+    last_id = id;
+    ++calls;
+  });
+  auto* back = root.add_child(std::make_unique<Button>("Back"));
+  back->set_bounds({280, 200, 80, 28});
+  root.set_focus(back);
+
+  MenuLayer* layer = open_bar_menu(root, bar, 0);
+  CHECK(layer && bar->menu_open());
+  MenuPopupView* popup = layer->popups()[0];
+  CHECK(focused_menu_item_name(root).empty());  // mouse open starts unhighlighted
+  press_key(root, kKeyDown);
+  CHECK(focused_menu_item_name(root) == "Open");
+  press_key(root, kKeyDown);
+  CHECK(focused_menu_item_name(root) == "Copy");
+  press_key(root, kKeyDown);
+  CHECK(focused_menu_item_name(root) == "Paste");
+  press_key(root, kKeyDown);  // skips disabled Print
+  CHECK(focused_menu_item_name(root) == "Preview");
+  press_key(root, kKeyDown);
+  CHECK(focused_menu_item_name(root) == "Quit");
+  press_key(root, kKeyDown);  // skips disabled Zed, wraps
+  CHECK(focused_menu_item_name(root) == "Open");
+  press_key(root, kKeyUp);  // wraps back over disabled/separator
+  CHECK(focused_menu_item_name(root) == "Quit");
+  press_key(root, kKeyUp);
+  CHECK(focused_menu_item_name(root) == "Preview");
+  press_key(root, kKeyHome);
+  CHECK(focused_menu_item_name(root) == "Open");
+  press_key(root, kKeyEnd);
+  CHECK(focused_menu_item_name(root) == "Quit");
+
+  // Enter chooses once, closes the menu and restores focus.
+  press_key(root, kKeyEnter);
+  CHECK(calls == 1 && last_id == 6);
+  CHECK(!bar->menu_open());
+  CHECK(root.focused() == back);
+
+  // Space chooses once as well.
+  layer = open_bar_menu(root, bar, 0);
+  CHECK(layer);
+  popup = layer->popups()[0];
+  press_key(root, kKeyDown);  // Open
+  press_key(root, kKeySpace, ' ');
+  CHECK(calls == 2 && last_id == 1);
+  CHECK(!bar->menu_open());
+  CHECK(root.focused() == back);
+
+  // Letter search is case-insensitive, wraps and skips disabled items.
+  layer = open_bar_menu(root, bar, 0);
+  CHECK(layer);
+  popup = layer->popups()[0];
+  press_key(root, kKeyDown);  // Open
+  press_key(root, kKeyDown);  // Copy
+  press_char(root, 'p');
+  CHECK(focused_menu_item_name(root) == "Paste");
+  press_char(root, 'p');
+  CHECK(focused_menu_item_name(root) == "Preview");
+  press_char(root, 'P');
+  CHECK(focused_menu_item_name(root) == "Paste");
+  press_char(root, 'c');
+  CHECK(focused_menu_item_name(root) == "Copy");
+  press_char(root, 'z');
+  CHECK(focused_menu_item_name(root) == "Copy");
+
+  // Mouse and keyboard share one highlight; a disabled row never fires.
+  const Rect print_row = popup->row_rect(5);
+  const Point print_at{popup->bounds().x + 10,
+                       popup->bounds().y + print_row.y + 4};
+  root.dispatch_mouse(mouse(MouseKind::Move, print_at.x, print_at.y));
+  CHECK(focused_menu_item_name(root).empty());
+  const int calls_before = calls;
+  press_key(root, kKeyEnter);
+  press_key(root, kKeySpace, ' ');
+  CHECK(calls == calls_before);
+  CHECK(bar->menu_open());
+  press_key(root, kKeyDown);
+  CHECK(focused_menu_item_name(root) == "Preview");
+  press_key(root, kKeyEscape);
+  CHECK(!bar->menu_open());
+  CHECK(root.focused() == back);
+
+  // Up from no highlight lands on the last enabled item; Home/End skip
+  // disabled items at both ends.
+  layer = open_bar_menu(root, bar, 0);
+  CHECK(layer);
+  press_key(root, kKeyUp);
+  CHECK(focused_menu_item_name(root) == "Quit");
+  press_key(root, kKeyHome);
+  CHECK(focused_menu_item_name(root) == "Open");
+  press_key(root, kKeyEnd);
+  CHECK(focused_menu_item_name(root) == "Quit");
+  press_key(root, kKeyEscape);
+}
+
+void test_menu_keyboard_submenus() {
+  RootView root;
+  root.set_size({400, 300});
+  int calls = 0;
+  int last_id = -1;
+  Menu file;
+  file.title = "File";
+  file.add(test_menu_item(1, "Open"));
+  MenuItem recent = test_menu_item(0, "Recent");
+  MenuItem nope = test_menu_item(9, "Nope");
+  nope.enabled = false;
+  recent.submenu.push_back(nope);
+  recent.submenu.push_back(test_menu_item(10, "Alpha"));
+  recent.submenu.push_back(test_menu_item(11, "Beta"));
+  MenuItem more = test_menu_item(0, "More");
+  more.submenu.push_back(test_menu_item(12, "Gamma"));
+  recent.submenu.push_back(more);
+  file.add(recent);
+  file.add(test_menu_item(3, "Quit"));
+
+  auto* bar = root.add_child(std::make_unique<MenuBarView>());
+  bar->set_bounds({0, 0, 400, MenuBarView::kHeight});
+  bar->set_menus({file}, [&](int id) {
+    last_id = id;
+    ++calls;
+  });
+  auto* back = root.add_child(std::make_unique<Button>("Back"));
+  back->set_bounds({280, 200, 80, 28});
+  root.set_focus(back);
+
+  MenuLayer* layer = open_bar_menu(root, bar, 0);
+  CHECK(layer);
+  press_key(root, kKeyDown);  // Open
+  press_key(root, kKeyDown);  // Recent
+  CHECK(focused_menu_item_name(root) == "Recent");
+  press_key(root, kKeyRight);
+  CHECK(layer->popup_count() == 2);
+  CHECK(focused_menu_item_name(root) == "Alpha");  // skips disabled Nope
+  CHECK(menu_item_expanded(root, "Recent"));
+  press_key(root, kKeyLeft);
+  CHECK(layer->popup_count() == 1);
+  CHECK(focused_menu_item_name(root) == "Recent");
+  CHECK(!menu_item_expanded(root, "Recent"));
+  CHECK(bar->menu_open());
+
+  // Right opens nested submenus; Escape closes one level at a time.
+  press_key(root, kKeyRight);
+  CHECK(layer->popup_count() == 2);
+  press_key(root, kKeyDown);  // Beta
+  press_key(root, kKeyDown);  // More
+  CHECK(focused_menu_item_name(root) == "More");
+  press_key(root, kKeyRight);
+  CHECK(layer->popup_count() == 3);
+  CHECK(focused_menu_item_name(root) == "Gamma");
+  CHECK(menu_item_expanded(root, "More"));
+  press_key(root, kKeyEscape);
+  CHECK(layer->popup_count() == 2);
+  CHECK(focused_menu_item_name(root) == "More");
+  CHECK(!menu_item_expanded(root, "More"));
+  press_key(root, kKeyEscape);
+  CHECK(layer->popup_count() == 1);
+  CHECK(focused_menu_item_name(root) == "Recent");
+  CHECK(!menu_item_expanded(root, "Recent"));
+  CHECK(bar->menu_open());
+  press_key(root, kKeyEscape);
+  CHECK(!bar->menu_open());
+  CHECK(root.focused() == back);
+
+  // Enter opens a submenu and highlights its first enabled item; Space
+  // chooses a submenu leaf.
+  layer = open_bar_menu(root, bar, 0);
+  CHECK(layer);
+  press_key(root, kKeyDown);  // Open
+  press_key(root, kKeyDown);  // Recent
+  press_key(root, kKeyEnter);
+  CHECK(layer->popup_count() == 2);
+  CHECK(focused_menu_item_name(root) == "Alpha");
+  press_key(root, kKeyDown);
+  CHECK(focused_menu_item_name(root) == "Beta");
+  press_key(root, kKeySpace, ' ');
+  CHECK(calls == 1 && last_id == 11);
+  CHECK(!bar->menu_open());
+  CHECK(root.focused() == back);
+
+  // A mouse-opened submenu has no highlight; Right, Enter and Space enter
+  // it by highlighting its first enabled item.
+  for (int which = 0; which < 3; ++which) {
+    RootView mouse_root;
+    mouse_root.set_size({400, 300});
+    int mouse_calls = 0;
+    Menu mouse_file;
+    mouse_file.title = "File";
+    mouse_file.add(test_menu_item(1, "Open"));
+    MenuItem mouse_recent = test_menu_item(0, "Recent");
+    MenuItem mouse_nope = test_menu_item(9, "Nope");
+    mouse_nope.enabled = false;
+    mouse_recent.submenu.push_back(mouse_nope);
+    mouse_recent.submenu.push_back(test_menu_item(10, "Alpha"));
+    mouse_file.add(mouse_recent);
+    Menu mouse_edit;
+    mouse_edit.title = "Edit";
+    mouse_edit.add(test_menu_item(20, "Cut"));
+    auto* mouse_bar =
+        mouse_root.add_child(std::make_unique<MenuBarView>());
+    mouse_bar->set_bounds({0, 0, 400, MenuBarView::kHeight});
+    mouse_bar->set_menus({mouse_file, mouse_edit},
+                         [&](int) { ++mouse_calls; });
+    MenuLayer* mouse_layer = open_bar_menu(mouse_root, mouse_bar, 0);
+    CHECK(mouse_layer);
+    const uint64_t mouse_layer_id =
+        mouse_layer ? mouse_layer->a11y_id() : 0;
+    MenuPopupView* mouse_popup = mouse_layer->popups()[0];
+    const Rect recent_row = mouse_popup->row_rect(1);
+    mouse_root.dispatch_mouse(mouse(
+        MouseKind::Move, mouse_popup->bounds().x + 10,
+        mouse_popup->bounds().y + recent_row.y + 4));
+    CHECK(mouse_layer->popup_count() == 2);
+    CHECK(focused_menu_item_name(mouse_root) == "Recent");
+    if (which == 0)
+      press_key(mouse_root, kKeyRight);
+    else if (which == 1)
+      press_key(mouse_root, kKeyEnter);
+    else
+      press_key(mouse_root, kKeySpace, ' ');
+    auto* current =
+        dynamic_cast<MenuLayer*>(mouse_root.children().back().get());
+    CHECK(current && current->a11y_id() == mouse_layer_id);
+    if (current) {
+      CHECK(current->popup_count() == 2);
+      if (current->popup_count() == 2) {
+        CHECK(current->popups()[0]->a11y_name() == "File");
+        CHECK(current->popups()[1]->a11y_name() == "Recent");
+      }
+    }
+    CHECK(focused_menu_item_name(mouse_root) == "Alpha");
+    CHECK(mouse_calls == 0);
+  }
+}
+
+void test_menu_space_preserves_text() {
+  for (int kind = 0; kind < 2; ++kind) {
+    RootView root;
+    root.set_size({400, 300});
+    View* field = nullptr;
+    TextField* text_field = nullptr;
+    TextArea* text_area = nullptr;
+    if (kind == 0) {
+      text_field = root.add_child(std::make_unique<TextField>());
+      text_field->set_bounds({10, 10, 200, 28});
+      text_field->set_text("hello");
+      field = text_field;
+    } else {
+      text_area = root.add_child(std::make_unique<TextArea>());
+      text_area->set_bounds({10, 10, 200, 60});
+      text_area->set_text("hello");
+      field = text_area;
+    }
+    root.set_focus(field);
+    if (text_field)
+      text_field->select_all();
+    else
+      text_area->select_all();
+
+    int calls = 0;
+    int last_id = -1;
+    Menu context;
+    context.title = "Context";
+    context.add(test_menu_item(21, "Copy"));
+    auto* layer = root.add_child(std::make_unique<MenuLayer>([&](int id) {
+      last_id = id;
+      ++calls;
+    }));
+    layer->set_bounds({0, 0, 400, 300});
+    layer->open(context.items, {10, 50}, context.title);
+    CHECK(root.focused() == layer);
+    press_key(root, kKeyDown);
+    CHECK(focused_menu_item_name(root) == "Copy");
+    press_key(root, kKeySpace, ' ');
+    CHECK(calls == 1 && last_id == 21);
+    CHECK(root.focused() == field);
+    if (text_field)
+      CHECK(text_field->text() == "hello");
+    else
+      CHECK(text_area->text() == "hello");
+  }
+}
+
+void test_menu_keyboard_handler_lifetime() {
+  // A handler may delete the window.
+  {
+    auto root = std::make_unique<RootView>();
+    root->set_size({300, 200});
+    Menu menu;
+    menu.title = "Context";
+    menu.add(test_menu_item(7, "Close"));
+    int calls = 0;
+    auto* layer = root->add_child(std::make_unique<MenuLayer>(
+        [&](int id) {
+          if (id == 7) ++calls;
+          root.reset();
+        }));
+    layer->set_bounds({0, 0, 300, 200});
+    layer->open(menu.items, {10, 10}, menu.title);
+    root->dispatch_key(key_down(kKeyDown));
+    root->dispatch_key(key_up(kKeyDown));
+    root->dispatch_key(key_down(kKeyEnter));
+    CHECK(calls == 1);
+    CHECK(root == nullptr);
+  }
+
+  // A handler may open another menu while the old one is closing.
+  {
+    RootView root;
+    root.set_size({300, 200});
+    Menu first;
+    first.title = "First";
+    first.add(test_menu_item(1, "Open next"));
+    Menu second;
+    second.title = "Second";
+    second.add(test_menu_item(2, "Chosen"));
+    int first_calls = 0;
+    int second_id = -1;
+    MenuLayer* first_layer = nullptr;
+    first_layer = root.add_child(std::make_unique<MenuLayer>([&](int id) {
+      if (id != 1) return;
+      ++first_calls;
+      auto* next = root.add_child(std::make_unique<MenuLayer>(
+          [&](int next_id) { second_id = next_id; }));
+      next->set_bounds({0, 0, 300, 200});
+      next->open(second.items, {20, 20}, second.title);
+    }));
+    first_layer->set_bounds({0, 0, 300, 200});
+    first_layer->open(first.items, {10, 10}, first.title);
+    const uint64_t first_layer_id = first_layer->a11y_id();
+    press_key(root, kKeyDown);
+    press_key(root, kKeyEnter);
+    CHECK(first_calls == 1);
+    CHECK(root.children().size() == 1);
+    auto* next = dynamic_cast<MenuLayer*>(root.children().back().get());
+    CHECK(next && next->a11y_id() != first_layer_id &&
+          next->popup_count() == 1);
+    if (next) CHECK(next->popups()[0]->a11y_name() == "Second");
+    press_key(root, kKeyDown);
+    press_key(root, kKeyEnter);
+    CHECK(second_id == 2);
+    CHECK(root.children().empty());
+  }
+}
+
+void test_menu_bar_keyboard() {
+  RootView root;
+  root.set_size({400, 300});
+  int last_id = -1;
+  Menu file;
+  file.title = "File";
+  file.add(test_menu_item(1, "Open"));
+  MenuItem nope = test_menu_item(2, "Nope");
+  nope.enabled = false;
+  file.add(nope);
+  file.add(MenuItem::make_separator());
+  MenuItem recent = test_menu_item(0, "Recent");
+  recent.submenu.push_back(test_menu_item(10, "Alpha"));
+  recent.submenu.push_back(test_menu_item(11, "Beta"));
+  file.add(recent);
+  file.add(test_menu_item(3, "Quit"));
+  Menu edit;
+  edit.title = "Edit";
+  edit.add(test_menu_item(20, "Cut"));
+  edit.add(MenuItem::make_separator());
+  edit.add(test_menu_item(21, "Copy"));
+
+  auto* bar = root.add_child(std::make_unique<MenuBarView>());
+  bar->set_bounds({0, 0, 400, MenuBarView::kHeight});
+  bar->set_menus({file, edit}, [&](int id) { last_id = id; });
+  auto* back = root.add_child(std::make_unique<Button>("Back"));
+  back->set_bounds({280, 200, 80, 28});
+  class KeyConsumer final : public View {
+   public:
+    int used = 0;
+    bool can_focus() const override { return true; }
+    bool on_key(const KeyEvent& e) override {
+      if (e.kind == KeyKind::Down && e.vk == kKeyF10) {
+        ++used;
+        return true;
+      }
+      return false;
+    }
+  };
+  auto* consumer = root.add_child(std::make_unique<KeyConsumer>());
+  consumer->set_bounds({300, 200, 80, 28});
+
+  // An app that uses F10 keeps it.
+  root.set_focus(consumer);
+  press_key(root, kKeyF10);
+  CHECK(consumer->used == 1);
+  CHECK(!bar->menu_open());
+  CHECK(root.focused() == consumer);
+
+  // Otherwise F10 opens the first menu with its first enabled item
+  // highlighted.
+  root.set_focus(back);
+  press_key(root, kKeyF10);
+  CHECK(bar->menu_open());
+  auto* layer = dynamic_cast<MenuLayer*>(root.children().back().get());
+  CHECK(layer);
+  CHECK(root.focused() == layer);
+  const uint64_t first_layer_id = layer ? layer->a11y_id() : 0;
+  if (layer) {
+    CHECK(layer->popup_count() == 1);
+    CHECK(layer->popups()[0]->a11y_name() == "File");
+  }
+  CHECK(focused_menu_item_name(root) == "Open");
+
+  // Right on a leaf moves to the next menu in the bar; Left moves back.
+  press_key(root, kKeyRight);
+  auto* edit_layer = dynamic_cast<MenuLayer*>(root.children().back().get());
+  CHECK(bar->menu_open());
+  CHECK(edit_layer && edit_layer->a11y_id() != first_layer_id);
+  const uint64_t edit_layer_id = edit_layer ? edit_layer->a11y_id() : 0;
+  CHECK(root.focused() == edit_layer);
+  if (edit_layer) {
+    CHECK(edit_layer->popups()[0]->a11y_name() == "Edit");
+  }
+  CHECK(focused_menu_item_name(root) == "Cut");
+  press_key(root, kKeyLeft);
+  auto* file_layer = dynamic_cast<MenuLayer*>(root.children().back().get());
+  CHECK(file_layer && file_layer->a11y_id() != edit_layer_id);
+  CHECK(root.focused() == file_layer);
+  if (file_layer) {
+    CHECK(file_layer->popups()[0]->a11y_name() == "File");
+  }
+  CHECK(focused_menu_item_name(root) == "Open");
+
+  // Right opens a submenu rather than switching menus; Left closes it.
+  press_key(root, kKeyDown);  // Recent
+  CHECK(focused_menu_item_name(root) == "Recent");
+  press_key(root, kKeyRight);
+  CHECK(file_layer && file_layer->popup_count() == 2);
+  CHECK(focused_menu_item_name(root) == "Alpha");
+  if (file_layer) CHECK(file_layer->popups()[0]->a11y_name() == "File");
+  press_key(root, kKeyLeft);
+  CHECK(file_layer && file_layer->popup_count() == 1);
+  CHECK(focused_menu_item_name(root) == "Recent");
+  // With no submenu left to close, Left moves to the previous menu.
+  press_key(root, kKeyLeft);
+  auto* previous_layer =
+      dynamic_cast<MenuLayer*>(root.children().back().get());
+  CHECK(previous_layer && previous_layer->popups()[0]->a11y_name() == "Edit");
+  CHECK(focused_menu_item_name(root) == "Cut");
+  press_key(root, kKeyEscape);
+  CHECK(!bar->menu_open());
+  CHECK(root.focused() == back);
+  CHECK(last_id == -1);
+}
+
+void test_menu_keyboard_highlight_paint() {
+  auto item = [](int id, const char* label) {
+    return test_menu_item(id, label);
+  };
+  auto open_menu = [&](RootView& root, MenuLayer** out_layer,
+                       MenuPopupView** out_popup) {
+    root.set_size({300, 200});
+    Menu menu;
+    menu.title = "Menu";
+    menu.add(item(1, "Open"));
+    MenuItem disabled = item(2, "Disabled");
+    disabled.enabled = false;
+    menu.add(disabled);
+    menu.add(MenuItem::make_separator());
+    menu.add(item(3, "Copy"));
+    menu.add(item(4, "Paste"));
+    auto* layer = root.add_child(
+        std::make_unique<MenuLayer>([](int) {}));
+    layer->set_bounds({0, 0, 300, 200});
+    layer->open(menu.items, {10, 10}, menu.title);
+    *out_layer = layer;
+    *out_popup = layer->popups()[0];
+  };
+  auto same_paint = [](const NullCanvas& a, const NullCanvas& b) {
+    if (a.rounded_rects != b.rounded_rects || a.fills != b.fills ||
+        a.strokes != b.strokes || a.texts != b.texts ||
+        a.rounded_colors != b.rounded_colors ||
+        a.line_colors != b.line_colors ||
+        a.text_colors != b.text_colors ||
+        a.fill_colors != b.fill_colors ||
+        a.gradient_colors != b.gradient_colors ||
+        a.rounded_bounds.size() != b.rounded_bounds.size() ||
+        a.text_positions.size() != b.text_positions.size())
+      return false;
+    for (size_t i = 0; i < a.rounded_bounds.size(); ++i) {
+      const Rect& ra = a.rounded_bounds[i];
+      const Rect& rb = b.rounded_bounds[i];
+      if (ra.x != rb.x || ra.y != rb.y || ra.w != rb.w || ra.h != rb.h)
+        return false;
+    }
+    for (size_t i = 0; i < a.text_positions.size(); ++i) {
+      if (a.text_positions[i].x != b.text_positions[i].x ||
+          a.text_positions[i].y != b.text_positions[i].y)
+        return false;
+    }
+    return true;
+  };
+  auto has_accent_fill = [](const NullCanvas& canvas) {
+    const Color accent = Theme::colors().accent_strong;
+    for (const Color& color : canvas.rounded_colors)
+      if (color == accent) return true;
+    return false;
+  };
+
+  RootView mouse_root;
+  MenuLayer* mouse_layer = nullptr;
+  MenuPopupView* mouse_popup = nullptr;
+  open_menu(mouse_root, &mouse_layer, &mouse_popup);
+  NullCanvas plain_canvas;
+  mouse_popup->paint_tree(plain_canvas);
+  CHECK(!has_accent_fill(plain_canvas));
+  const Rect copy_row = mouse_popup->row_rect(3);
+  const Point over{mouse_popup->bounds().x + 10,
+                   mouse_popup->bounds().y + copy_row.y + 4};
+  mouse_root.dispatch_mouse(mouse(MouseKind::Move, over.x, over.y));
+  NullCanvas mouse_canvas;
+  mouse_popup->paint_tree(mouse_canvas);
+  CHECK(has_accent_fill(mouse_canvas));
+  CHECK(plain_canvas.rounded_rects + 1 == mouse_canvas.rounded_rects);
+
+  RootView key_root;
+  MenuLayer* key_layer = nullptr;
+  MenuPopupView* key_popup = nullptr;
+  open_menu(key_root, &key_layer, &key_popup);
+  press_key(key_root, kKeyDown);  // Open
+  press_key(key_root, kKeyDown);  // Copy
+  NullCanvas key_canvas;
+  key_popup->paint_tree(key_canvas);
+  CHECK(same_paint(mouse_canvas, key_canvas));
+}
+
+void test_menu_a11y_focus_notifications() {
+  class MockSink final : public a11y::ChangeSink {
+   public:
+    std::vector<std::vector<a11y::ChangeEvent>> batches;
+    void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+      batches.push_back(events);
+    }
+  };
+  RootView root;
+  root.set_size({400, 300});
+  Menu file;
+  file.title = "File";
+  file.add(test_menu_item(1, "Open"));
+  MenuItem nope = test_menu_item(2, "Nope");
+  nope.enabled = false;
+  file.add(nope);
+  file.add(MenuItem::make_separator());
+  MenuItem recent = test_menu_item(0, "Recent");
+  recent.submenu.push_back(test_menu_item(10, "Alpha"));
+  recent.submenu.push_back(test_menu_item(11, "Beta"));
+  file.add(recent);
+  file.add(test_menu_item(3, "Quit"));
+  auto* bar = root.add_child(std::make_unique<MenuBarView>());
+  bar->set_bounds({0, 0, 400, MenuBarView::kHeight});
+  bar->set_menus({file}, [](int) {});
+  auto* back = root.add_child(std::make_unique<Button>("Back"));
+  back->set_bounds({280, 200, 80, 28});
+  root.set_focus(back);
+
+  MockSink sink;
+  a11y::set_change_sink(&sink);
+  auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+  auto has_focus_event = [&](uint64_t id) {
+    for (const auto& batch : sink.batches) {
+      for (const a11y::ChangeEvent& event : batch) {
+        if (event.node_id == id &&
+            event.changes == a11y::Change::Focused)
+          return true;
+      }
+    }
+    return false;
+  };
+
+  MenuLayer* layer = open_bar_menu(root, bar, 0);
+  CHECK(layer);
+  MenuPopupView* popup = layer->popups()[0];
+  pump();
+  sink.batches.clear();
+  CHECK(focused_menu_item_name(root).empty());
+
+  // Moving the highlight coalesces focused updates for old and new items.
+  press_key(root, kKeyDown);  // Open
+  pump();
+  const uint64_t open_id = a11y::make_virtual_id(popup->a11y_id(), 0);
+  CHECK(focused_menu_item_name(root) == "Open");
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    CHECK(sink.batches[0][0].node_id == open_id);
+    CHECK(sink.batches[0][0].changes == a11y::Change::Focused);
+  }
+  sink.batches.clear();
+  press_key(root, kKeyDown);  // Recent
+  pump();
+  const uint64_t recent_id = a11y::make_virtual_id(popup->a11y_id(), 3);
+  CHECK(focused_menu_item_name(root) == "Recent");
+  CHECK(has_focus_event(open_id));
+  CHECK(has_focus_event(recent_id));
+  sink.batches.clear();
+
+  // Opening a submenu moves focus to its first enabled item.
+  press_key(root, kKeyRight);
+  pump();
+  CHECK(layer->popup_count() == 2);
+  MenuPopupView* submenu = layer->popups()[1];
+  const uint64_t alpha_id =
+      a11y::make_virtual_id(submenu->a11y_id(), 0);
+  CHECK(focused_menu_item_name(root) == "Alpha");
+  CHECK(has_focus_event(recent_id));
+  CHECK(has_focus_event(alpha_id));
+  sink.batches.clear();
+
+  // Closing the submenu returns focus to the parent item.
+  press_key(root, kKeyLeft);
+  pump();
+  CHECK(layer->popup_count() == 1);
+  CHECK(focused_menu_item_name(root) == "Recent");
+  CHECK(has_focus_event(recent_id));
+  sink.batches.clear();
+
+  // Closing the menu restores and reports the original focused widget.
+  press_key(root, kKeyEscape);
+  pump();
+  CHECK(!bar->menu_open());
+  CHECK(root.focused() == back);
+  CHECK(focused_menu_item_name(root).empty());
+  CHECK(has_focus_event(back->a11y_id()));
+  sink.batches.clear();
+
+  // Mouse hover uses the same focused-item reporting.
+  layer = open_bar_menu(root, bar, 0);
+  CHECK(layer);
+  popup = layer->popups()[0];
+  pump();
+  sink.batches.clear();
+  Rect open_row = popup->row_rect(0);
+  root.dispatch_mouse(mouse(MouseKind::Move, popup->bounds().x + 10,
+                            popup->bounds().y + open_row.y + 4));
+  pump();
+  CHECK(focused_menu_item_name(root) == "Open");
+  CHECK(has_focus_event(a11y::make_virtual_id(popup->a11y_id(), 0)));
+  sink.batches.clear();
+  Rect nope_row = popup->row_rect(1);
+  root.dispatch_mouse(mouse(MouseKind::Move, popup->bounds().x + 10,
+                            popup->bounds().y + nope_row.y + 4));
+  pump();
+  CHECK(focused_menu_item_name(root).empty());
+  a11y::set_change_sink(nullptr);
+}
+
 void test_split_view() {
   RootView root;
   root.set_size({400, 200});
@@ -7085,6 +8664,90 @@ void test_tabs() {
   CHECK(canvas.texts.size() == 3);
 }
 
+void test_compact_metric_overrides() {
+  RootView root;
+  root.set_size({400, 300});
+
+  // TextField: default 10 px inset; custom inset moves paint, caret, click
+  // hit-testing and selection origin together.
+  auto* field = root.add_child(std::make_unique<TextField>());
+  field->set_bounds({10, 20, 160, 30});
+  field->set_text("abcd");
+  CHECK(field->padding() == 10.0f);
+  const FontSpec font{13};
+  const float ab_width = measure_ui_text("ab", font);
+  const float text_width = measure_ui_text("abcd", font);
+  CHECK(std::fabs(field->ime_caret_rect().x -
+                  (10.0f + 10.0f + text_width)) < 0.01f);
+
+  field->set_padding(4.0f);
+  CHECK(field->padding() == 4.0f);
+  CHECK(std::fabs(field->ime_caret_rect().x -
+                  (10.0f + 4.0f + text_width)) < 0.01f);
+  field->on_mouse(
+      mouse(MouseKind::Down, 4.0f + ab_width + 0.01f, 10.0f,
+            MouseButton::Left));
+  CHECK(field->caret() == 2);
+
+  root.set_focus(field);
+  field->select_all();
+  NullCanvas field_canvas;
+  field->on_paint(field_canvas);
+  bool selected_text_x = false;
+  for (size_t i = 0; i < field_canvas.texts.size(); ++i) {
+    if (field_canvas.texts[i] == "abcd") {
+      selected_text_x = true;
+      CHECK(std::fabs(field_canvas.text_positions[i].x - 4.0f) < 0.01f);
+    }
+  }
+  CHECK(selected_text_x);
+  root.set_focus(nullptr);
+
+  // ScrollView: default strip 14 px; custom width reserves content width and
+  // moves track/thumb geometry there.
+  auto* sv = root.add_child(std::make_unique<ScrollView>());
+  sv->set_bounds({0, 60, 200, 100});
+  sv->set_contents(std::make_unique<TallView>(500));
+  CHECK(sv->scrollbar_width() == 14.0f);
+  CHECK(sv->contents()->size().w == 186.0f);
+  const Rect default_track = sv->scrollbar_track_rect();
+  CHECK(default_track.x == 186.0f && default_track.w == 14.0f);
+
+  sv->set_scrollbar_width(24.0f);
+  CHECK(sv->scrollbar_width() == 24.0f);
+  CHECK(sv->contents()->size().w == 176.0f);
+  const Rect custom_track = sv->scrollbar_track_rect();
+  CHECK(custom_track.x == 176.0f && custom_track.w == 24.0f);
+  const Rect custom_thumb = sv->scrollbar_thumb_rect();
+  CHECK(custom_thumb.x == custom_track.x && custom_thumb.w == 24.0f);
+  CHECK(custom_thumb.h == 24.0f);
+
+  // Tabs: default page 12 px inset / 9 px top offset; custom metrics relayout
+  // the page inside the unchanged panel.
+  auto* tabs = root.add_child(std::make_unique<Tabs>());
+  tabs->set_bounds({220, 10, 160, 220});
+  auto page = std::make_unique<ProbeView>();
+  ProbeView* page_ptr = page.get();
+  tabs->add_tab("One", std::move(page));
+  tabs->layout();
+  CHECK(tabs->page_inset() == 12.0f);
+  CHECK(tabs->page_top_offset() == 9.0f);
+  const Rect panel = tabs->panel_rect();
+  CHECK(page_ptr->bounds().x == 12.0f);
+  CHECK(page_ptr->bounds().y == panel.y + 9.0f);
+  CHECK(page_ptr->bounds().w == 160.0f - 24.0f);
+  CHECK(page_ptr->bounds().h == 220.0f - (panel.y + 9.0f) - 12.0f);
+
+  tabs->set_page_inset(4.0f);
+  tabs->set_page_top_offset(2.0f);
+  CHECK(tabs->page_inset() == 4.0f);
+  CHECK(tabs->page_top_offset() == 2.0f);
+  CHECK(page_ptr->bounds().x == 4.0f);
+  CHECK(page_ptr->bounds().y == panel.y + 2.0f);
+  CHECK(page_ptr->bounds().w == 160.0f - 8.0f);
+  CHECK(page_ptr->bounds().h == 220.0f - (panel.y + 2.0f) - 4.0f);
+}
+
 void test_progress_slider_groupbox() {
   auto progress = std::make_unique<ProgressBar>(0.25f);
   CHECK(progress->value() == 0.25f);
@@ -7603,6 +9266,2458 @@ void test_loop_core_zero_period_repeat() {
   CHECK(loop.next_timer_delay(t0 + 1h).has_value());
 }
 
+// --- ToolbarButton ----------------------------------------------------------
+
+void test_toolbar_button_paint_and_label() {
+  Theme::Scope theme(classic_modern_theme());
+  const ThemeColors& tc = Theme::colors();
+
+  RootView root;
+  root.set_size({320, 160});
+  int draws = 0;
+  Rect drawn_rect{};
+  Color drawn_color{};
+  auto* connect = root.add_child(std::make_unique<ToolbarButton>(
+      ToolbarButton::IconDraw([&](Canvas& canvas, const Rect& bounds,
+                                  Color color) {
+        ++draws;
+        drawn_rect = bounds;
+        drawn_color = color;
+        canvas.fill_rect(bounds, color);
+      }),
+      "Connect"));
+  connect->set_bounds({10, 10, 120, 28});
+  CHECK(connect->label() == "Connect");
+  CHECK(connect->accessible_name().empty());
+  CHECK(connect->a11y_exposed());
+  CHECK(connect->a11y_role() == a11y::Role::Button);
+  CHECK(connect->a11y_name() == "Connect");
+  CHECK(connect->label_placement() ==
+        ToolbarButton::LabelPlacement::Beside);
+  CHECK(connect->enabled());
+  CHECK(!connect->checkable());
+  CHECK(!connect->checked());
+  CHECK(!connect->emphasized());
+  CHECK(!connect->a11y_checkable());
+  CHECK(!connect->a11y_checked());
+  CHECK(connect->a11y_value().empty());
+
+  root.layout();
+  NullCanvas canvas;
+  root.dispatch_paint(canvas);
+  CHECK(draws == 1);
+  CHECK(canvas.texts.size() == 1 && canvas.texts[0] == "Connect");
+  CHECK(canvas.text_colors.size() == 1 && canvas.text_colors[0] == tc.text);
+  CHECK(drawn_color == tc.text);
+  CHECK(drawn_rect.w == 16 && drawn_rect.h == 16);
+  CHECK(drawn_rect.x >= 0 && drawn_rect.right() <= 120);
+  CHECK(drawn_rect.y == 6);  // (28 - 16) / 2
+  CHECK(canvas.text_positions.size() == 1);
+  CHECK(canvas.text_positions[0].x == drawn_rect.right() + 5);
+  CHECK(std::fabs(canvas.text_positions[0].y - (14 + 12 * 0.35f)) < 0.01f);
+  CHECK(canvas.rounded_rects > 0);
+
+  // Explicit accessible name overrides the label; clearing it restores the
+  // label fallback. Changing the label while overridden leaves the name.
+  connect->set_accessible_name("Connect to server");
+  CHECK(connect->accessible_name() == "Connect to server");
+  CHECK(connect->a11y_name() == "Connect to server");
+  connect->set_label("Retry");
+  CHECK(connect->a11y_name() == "Connect to server");
+  connect->set_accessible_name("");
+  CHECK(connect->a11y_name() == "Retry");
+  connect->set_accessible_name("Connect");
+  connect->set_label("Connect");
+  CHECK(connect->a11y_name() == "Connect");
+
+  // Label below the icon.
+  Rect below_icon{};
+  auto* below = root.add_child(std::make_unique<ToolbarButton>(
+      ToolbarButton::IconDraw([&](Canvas& canvas, const Rect& bounds,
+                                  Color color) {
+        below_icon = bounds;
+        canvas.fill_rect(bounds, color);
+      }),
+      "Read-only"));
+  below->set_label_placement(ToolbarButton::LabelPlacement::Below);
+  CHECK(below->label_placement() == ToolbarButton::LabelPlacement::Below);
+  below->set_bounds({150, 10, 120, 60});
+  NullCanvas below_canvas;
+  below->paint_tree(below_canvas);
+  CHECK(below_canvas.texts.size() == 1 &&
+        below_canvas.texts[0] == "Read-only");
+  const float line_h = below_canvas.line_height(FontSpec{12});
+  const float text_w = below_canvas.measure_text("Read-only", FontSpec{12});
+  const float y0 = (60 - (16 + 5 + line_h)) / 2;
+  CHECK(below_icon.w == 16 && below_icon.h == 16);
+  CHECK(std::fabs(below_icon.x - (120 - 16) / 2) < 0.01f);
+  CHECK(std::fabs(below_icon.y - y0) < 0.01f);
+  CHECK(std::fabs(below_canvas.text_positions[0].x -
+                  (120 - text_w) / 2) < 0.01f);
+  CHECK(below_canvas.text_positions[0].y > below_icon.y + below_icon.h);
+
+  // Built-in glyph icon.
+  auto* glyph = root.add_child(
+      std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Add"));
+  glyph->set_bounds({10, 80, 80, 28});
+  NullCanvas glyph_canvas;
+  glyph->paint_tree(glyph_canvas);
+  CHECK(glyph_canvas.texts.size() == 1 && glyph_canvas.texts[0] == "Add");
+  CHECK(glyph_canvas.strokes > 0);
+  CHECK(has_color(glyph_canvas.line_colors, tc.text));
+  CHECK(glyph_canvas.images == 0);
+
+  // Image icon; clearing the label keeps the image and uses the explicit
+  // accessible name.
+  const uint8_t pixels[] = {
+      255, 0,   0,   255, 10,  20,  30,  255,
+      40,  50,  60,  255, 255, 255, 255, 255,
+  };
+  auto image = Image::from_rgba(pixels, 2, 2);
+  CHECK(image != nullptr);
+  if (image) {
+    auto* image_btn = root.add_child(
+        std::make_unique<ToolbarButton>(image, "Photo"));
+    image_btn->set_bounds({10, 110, 100, 28});
+    NullCanvas image_canvas;
+    image_btn->paint_tree(image_canvas);
+    CHECK(image_canvas.images == 1);
+    CHECK(image_canvas.texts.size() == 1 &&
+          image_canvas.texts[0] == "Photo");
+    CHECK(image_canvas.last_image_dest.w == 16 &&
+          image_canvas.last_image_dest.h == 16);
+    image_btn->set_label("");
+    image_btn->set_accessible_name("Photo preview");
+    NullCanvas icon_only;
+    image_btn->paint_tree(icon_only);
+    CHECK(icon_only.images == 1 && icon_only.texts.empty());
+    CHECK(image_btn->a11y_name() == "Photo preview");
+    CHECK(std::fabs(icon_only.last_image_dest.x - 42) < 0.01f);
+    CHECK(icon_only.last_image_dest.y == 6);
+  }
+
+  // Default-constructed button has no icon until one is set.
+  ToolbarButton plain;
+  plain.set_label("Plain");
+  plain.set_bounds({0, 0, 80, 28});
+  NullCanvas plain_canvas;
+  plain.paint_tree(plain_canvas);
+  CHECK(plain_canvas.texts.size() == 1 &&
+        plain_canvas.texts[0] == "Plain");
+  CHECK(plain_canvas.images == 0);
+  CHECK(!has_color(plain_canvas.line_colors, tc.text));
+  plain.set_icon(ButtonIcon::Close);
+  NullCanvas close_canvas;
+  plain.paint_tree(close_canvas);
+  CHECK(has_color(close_canvas.line_colors, tc.text));
+  if (image) {
+    plain.set_icon(image);
+    NullCanvas plain_image_canvas;
+    plain.paint_tree(plain_image_canvas);
+    CHECK(plain_image_canvas.images == 1);
+  }
+}
+
+void test_toolbar_button_fractional_scale_paint() {
+  Theme::Scope theme(classic_modern_theme());
+  const ThemeColors tc = Theme::colors();
+  const float old_scale = ui_scale();
+  const Color background = Color::rgb(255, 255, 255);
+  auto packed = [](Color c) {
+    return (static_cast<uint32_t>(c.a) << 24) |
+           (static_cast<uint32_t>(c.r) << 16) |
+           (static_cast<uint32_t>(c.g) << 8) | c.b;
+  };
+
+  for (float scale : {1.0f, 1.25f}) {
+    // Custom draw callback plus label, beside and below, at both scales.
+    for (auto placement : {ToolbarButton::LabelPlacement::Beside,
+                           ToolbarButton::LabelPlacement::Below}) {
+      RootView root;
+      root.set_size({200, 80});
+      auto* bg = root.add_child(std::make_unique<SolidFillView>(background));
+      bg->set_bounds({0, 0, 200, 80});
+      Rect icon_bounds{};
+      int draws = 0;
+      auto* button = root.add_child(std::make_unique<ToolbarButton>(
+          ToolbarButton::IconDraw([&](Canvas& canvas, const Rect& bounds,
+                                      Color color) {
+            ++draws;
+            icon_bounds = bounds;
+            canvas.fill_rect(bounds, color);
+          }),
+          "Go"));
+      button->set_label_placement(placement);
+      const Rect button_bounds{20, 16, 160, 48};
+      button->set_bounds(button_bounds);
+
+      const int pw = static_cast<int>(std::lround(200 * scale));
+      const int ph = static_cast<int>(std::lround(80 * scale));
+      Blend2DCanvas canvas;
+      CHECK(canvas.attach(pw, ph, scale));
+      root.invalidate();
+      canvas.begin_frame();
+      root.dispatch_paint(canvas);
+      canvas.end_frame();
+      CHECK(draws == 1);
+      CHECK(icon_bounds.w == 16 && icon_bounds.h == 16);
+      const float cx =
+          button_bounds.x + icon_bounds.x + icon_bounds.w * 0.5f;
+      const float cy =
+          button_bounds.y + icon_bounds.y + icon_bounds.h * 0.5f;
+      const int px = static_cast<int>(std::lround(cx * scale));
+      const int py = static_cast<int>(std::lround(cy * scale));
+      BLImageData data;
+      bl_image_get_data(&canvas.image(), &data);
+      CHECK(bl_pixel(data, px, py) == packed(tc.text));
+      CHECK(bl_pixel(data, 1, 1) == packed(background));
+    }
+
+    // Image icon centered in the button and scaled with the canvas.
+    {
+      RootView root;
+      root.set_size({200, 80});
+      auto* bg = root.add_child(std::make_unique<SolidFillView>(background));
+      bg->set_bounds({0, 0, 200, 80});
+      const uint8_t red[] = {
+          220, 30, 40, 255, 220, 30, 40, 255,
+          220, 30, 40, 255, 220, 30, 40, 255,
+      };
+      auto image = Image::from_rgba(red, 2, 2);
+      CHECK(image != nullptr);
+      if (image) {
+        auto* button = root.add_child(
+            std::make_unique<ToolbarButton>(image, ""));
+        button->set_accessible_name("Red icon");
+        button->set_bounds({20, 16, 48, 32});
+        const int pw = static_cast<int>(std::lround(200 * scale));
+        const int ph = static_cast<int>(std::lround(80 * scale));
+        Blend2DCanvas canvas;
+        CHECK(canvas.attach(pw, ph, scale));
+        root.invalidate();
+        canvas.begin_frame();
+        root.dispatch_paint(canvas);
+        canvas.end_frame();
+        BLImageData data;
+        bl_image_get_data(&canvas.image(), &data);
+        const int px = static_cast<int>(std::lround(44 * scale));
+        const int py = static_cast<int>(std::lround(32 * scale));
+        const Color red = Color::rgb(220, 30, 40);
+        CHECK(bl_pixel(data, px, py) == packed(red));
+        button->set_enabled(false);
+        root.invalidate();
+        canvas.begin_frame();
+        root.dispatch_paint(canvas);
+        canvas.end_frame();
+        bl_image_get_data(&canvas.image(), &data);
+        const uint32_t dim = bl_pixel(data, px, py);
+        CHECK(dim != packed(red));
+        const int dim_r = static_cast<int>((dim >> 16) & 0xFF);
+        const int dim_g = static_cast<int>((dim >> 8) & 0xFF);
+        const int dim_b = static_cast<int>(dim & 0xFF);
+        CHECK(dim_g > 30 && dim_b > 40);
+        CHECK(std::max({dim_r, dim_g, dim_b}) -
+                  std::min({dim_r, dim_g, dim_b}) <
+              std::max({220, 30, 40}) - std::min({220, 30, 40}));
+      }
+    }
+
+    // A narrow button anchors the icon and label start inside its bounds.
+    for (auto placement : {ToolbarButton::LabelPlacement::Beside,
+                           ToolbarButton::LabelPlacement::Below}) {
+      RootView root;
+      root.set_size({120, 80});
+      auto* bg = root.add_child(std::make_unique<SolidFillView>(background));
+      bg->set_bounds({0, 0, 120, 80});
+      Rect icon_bounds{};
+      auto* button = root.add_child(std::make_unique<ToolbarButton>(
+          ToolbarButton::IconDraw([&](Canvas& canvas, const Rect& bounds,
+                                      Color color) {
+            icon_bounds = bounds;
+            canvas.fill_rect(bounds, color);
+          }),
+          "Server monitoring"));
+      button->set_label_placement(placement);
+      const Rect button_bounds{20, 16, 60, 28};
+      button->set_bounds(button_bounds);
+      const int pw = static_cast<int>(std::lround(120 * scale));
+      const int ph = static_cast<int>(std::lround(80 * scale));
+      Blend2DCanvas canvas;
+      CHECK(canvas.attach(pw, ph, scale));
+      root.invalidate();
+      canvas.begin_frame();
+      root.dispatch_paint(canvas);
+      canvas.end_frame();
+      CHECK(icon_bounds.w == 16 && icon_bounds.h == 16);
+      CHECK(icon_bounds.x >= 0 &&
+            icon_bounds.x + icon_bounds.w <= button_bounds.w);
+      CHECK(icon_bounds.y >= 0 &&
+            icon_bounds.y + icon_bounds.h <= button_bounds.h);
+      const float cx =
+          button_bounds.x + icon_bounds.x + icon_bounds.w * 0.5f;
+      const float cy =
+          button_bounds.y + icon_bounds.y + icon_bounds.h * 0.5f;
+      const int px = static_cast<int>(std::lround(cx * scale));
+      const int py = static_cast<int>(std::lround(cy * scale));
+      BLImageData data;
+      bl_image_get_data(&canvas.image(), &data);
+      CHECK(bl_pixel(data, px, py) == packed(tc.text));
+    }
+
+    // An icon-only ToolbarButton with a built-in glyph paints the same
+    // pixels as the unchanged IconButton at the same bounds.
+    {
+      auto render = [&](bool toolbar) {
+        RootView root;
+        root.set_size({80, 60});
+        auto* bg = root.add_child(std::make_unique<SolidFillView>(background));
+        bg->set_bounds({0, 0, 80, 60});
+        if (toolbar) {
+          auto* button = root.add_child(
+              std::make_unique<ToolbarButton>(ButtonIcon::Search, ""));
+          button->set_bounds({10, 10, 30, 28});
+        } else {
+          auto* button = root.add_child(
+              std::make_unique<IconButton>(ButtonIcon::Search, "Search"));
+          button->set_bounds({10, 10, 30, 28});
+        }
+        const int pw = static_cast<int>(std::lround(80 * scale));
+        const int ph = static_cast<int>(std::lround(60 * scale));
+        Blend2DCanvas canvas;
+        CHECK(canvas.attach(pw, ph, scale));
+        root.invalidate();
+        canvas.begin_frame();
+        root.dispatch_paint(canvas);
+        canvas.end_frame();
+        BLImageData data;
+        bl_image_get_data(&canvas.image(), &data);
+        std::vector<uint32_t> out;
+        out.reserve(static_cast<size_t>(pw) * static_cast<size_t>(ph));
+        for (int y = 0; y < ph; ++y)
+          for (int x = 0; x < pw; ++x) out.push_back(bl_pixel(data, x, y));
+        return out;
+      };
+      CHECK(render(false) == render(true));
+    }
+  }
+  set_ui_scale(old_scale);
+}
+
+void test_toolbar_button_theme_and_states() {
+  ThemeColors custom = classic_modern_theme();
+  custom.text = Color::rgb(17, 23, 29);
+  custom.text_disabled = Color::rgb(71, 79, 87);
+  custom.button = Color::rgb(201, 203, 205);
+  custom.button_hover = Color::rgb(211, 213, 215);
+  custom.button_down = Color::rgb(221, 223, 225);
+  custom.button_disabled = Color::rgb(231, 233, 235);
+  custom.control_border = Color::rgb(241, 243, 245);
+  custom.bevel_light = Color::rgb(251, 252, 253);
+  custom.bevel_shadow = Color::rgb(101, 103, 105);
+  custom.accent = Color::rgb(111, 113, 115);
+  custom.accent_strong = Color::rgb(121, 123, 125);
+  Theme::Scope theme(custom);
+
+  RootView root;
+  root.set_size({240, 160});
+  Color icon_color{};
+  auto* button = root.add_child(std::make_unique<ToolbarButton>(
+      ToolbarButton::IconDraw([&](Canvas&, const Rect&, Color color) {
+        icon_color = color;
+      }),
+      "Lock"));
+  button->set_bounds({10, 10, 120, 28});
+
+  // Emphasized state paints with the theme accent and reports the default
+  // action in accessibility.
+  button->set_emphasized(true);
+  CHECK(button->emphasized());
+  CHECK(button->a11y_default_action());
+  auto tree = a11y::snapshot(root);
+  CHECK(tree.children.size() == 1);
+  if (tree.children.size() == 1) {
+    CHECK(tree.children[0].role == a11y::Role::Button);
+    CHECK(tree.children[0].name == "Lock");
+    CHECK(tree.children[0].default_action);
+  }
+  NullCanvas emphasized;
+  button->paint_tree(emphasized);
+  CHECK(icon_color == custom.text);
+  CHECK(has_color(emphasized.text_colors, custom.text));
+  CHECK(has_color(emphasized.rounded_colors, custom.accent_strong));
+  bool emphasized_face = false;
+  for (const auto& [top, bottom] : emphasized.gradient_colors) {
+    if (top == mix(colors::kWhite, custom.accent, 0.02f) &&
+        bottom == mix(colors::kWhite, custom.accent, 0.14f))
+      emphasized_face = true;
+  }
+  CHECK(emphasized_face);
+
+  // Disabled state uses the theme disabled colors for the face and content.
+  button->set_emphasized(false);
+  button->set_enabled(false);
+  CHECK(!button->enabled());
+  CHECK(!button->a11y_enabled());
+  NullCanvas disabled;
+  button->paint_tree(disabled);
+  CHECK(icon_color == custom.text_disabled);
+  CHECK(has_color(disabled.text_colors, custom.text_disabled));
+  CHECK(!has_color(disabled.text_colors, custom.text));
+  CHECK(has_color(disabled.rounded_colors, custom.bevel_shadow));
+  bool disabled_face = false;
+  for (const auto& [top, bottom] : disabled.gradient_colors) {
+    if (top == mix(custom.button_disabled, custom.bevel_light, 0.35f) &&
+        bottom == custom.button_disabled)
+      disabled_face = true;
+  }
+  CHECK(disabled_face);
+
+  // Focus outline comes from the shared button style in the theme text color.
+  button->set_enabled(true);
+  root.set_focus(button);
+  NullCanvas focused;
+  button->paint_tree(focused);
+  CHECK(has_color(focused.fill_colors, custom.text));
+  CHECK(icon_color == custom.text);
+
+  // Checked state paints active using the theme button_down colors.
+  button->set_checkable(true);
+  button->set_checked(true);
+  root.set_focus(nullptr);
+  NullCanvas active;
+  button->paint_tree(active);
+  CHECK(button->checked());
+  CHECK(!button->a11y_default_action());
+  CHECK(has_color(active.rounded_colors,
+                  mix(custom.control_border, custom.text, 0.18f)));
+  bool active_face = false;
+  for (const auto& [top, bottom] : active.gradient_colors) {
+    if (bottom == custom.button_down) active_face = true;
+  }
+  CHECK(active_face);
+
+  // Hover and pressed faces follow the existing theme button colors.
+  button->set_checked(false);
+  root.dispatch_mouse(mouse(MouseKind::Move, 20, 20));
+  NullCanvas hovered;
+  button->paint_tree(hovered);
+  bool hover_face = false;
+  for (const auto& [top, bottom] : hovered.gradient_colors) {
+    if (top == mix(custom.button_hover, custom.bevel_light, 0.42f) &&
+        bottom == custom.button_hover)
+      hover_face = true;
+  }
+  CHECK(hover_face);
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 20, MouseButton::Left));
+  NullCanvas pressed;
+  button->paint_tree(pressed);
+  bool pressed_face = false;
+  for (const auto& [top, bottom] : pressed.gradient_colors) {
+    if (top == mix(custom.button_down, custom.bevel_light, 0.10f) &&
+        bottom == custom.button_down)
+      pressed_face = true;
+  }
+  CHECK(pressed_face);
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 20, MouseButton::Left));
+}
+
+void test_toolbar_button_mouse_focus_keyboard() {
+  RootView root;
+  root.set_size({400, 200});
+  auto* field = root.add_child(std::make_unique<TextField>());
+  field->set_bounds({10, 10, 200, 30});
+  auto* button = root.add_child(
+      std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Run"));
+  button->set_bounds({10, 50, 100, 28});
+  int clicks = 0;
+  button->set_on_click([&] { ++clicks; });
+
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 60, MouseButton::Left));
+  CHECK(clicks == 0);
+  root.dispatch_mouse(mouse(MouseKind::Move, 20, 60));
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 60, MouseButton::Left));
+  CHECK(clicks == 1);
+
+  // Drag off and release outside: no click.
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 60, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Move, 380, 180));
+  root.dispatch_mouse(mouse(MouseKind::Up, 380, 180, MouseButton::Left));
+  CHECK(clicks == 1);
+
+  // Non-left button ignored.
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 60, MouseButton::Right));
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 60, MouseButton::Right));
+  CHECK(clicks == 1);
+
+  // Standard button focus: Tab reaches it; mouse press clears focus instead
+  // of focusing the button.
+  root.dispatch_key(key_down(kKeyTab));
+  CHECK(root.focused() == field);
+  root.dispatch_key(key_down(kKeyTab));
+  CHECK(root.focused() == button);
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 60, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 60, MouseButton::Left));
+  CHECK(clicks == 2);
+  CHECK(root.focused() == nullptr);
+
+  // Enter activates on key-down once.
+  root.set_focus(button);
+  root.dispatch_key(key_down(kKeyEnter));
+  CHECK(clicks == 3);
+  root.dispatch_key(key_up(kKeyEnter));
+  CHECK(clicks == 3);
+
+  // Space activates on Char ' ', not on Down; Down + Char + Up is one click.
+  root.dispatch_key(key_down(kKeySpace));
+  CHECK(clicks == 3);
+  root.dispatch_key(char_key(' '));
+  CHECK(clicks == 4);
+  root.dispatch_key(key_up(kKeySpace));
+  CHECK(clicks == 4);
+  press_key(root, kKeySpace, ' ');
+  CHECK(clicks == 5);
+
+  // A handler that moves focus must not let the Space Char leak into the
+  // newly focused text widget.
+  int moved = 0;
+  button->set_on_click([&] {
+    ++clicks;
+    ++moved;
+    root.set_focus(field);
+  });
+  root.set_focus(button);
+  press_key(root, kKeySpace, ' ');
+  CHECK(clicks == 6 && moved == 1);
+  CHECK(root.focused() == field);
+  CHECK(field->text().empty());
+
+  // Same check with a TextArea.
+  {
+    RootView area_root;
+    area_root.set_size({400, 200});
+    auto* area = area_root.add_child(std::make_unique<TextArea>());
+    area->set_bounds({10, 10, 200, 60});
+    area->set_text("hello");
+    auto* area_button = area_root.add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Search, "Pick"));
+    area_button->set_bounds({10, 100, 100, 28});
+    int count = 0;
+    area_button->set_on_click([&] {
+      ++count;
+      area_root.set_focus(area);
+    });
+    area_root.set_focus(area_button);
+    press_key(area_root, kKeySpace, ' ');
+    CHECK(count == 1);
+    CHECK(area_root.focused() == area);
+    CHECK(area->text() == "hello");
+  }
+
+  // Disabled button ignores keyboard and mouse and is skipped by Tab.
+  root.set_focus(button);
+  button->set_enabled(false);
+  CHECK(!button->enabled());
+  root.dispatch_key(key_down(kKeyEnter));
+  press_key(root, kKeySpace, ' ');
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 60, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 60, MouseButton::Left));
+  CHECK(clicks == 6 && moved == 1);
+  root.set_focus(field);
+  root.dispatch_key(key_down(kKeyTab));
+  CHECK(root.focused() == field);
+}
+
+void test_toolbar_button_space_arming() {
+  RootView root;
+  root.set_size({300, 160});
+  auto* button = root.add_child(
+      std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Act"));
+  button->set_bounds({10, 10, 100, 28});
+  int clicks = 0;
+  button->set_on_click([&] { ++clicks; });
+  root.set_focus(button);
+
+  // Char ' ' without this button's Space Down does nothing.
+  root.dispatch_key(char_key(' '));
+  CHECK(clicks == 0);
+
+  // Down, Char, Up activates once; a second Char needs a new Down.
+  root.dispatch_key(key_down(kKeySpace));
+  CHECK(clicks == 0);
+  root.dispatch_key(char_key(' '));
+  CHECK(clicks == 1);
+  root.dispatch_key(char_key(' '));
+  CHECK(clicks == 1);
+  root.dispatch_key(key_up(kKeySpace));
+  CHECK(clicks == 1);
+
+  // Up forgets a pending Space Down.
+  root.dispatch_key(key_down(kKeySpace));
+  root.dispatch_key(key_up(kKeySpace));
+  root.dispatch_key(char_key(' '));
+  CHECK(clicks == 1);
+
+  // Any Char forgets a pending Space Down.
+  root.dispatch_key(key_down(kKeySpace));
+  root.dispatch_key(char_key('a'));
+  root.dispatch_key(char_key(' '));
+  CHECK(clicks == 1);
+  root.dispatch_key(key_up(kKeySpace));
+
+  // Loss of focus forgets a pending Space Down.
+  root.dispatch_key(key_down(kKeySpace));
+  root.set_focus(nullptr);
+  root.set_focus(button);
+  root.dispatch_key(char_key(' '));
+  CHECK(clicks == 1);
+  root.dispatch_key(key_up(kKeySpace));
+
+  // Disabling forgets a pending Space Down.
+  root.dispatch_key(key_down(kKeySpace));
+  button->set_enabled(false);
+  button->set_enabled(true);
+  root.set_focus(button);
+  CHECK(root.focused() == button);
+  root.dispatch_key(char_key(' '));
+  CHECK(clicks == 1);
+  root.dispatch_key(key_up(kKeySpace));
+  press_key(root, kKeySpace, ' ');
+  CHECK(clicks == 2);
+
+  // A real dialog answered with Space must not reopen from the toolbar
+  // button that opened it.
+  {
+    RootView dialog_root;
+    dialog_root.set_size({400, 300});
+    auto* open = dialog_root.add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Open"));
+    open->set_bounds({10, 10, 100, 28});
+    int opened = 0;
+    int results = 0;
+    bool last_result = false;
+    open->set_on_click([&] {
+      ++opened;
+      show_confirm(dialog_root, "Confirm", "Proceed?",
+                   {.on_result = [&](bool ok) {
+                     ++results;
+                     last_result = ok;
+                   }});
+    });
+    dialog_root.set_focus(open);
+    press_key(dialog_root, kKeySpace, ' ');
+    CHECK(opened == 1);
+    CHECK(results == 0);
+    CHECK(dialog_root.focus_trap() != nullptr);
+    press_key(dialog_root, kKeySpace, ' ');
+    CHECK(opened == 1);
+    CHECK(results == 1 && last_result);
+    CHECK(dialog_root.focus_trap() == nullptr);
+    CHECK(dialog_root.focused() == open);
+  }
+
+  // A regular button that focuses the toolbar button with Space must not
+  // let the trailing Char activate the toolbar button.
+  {
+    RootView focus_root;
+    focus_root.set_size({300, 160});
+    auto* focuser = focus_root.add_child(std::make_unique<Button>("Focus"));
+    focuser->set_bounds({10, 10, 80, 28});
+    auto* target = focus_root.add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Run"));
+    target->set_bounds({10, 60, 100, 28});
+    int focuser_clicks = 0;
+    int target_clicks = 0;
+    focuser->set_on_click([&] {
+      ++focuser_clicks;
+      focus_root.set_focus(target);
+    });
+    target->set_on_click([&] { ++target_clicks; });
+    focus_root.set_focus(focuser);
+    press_key(focus_root, kKeySpace, ' ');
+    CHECK(focuser_clicks == 1);
+    CHECK(target_clicks == 0);
+    CHECK(focus_root.focused() == target);
+  }
+}
+
+void test_toolbar_button_narrow_layout() {
+  RootView root;
+  root.set_size({160, 100});
+  Rect icon{};
+  auto* beside = root.add_child(std::make_unique<ToolbarButton>(
+      ToolbarButton::IconDraw(
+          [&](Canvas&, const Rect& bounds, Color) { icon = bounds; }),
+      "Server monitoring"));
+  beside->set_bounds({10, 10, 60, 28});
+  NullCanvas canvas;
+  beside->paint_tree(canvas);
+  CHECK(icon.w == 16 && icon.h == 16);
+  CHECK(icon.x > 0 && icon.x <= 8);
+  CHECK(icon.right() <= 60);
+  CHECK(canvas.texts.size() == 1 && canvas.texts[0] == "Server monitoring");
+  CHECK(canvas.text_positions.size() == 1);
+  CHECK(canvas.text_positions[0].x > icon.right());
+  CHECK(canvas.text_positions[0].x < 60);
+
+  Rect below_icon{};
+  auto* below = root.add_child(std::make_unique<ToolbarButton>(
+      ToolbarButton::IconDraw(
+          [&](Canvas&, const Rect& bounds, Color) { below_icon = bounds; }),
+      "Server monitoring"));
+  below->set_label_placement(ToolbarButton::LabelPlacement::Below);
+  below->set_bounds({90, 10, 60, 24});
+  NullCanvas below_canvas;
+  below->paint_tree(below_canvas);
+  CHECK(below_icon.w == 16 && below_icon.h == 16);
+  CHECK(below_icon.x >= 0 && below_icon.right() <= 60);
+  CHECK(below_icon.y > 0 && below_icon.y <= 8);
+  CHECK(below_icon.bottom() <= 24);
+  CHECK(below_canvas.texts.size() == 1 &&
+        below_canvas.texts[0] == "Server monitoring");
+  CHECK(below_canvas.text_positions.size() == 1);
+  CHECK(below_canvas.text_positions[0].y > below_icon.bottom());
+
+  auto* plain = root.add_child(std::make_unique<ToolbarButton>());
+  plain->set_label("Server monitoring");
+  plain->set_bounds({10, 60, 60, 28});
+  NullCanvas plain_canvas;
+  plain->paint_tree(plain_canvas);
+  CHECK(plain_canvas.text_positions.size() == 1);
+  CHECK(plain_canvas.text_positions[0].x > 0);
+  CHECK(plain_canvas.text_positions[0].x < 60);
+}
+
+void test_toolbar_button_disabled_image() {
+  ThemeColors custom = classic_modern_theme();
+  custom.button_disabled = Color::rgb(231, 233, 235);
+  Theme::Scope theme(custom);
+
+  RootView root;
+  root.set_size({160, 80});
+  const uint8_t red[] = {
+      220, 30, 40, 255, 220, 30, 40, 255,
+      220, 30, 40, 255, 220, 30, 40, 255,
+  };
+  auto image = Image::from_rgba(red, 2, 2);
+  CHECK(image != nullptr);
+  if (!image) return;
+  auto* button = root.add_child(std::make_unique<ToolbarButton>(image, ""));
+  button->set_accessible_name("Red icon");
+  button->set_bounds({10, 10, 80, 32});
+
+  NullCanvas enabled;
+  button->paint_tree(enabled);
+  CHECK(enabled.images == 1);
+  bool enabled_wash = false;
+  for (const Color& c : enabled.fill_colors) {
+    if (c.r == custom.button_disabled.r &&
+        c.g == custom.button_disabled.g &&
+        c.b == custom.button_disabled.b && c.a < 255)
+      enabled_wash = true;
+  }
+  CHECK(!enabled_wash);
+
+  button->set_enabled(false);
+  NullCanvas disabled;
+  button->paint_tree(disabled);
+  CHECK(disabled.images == 1);
+  bool disabled_wash = false;
+  for (size_t i = 0; i < disabled.fill_colors.size(); ++i) {
+    const Color& c = disabled.fill_colors[i];
+    if (c.r == custom.button_disabled.r &&
+        c.g == custom.button_disabled.g &&
+        c.b == custom.button_disabled.b && c.a > 0 && c.a < 255 &&
+        i < disabled.fill_bounds.size()) {
+      const Rect& r = disabled.fill_bounds[i];
+      if (r.x == 32 && r.y == 8 && r.w == 16 && r.h == 16)
+        disabled_wash = true;
+    }
+  }
+  CHECK(disabled_wash);
+}
+
+void test_toolbar_button_lifetimes() {
+  // A click handler may delete its own button.
+  {
+    RootView root;
+    root.set_size({200, 100});
+    auto* button =
+        root.add_child(std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Bye"));
+    button->set_bounds({10, 10, 100, 28});
+    std::string seen;
+    button->set_on_click([&root, &seen, button, tag = std::string(64, 'x')] {
+      root.remove_child(button);
+      seen = tag;
+    });
+    root.dispatch_mouse(mouse(MouseKind::Down, 20, 20, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Up, 20, 20, MouseButton::Left));
+    CHECK(seen == std::string(64, 'x'));
+    CHECK(root.children().empty());
+  }
+
+  // Delete on Enter and on Space Char; the remaining events must be safe.
+  {
+    RootView root;
+    root.set_size({200, 100});
+    auto* enter_button = root.add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Enter"));
+    enter_button->set_bounds({10, 10, 100, 28});
+    int enters = 0;
+    enter_button->set_on_click([&] {
+      ++enters;
+      root.remove_child(enter_button);
+    });
+    root.set_focus(enter_button);
+    root.dispatch_key(key_down(kKeyEnter));
+    root.dispatch_key(key_up(kKeyEnter));
+    CHECK(enters == 1);
+    CHECK(root.children().empty());
+    CHECK(root.focused() == nullptr);
+
+    auto* space_button = root.add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Search, "Space"));
+    space_button->set_bounds({10, 10, 100, 28});
+    int spaces = 0;
+    space_button->set_on_click([&] {
+      ++spaces;
+      root.remove_child(space_button);
+    });
+    root.set_focus(space_button);
+    root.dispatch_key(key_down(kKeySpace));
+    CHECK(spaces == 0);
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(spaces == 1);
+    CHECK(root.children().empty());
+  }
+
+  // A handler may delete the window from Enter or Space.
+  {
+    auto root = std::make_unique<RootView>();
+    root->set_size({200, 100});
+    auto* button = root->add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Close"));
+    button->set_bounds({10, 10, 100, 28});
+    int clicks = 0;
+    button->set_on_click([&] {
+      ++clicks;
+      root.reset();
+    });
+    root->set_focus(button);
+    CHECK(root->dispatch_key(key_down(kKeyEnter)));
+    CHECK(clicks == 1);
+    CHECK(root == nullptr);
+  }
+  {
+    auto root = std::make_unique<RootView>();
+    root->set_size({200, 100});
+    auto* button = root->add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Search, "Close"));
+    button->set_bounds({10, 10, 100, 28});
+    int clicks = 0;
+    button->set_on_click([&] {
+      ++clicks;
+      root.reset();
+    });
+    root->set_focus(button);
+    CHECK(root->dispatch_key(key_down(kKeySpace)));
+    CHECK(clicks == 0);
+    CHECK(root->dispatch_key(char_key(' ')));
+    CHECK(clicks == 1);
+    CHECK(root == nullptr);
+  }
+}
+
+void test_toolbar_button_checkable_a11y() {
+  class MockSink final : public a11y::ChangeSink {
+   public:
+    std::vector<std::vector<a11y::ChangeEvent>> batches;
+    void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+      batches.push_back(events);
+    }
+  };
+
+  RootView root;
+  root.set_size({300, 200});
+  auto* button = root.add_child(
+      std::make_unique<ToolbarButton>(ButtonIcon::Search, "Read-only"));
+  button->set_bounds({10, 10, 140, 28});
+  int clicks = 0;
+  int seen_count = 0;
+  bool seen_checked = false;
+  button->set_on_click([&] {
+    ++clicks;
+    ++seen_count;
+    seen_checked = button->checked();
+  });
+
+  CHECK(!button->checkable());
+  CHECK(!button->checked());
+  CHECK(!button->a11y_checkable());
+  CHECK(!button->a11y_checked());
+  CHECK(button->a11y_value().empty());
+  CHECK(a11y::has_action(button->a11y_actions(), a11y::Action::Press));
+  CHECK(!a11y::has_action(button->a11y_actions(), a11y::Action::Toggle));
+  button->click();
+  CHECK(clicks == 1 && !button->checked());
+  button->set_checked(true);
+  CHECK(!button->checked());
+
+  MockSink sink;
+  a11y::set_change_sink(&sink);
+  auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+
+  button->set_checkable(true);
+  pump();
+  sink.batches.clear();
+  CHECK(button->checkable());
+  CHECK(!button->checked());
+  CHECK(button->a11y_checkable());
+  CHECK(!button->a11y_checked());
+  CHECK(button->a11y_value() == "unchecked");
+  CHECK(a11y::has_action(button->a11y_actions(), a11y::Action::Press));
+  CHECK(a11y::has_action(button->a11y_actions(), a11y::Action::Toggle));
+
+  // Programmatic set_checked updates state and notifies without on_click.
+  button->set_checked(true);
+  pump();
+  CHECK(button->checked() && button->a11y_checked());
+  CHECK(button->a11y_value() == "checked");
+  CHECK(clicks == 1);
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == button->a11y_id());
+    CHECK(e.changes == (a11y::Change::Checked | a11y::Change::Value));
+  }
+  sink.batches.clear();
+
+  // Programmatic set_checked does not run the handler.
+  button->set_checked(false);
+  pump();
+  CHECK(!button->checked() && clicks == 1);
+  sink.batches.clear();
+  button->set_checked(true);
+  pump();
+  CHECK(button->checked() && clicks == 1);
+  sink.batches.clear();
+
+  // click flips before the handler runs, once.
+  button->click();
+  pump();
+  CHECK(!button->checked() && clicks == 2 && seen_count == 2 &&
+        !seen_checked);
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == button->a11y_id());
+    CHECK(e.changes == (a11y::Change::Checked | a11y::Change::Value));
+  }
+  sink.batches.clear();
+
+  // Mouse click flips once on release inside.
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 20, MouseButton::Left));
+  CHECK(!button->checked() && clicks == 2);
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 20, MouseButton::Left));
+  CHECK(button->checked() && clicks == 3 && seen_checked);
+  pump();
+  sink.batches.clear();
+
+  // Keyboard Enter and Space flip once each and run the handler once.
+  root.set_focus(button);
+  press_key(root, kKeyEnter);
+  CHECK(!button->checked() && clicks == 4 && !seen_checked);
+  pump();
+  sink.batches.clear();
+  press_key(root, kKeySpace, ' ');
+  CHECK(button->checked() && clicks == 5 && seen_checked);
+  pump();
+  sink.batches.clear();
+
+  a11y::Node tree = a11y::snapshot(root);
+  CHECK(tree.children.size() == 1);
+  if (tree.children.size() == 1) {
+    const a11y::Node& node = tree.children[0];
+    CHECK(node.role == a11y::Role::Button);
+    CHECK(node.name == "Read-only");
+    CHECK(node.checkable && node.checked);
+    CHECK(node.value == "checked");
+    CHECK(a11y::has_action(node.actions, a11y::Action::Press));
+    CHECK(a11y::has_action(node.actions, a11y::Action::Toggle));
+  }
+
+  const uint64_t id = button->a11y_id();
+  CHECK(a11y::perform(root, id, a11y::Action::Press, {}, 0.0));
+  CHECK(!button->checked() && clicks == 6 && !seen_checked);
+  CHECK(a11y::perform(root, id, a11y::Action::Toggle, {}, 0.0));
+  CHECK(button->checked() && clicks == 7 && seen_checked);
+  pump();
+  sink.batches.clear();
+
+  // Name notifications follow the effective accessible name.
+  button->set_accessible_name("Read only mode");
+  pump();
+  CHECK(button->a11y_name() == "Read only mode");
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == id);
+    CHECK(e.changes == a11y::Change::Name);
+  }
+  sink.batches.clear();
+  button->set_label("Locked");
+  pump();
+  CHECK(button->a11y_name() == "Read only mode");
+  CHECK(sink.batches.empty());
+  button->set_accessible_name("");
+  pump();
+  CHECK(button->a11y_name() == "Locked");
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == id);
+    CHECK(e.changes == a11y::Change::Name);
+  }
+  sink.batches.clear();
+
+  // Enabled changes notify, and disabled actions/keys do nothing.
+  button->set_enabled(false);
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (!sink.batches.empty() && sink.batches[0].size() == 1) {
+    const a11y::ChangeEvent& e = sink.batches[0][0];
+    CHECK(e.node_id == id);
+    CHECK(e.changes == a11y::Change::Enabled);
+  }
+  sink.batches.clear();
+  CHECK(!a11y::perform(root, id, a11y::Action::Press, {}, 0.0));
+  CHECK(!a11y::perform(root, id, a11y::Action::Toggle, {}, 0.0));
+  button->click();
+  press_key(root, kKeyEnter);
+  press_key(root, kKeySpace, ' ');
+  CHECK(button->checked() && clicks == 7);
+  pump();
+  sink.batches.clear();
+
+  // Turning checkable off clears checked and removes the Toggle action.
+  button->set_enabled(true);
+  button->set_checkable(false);
+  pump();
+  CHECK(!button->checkable() && !button->checked());
+  CHECK(!button->a11y_checkable() && !button->a11y_checked());
+  CHECK(button->a11y_value().empty());
+  CHECK(!a11y::has_action(button->a11y_actions(), a11y::Action::Toggle));
+  CHECK(clicks == 7);
+  a11y::set_change_sink(nullptr);
+}
+
+// --- TabStrip ---------------------------------------------------------------
+
+bool ends_with_ellipsis(const std::string& text) {
+  constexpr std::string_view kEllipsis = "\xE2\x80\xA6";
+  return text.size() >= kEllipsis.size() &&
+         text.compare(text.size() - kEllipsis.size(), kEllipsis.size(),
+                      kEllipsis) == 0;
+}
+
+const a11y::Node* find_a11y_node(const a11y::Node& node, a11y::Role role,
+                                 std::string_view name) {
+  if (node.role == role && node.name == name) return &node;
+  for (const auto& child : node.children) {
+    if (const a11y::Node* found = find_a11y_node(child, role, name))
+      return found;
+  }
+  return nullptr;
+}
+
+int count_a11y_role(const a11y::Node& node, a11y::Role role) {
+  int count = node.role == role ? 1 : 0;
+  for (const auto& child : node.children)
+    count += count_a11y_role(child, role);
+  return count;
+}
+
+void test_tab_strip_mouse_callbacks() {
+  RootView root;
+  root.set_size({520, 160});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({20, 30, 460, 30});
+  strip->set_items({"Alpha", "Beta", "Gamma"});
+  strip->set_on_close([](int) {});
+  CHECK(strip->item_count() == 3);
+  CHECK(strip->selected() == 0);
+  CHECK(strip->title(0) == "Alpha");
+  CHECK(strip->title(1) == "Beta");
+  CHECK(strip->title(2) == "Gamma");
+  CHECK(strip->title(-1).empty());
+  CHECK(strip->title(3).empty());
+  CHECK(strip->can_focus());
+  CHECK(strip->a11y_role() == a11y::Role::TabGroup);
+  CHECK(strip->a11y_name() == "Tabs");
+  CHECK(strip->add_rect().is_empty());
+  CHECK(strip->scroll_left_rect().is_empty());
+  CHECK(strip->scroll_right_rect().is_empty());
+  CHECK(strip->scroll_offset() == 0);
+  CHECK(strip->max_scroll_offset() == 0);
+
+  for (int i = 0; i < 3; ++i) {
+    const Rect tr = strip->tab_rect(i);
+    const Rect cr = strip->close_rect(i);
+    CHECK(!tr.is_empty());
+    CHECK(!cr.is_empty());
+    CHECK(tr.contains(cr));
+    if (i > 0) {
+      const Rect prev = strip->tab_rect(i - 1);
+      CHECK(!prev.intersects(tr));
+      CHECK(prev.right() <= tr.x);
+      CHECK(!strip->close_rect(i - 1).intersects(cr));
+    }
+  }
+  CHECK(strip->tab_rect(-1).is_empty());
+  CHECK(strip->close_rect(3).is_empty());
+
+  int changed_calls = 0;
+  int last_changed = -1;
+  int close_calls = 0;
+  int last_close = -1;
+  int add_calls = 0;
+  int context_calls = 0;
+  int last_context = -1;
+  Point last_context_point{};
+  strip->set_on_changed([&](int i) {
+    ++changed_calls;
+    last_changed = i;
+  });
+  strip->set_on_close([&](int i) {
+    ++close_calls;
+    last_close = i;
+  });
+  strip->set_on_add([&] { ++add_calls; });
+  strip->set_on_context([&](int i, Point p) {
+    ++context_calls;
+    last_context = i;
+    last_context_point = p;
+  });
+
+  const Rect sb = strip->bounds();
+  const auto root_pt = [&](Point local) {
+    return Point{sb.x + local.x, sb.y + local.y};
+  };
+  const auto click_local = [&](Point local,
+                               MouseButton button = MouseButton::Left) {
+    const Point p = root_pt(local);
+    root.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, button));
+    root.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, button));
+  };
+  const auto tab_point = [&](int i) {
+    const Rect tr = strip->tab_rect(i);
+    return Point{tr.x + 8.0f, tr.y + tr.h * 0.5f};
+  };
+  const auto close_point = [&](int i) {
+    const Rect cr = strip->close_rect(i);
+    return Point{cr.x + cr.w * 0.5f, cr.y + cr.h * 0.5f};
+  };
+  const auto center_of = [](Rect r) {
+    return Point{r.x + r.w * 0.5f, r.y + r.h * 0.5f};
+  };
+
+  // Clicking a tab selects it and reports once, without closing.
+  click_local(tab_point(1));
+  CHECK(strip->selected() == 1);
+  CHECK(changed_calls == 1 && last_changed == 1);
+  CHECK(close_calls == 0);
+  CHECK(root.focused() == strip);
+
+  // Clicking the selected tab again does not report.
+  click_local(tab_point(1));
+  CHECK(strip->selected() == 1);
+  CHECK(changed_calls == 1);
+
+  // App-driven selection does not report.
+  strip->set_selected(2);
+  CHECK(strip->selected() == 2);
+  CHECK(changed_calls == 1);
+  strip->set_selected(2);
+  strip->set_selected(-1);
+  strip->set_selected(3);
+  CHECK(strip->selected() == 2);
+  CHECK(changed_calls == 1);
+
+  // Close click reports index only; selection and item list stay put.
+  click_local(close_point(0));
+  CHECK(close_calls == 1 && last_close == 0);
+  CHECK(strip->selected() == 2);
+  CHECK(changed_calls == 1);
+  CHECK(strip->item_count() == 3);
+
+  // Close press must release on the same close target of the same tab.
+  {
+    const Point c0 = root_pt(close_point(0));
+    const Point other = root_pt(tab_point(1));
+    root.dispatch_mouse(mouse(MouseKind::Down, c0.x, c0.y, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Move, other.x, other.y));
+    root.dispatch_mouse(mouse(MouseKind::Up, other.x, other.y,
+                              MouseButton::Left));
+    CHECK(close_calls == 1);
+  }
+  {
+    // Moving off the close target cancels the click even if the pointer
+    // returns before release.
+    const Point c0 = root_pt(close_point(0));
+    const Point body = root_pt(tab_point(0));
+    root.dispatch_mouse(mouse(MouseKind::Down, c0.x, c0.y, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Move, body.x, body.y));
+    root.dispatch_mouse(mouse(MouseKind::Move, c0.x, c0.y));
+    root.dispatch_mouse(mouse(MouseKind::Up, c0.x, c0.y, MouseButton::Left));
+    CHECK(close_calls == 1);
+  }
+  {
+    const Point c0 = root_pt(close_point(0));
+    const Point c1 = root_pt(close_point(1));
+    root.dispatch_mouse(mouse(MouseKind::Down, c0.x, c0.y, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Move, c1.x, c1.y));
+    root.dispatch_mouse(mouse(MouseKind::Up, c1.x, c1.y, MouseButton::Left));
+    CHECK(close_calls == 1);
+  }
+  {
+    const Point c0 = root_pt(close_point(0));
+    const Point outside{2, 2};
+    root.dispatch_mouse(mouse(MouseKind::Down, c0.x, c0.y, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Move, outside.x, outside.y));
+    root.dispatch_mouse(mouse(MouseKind::Up, outside.x, outside.y,
+                              MouseButton::Left));
+    CHECK(close_calls == 1);
+  }
+  click_local(close_point(0));
+  CHECK(close_calls == 2 && last_close == 0);
+
+  // Middle click on a tab reports close without changing selection.
+  click_local(tab_point(1), MouseButton::Middle);
+  CHECK(close_calls == 3 && last_close == 1);
+  CHECK(strip->selected() == 2);
+  CHECK(changed_calls == 1);
+  {
+    const Point b1 = root_pt(tab_point(1));
+    const Point b2 = root_pt(tab_point(2));
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, b1.x, b1.y, MouseButton::Middle));
+    root.dispatch_mouse(mouse(MouseKind::Move, b2.x, b2.y));
+    root.dispatch_mouse(mouse(MouseKind::Up, b2.x, b2.y, MouseButton::Middle));
+    CHECK(close_calls == 3);
+  }
+  {
+    // Middle press on the tab body and release on its close button are
+    // different targets, so the close is cancelled.
+    const Point body = root_pt(tab_point(1));
+    const Point close = root_pt(close_point(1));
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, body.x, body.y, MouseButton::Middle));
+    root.dispatch_mouse(mouse(MouseKind::Move, close.x, close.y));
+    root.dispatch_mouse(
+        mouse(MouseKind::Up, close.x, close.y, MouseButton::Middle));
+    CHECK(close_calls == 3);
+  }
+
+  // Right click reports context in root window-client coordinates and
+  // neither selects nor closes.
+  const Point ctx_local = tab_point(2);
+  const Point ctx_root = root_pt(ctx_local);
+  root.dispatch_mouse(
+      mouse(MouseKind::Down, ctx_root.x, ctx_root.y, MouseButton::Right));
+  root.dispatch_mouse(
+      mouse(MouseKind::Up, ctx_root.x, ctx_root.y, MouseButton::Right));
+  CHECK(context_calls == 1 && last_context == 2);
+  CHECK(std::fabs(last_context_point.x - ctx_root.x) < 0.01f);
+  CHECK(std::fabs(last_context_point.y - ctx_root.y) < 0.01f);
+  CHECK(close_calls == 3);
+  CHECK(changed_calls == 1);
+  CHECK(strip->selected() == 2);
+
+  // Add button exists only when on_add is set and reports on release.
+  const Rect add = strip->add_rect();
+  CHECK(!add.is_empty());
+  const Rect strip_bounds{0, 0, 460, 30};
+  CHECK(strip_bounds.contains(add));
+  CHECK(strip->tab_rect(2).right() <= add.x);
+  click_local(center_of(add));
+  CHECK(add_calls == 1);
+  CHECK(changed_calls == 1);
+  CHECK(close_calls == 3);
+  {
+    const Point a = root_pt(center_of(strip->add_rect()));
+    const Point other = root_pt(tab_point(0));
+    root.dispatch_mouse(mouse(MouseKind::Down, a.x, a.y, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Move, other.x, other.y));
+    root.dispatch_mouse(mouse(MouseKind::Up, other.x, other.y,
+                              MouseButton::Left));
+    CHECK(add_calls == 1);
+  }
+
+  // A press belongs to the mouse button that started it.
+  {
+    RootView r;
+    r.set_size({300, 100});
+    auto* s = r.add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 240, 30});
+    s->set_items({"Alpha", "Beta"});
+    int closes = 0;
+    int last = -1;
+    int contexts = 0;
+    s->set_on_close([&](int i) {
+      ++closes;
+      last = i;
+    });
+    s->set_on_context([&](int, Point) { ++contexts; });
+    const Rect cr = s->close_rect(0);
+    const Point p{10 + cr.x + cr.w * 0.5f, 10 + cr.y + cr.h * 0.5f};
+    r.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Left));
+    r.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Right));
+    r.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Right));
+    CHECK(closes == 0);
+    r.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Left));
+    CHECK(closes == 1 && last == 0);
+    (void)contexts;
+  }
+}
+
+void test_tab_strip_set_items_and_lifetimes() {
+  RootView root;
+  root.set_size({400, 160});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({10, 10, 300, 30});
+  strip->set_items({"One", "Two", "Three"});
+  int changed = 0;
+  strip->set_on_changed([&](int) { ++changed; });
+  strip->set_selected(2);
+  CHECK(strip->selected() == 2 && changed == 0);
+
+  strip->set_items({"One", "Two"});
+  CHECK(strip->item_count() == 2);
+  CHECK(strip->selected() == 1);
+  CHECK(changed == 0);
+  strip->set_items({"Only"});
+  CHECK(strip->selected() == 0);
+  CHECK(strip->title(0) == "Only");
+  CHECK(changed == 0);
+  strip->set_items({});
+  CHECK(strip->item_count() == 0);
+  CHECK(strip->selected() == -1);
+  CHECK(strip->tab_rect(0).is_empty());
+  CHECK(strip->a11y_value().empty());
+  NullCanvas empty_canvas;
+  strip->paint_tree(empty_canvas);
+  CHECK(empty_canvas.texts.empty());
+  strip->set_items({"Back", "Again"});
+  CHECK(strip->selected() == 0 && strip->item_count() == 2);
+
+  // Hover, selection and scroll clamp safely after the list shrinks.
+  strip->set_on_add([] {});
+  strip->set_on_close([](int) {});
+  strip->set_bounds({10, 10, 220, 30});
+  strip->set_items({"Server monitoring", "Second document", "Third document",
+                    "Fourth document", "Fifth document"});
+  CHECK(strip->max_scroll_offset() > 0);
+  strip->set_selected(4);
+  CHECK(strip->selected() == 4);
+  CHECK(strip->scroll_offset() > 0);
+  const Rect last_close = strip->close_rect(4);
+  const Point hover_pt{10 + last_close.x + last_close.w * 0.5f,
+                       10 + last_close.y + last_close.h * 0.5f};
+  root.dispatch_mouse(mouse(MouseKind::Move, hover_pt.x, hover_pt.y));
+
+  strip->set_items({"First", "Second"});
+  CHECK(strip->item_count() == 2);
+  CHECK(strip->selected() == 1);
+  CHECK(changed == 0);
+  CHECK(strip->max_scroll_offset() == 0);
+  CHECK(strip->scroll_offset() == 0);
+  CHECK(strip->scroll_left_rect().is_empty());
+  CHECK(strip->scroll_right_rect().is_empty());
+  NullCanvas shrunk_canvas;
+  strip->paint_tree(shrunk_canvas);
+  CHECK(!shrunk_canvas.texts.empty());
+
+  // A pending close press is forgotten when the items are replaced.
+  {
+    RootView r;
+    r.set_size({300, 100});
+    auto* s = r.add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 240, 30});
+    s->set_items({"Alpha", "Beta"});
+    int closes = 0;
+    s->set_on_close([&](int) { ++closes; });
+    const Rect cr = s->close_rect(1);
+    const Point p{10 + cr.x + cr.w * 0.5f, 10 + cr.y + cr.h * 0.5f};
+    r.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Left));
+    s->set_items({"Gamma"});
+    r.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Left));
+    CHECK(closes == 0);
+  }
+
+  // Selection callbacks may replace items and select again.
+  {
+    RootView r;
+    r.set_size({300, 100});
+    auto* s = r.add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 240, 30});
+    s->set_items({"A", "B", "C"});
+    int calls = 0;
+    int seen = -1;
+    s->set_on_changed([&](int i) {
+      ++calls;
+      seen = i;
+      s->set_items({"X", "Y"});
+      s->set_selected(1);
+    });
+    const Rect tr = s->tab_rect(1);
+    const Point p{10 + tr.x + 8.0f, 10 + tr.h * 0.5f};
+    r.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Left));
+    CHECK(calls == 1 && seen == 1);
+    CHECK(s->item_count() == 2 && s->selected() == 1);
+    CHECK(s->title(1) == "Y");
+    r.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Left));
+  }
+
+  // Mouse callbacks may delete the strip.
+  {
+    RootView r;
+    r.set_size({300, 100});
+    auto* s = r.add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 240, 30});
+    s->set_items({"A", "B"});
+    s->set_on_changed([&](int) { r.remove_child(s); });
+    const Rect tr = s->tab_rect(1);
+    const Point p{10 + tr.x + 8.0f, 10 + tr.h * 0.5f};
+    r.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Left));
+    r.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Left));
+    CHECK(r.children().empty());
+  }
+  {
+    RootView r;
+    r.set_size({300, 100});
+    auto* s = r.add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 240, 30});
+    s->set_items({"A", "B"});
+    s->set_on_close([&](int) { r.remove_child(s); });
+    const Rect cr = s->close_rect(0);
+    const Point p{10 + cr.x + cr.w * 0.5f, 10 + cr.y + cr.h * 0.5f};
+    r.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Left));
+    r.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Left));
+    CHECK(r.children().empty());
+  }
+  {
+    RootView r;
+    r.set_size({300, 100});
+    auto* s = r.add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 240, 30});
+    s->set_items({"A"});
+    s->set_on_add([&] { r.remove_child(s); });
+    const Rect ar = s->add_rect();
+    const Point p{10 + ar.x + ar.w * 0.5f, 10 + ar.y + ar.h * 0.5f};
+    r.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Left));
+    r.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Left));
+    CHECK(r.children().empty());
+  }
+  {
+    RootView r;
+    r.set_size({300, 100});
+    auto* s = r.add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 240, 30});
+    s->set_items({"A", "B"});
+    s->set_on_context([&](int, Point) { r.remove_child(s); });
+    const Rect tr = s->tab_rect(1);
+    const Point p{10 + tr.x + 8.0f, 10 + tr.h * 0.5f};
+    r.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Right));
+    CHECK(r.children().empty());
+  }
+
+  // Keyboard callbacks may delete the window.
+  {
+    auto r = std::make_unique<RootView>();
+    r->set_size({300, 100});
+    auto* s = r->add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 200, 30});
+    s->set_items({"A"});
+    int closes = 0;
+    s->set_on_close([&](int) {
+      ++closes;
+      r.reset();
+    });
+    r->set_focus(s);
+    CHECK(r->dispatch_key(key_down(kKeyDelete)));
+    CHECK(closes == 1);
+    CHECK(r == nullptr);
+  }
+  {
+    auto r = std::make_unique<RootView>();
+    r->set_size({300, 100});
+    auto* s = r->add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 200, 30});
+    s->set_items({"A", "B"});
+    int calls = 0;
+    s->set_on_changed([&](int) {
+      ++calls;
+      r.reset();
+    });
+    r->set_focus(s);
+    CHECK(r->dispatch_key(key_down(kKeyRight)));
+    CHECK(calls == 1);
+    CHECK(r == nullptr);
+  }
+  {
+    auto r = std::make_unique<RootView>();
+    r->set_size({300, 100});
+    auto* s = r->add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 200, 30});
+    s->set_items({"A"});
+    s->set_on_add([&] { r.reset(); });
+    a11y::Node snap = a11y::snapshot(*r);
+    const a11y::Node* add =
+        find_a11y_node(snap, a11y::Role::Button, "Add tab");
+    CHECK(add != nullptr);
+    if (add) {
+      const uint64_t id = add->id;
+      CHECK(a11y::perform(*r, id, a11y::Action::Press));
+    }
+    CHECK(r == nullptr);
+  }
+}
+
+void test_tab_strip_overflow_scroll() {
+  const float old_scale = ui_scale();
+  for (float scale : {1.0f, 1.25f}) {
+    set_ui_scale(scale);
+
+    // Long titles shrink toward minimum width before scrolling starts.
+    {
+      RootView root;
+      root.set_size({500, 120});
+      auto* strip = root.add_child(std::make_unique<TabStrip>());
+      strip->set_bounds({20, 20, 300, 30});
+      strip->set_items({"A very long document title",
+                        "Another very long document title",
+                        "A third very long document title"});
+      CHECK(strip->max_scroll_offset() == 0);
+      CHECK(strip->scroll_offset() == 0);
+      CHECK(strip->scroll_left_rect().is_empty());
+      CHECK(strip->scroll_right_rect().is_empty());
+      const Rect vp = strip->viewport_rect();
+      for (int i = 0; i < 3; ++i) {
+        const Rect tr = strip->tab_rect(i);
+        CHECK(tr.w >= 71.5f);
+        CHECK(tr.w < 200.0f);
+        CHECK(tr.x >= vp.x - 0.5f);
+        CHECK(tr.right() <= vp.right() + 0.5f);
+        if (i > 0) CHECK(!strip->tab_rect(i - 1).intersects(tr));
+      }
+      CHECK(std::fabs(strip->tab_rect(2).right() - vp.right()) < 0.6f);
+    }
+
+    // Overflow: minimum width tabs scroll by wheel/end buttons, selected
+    // stays in view, titles ellipsize and add stays reachable.
+    {
+      RootView root;
+      root.set_size({400, 160});
+      auto* strip = root.add_child(std::make_unique<TabStrip>());
+      strip->set_on_close([](int) {});
+      strip->set_bounds({20, 30, 260, 30});
+      strip->set_items({"Server monitoring", "Second document",
+                        "Third document", "Fourth document",
+                        "Fifth document", "Sixth document"});
+      CHECK(strip->max_scroll_offset() > 0);
+      const Rect local_bounds{0, 0, 260, 30};
+      CHECK(!strip->scroll_left_rect().is_empty());
+      CHECK(!strip->scroll_right_rect().is_empty());
+      CHECK(local_bounds.contains(strip->scroll_left_rect()));
+      CHECK(local_bounds.contains(strip->scroll_right_rect()));
+      CHECK(!strip->scroll_left_rect().intersects(strip->scroll_right_rect()));
+      CHECK(!strip->scroll_left_rect().intersects(strip->viewport_rect()));
+      CHECK(!strip->scroll_right_rect().intersects(strip->viewport_rect()));
+      CHECK(std::fabs(strip->tab_rect(0).w - 72.0f) < 0.01f);
+
+      int adds = 0;
+      strip->set_on_add([&] { ++adds; });
+      const Rect add = strip->add_rect();
+      CHECK(!add.is_empty());
+      CHECK(local_bounds.contains(add));
+      CHECK(add.x >= strip->scroll_right_rect().right());
+      CHECK(!add.intersects(strip->scroll_right_rect()));
+
+      NullCanvas canvas;
+      strip->paint_tree(canvas);
+      CHECK(!canvas.texts.empty());
+      CHECK(ends_with_ellipsis(canvas.texts[0]));
+      CHECK(canvas.texts[0] != "Server monitoring");
+      a11y::Node snap = a11y::snapshot(root);
+      CHECK(snap.children.size() == 1);
+      const a11y::Node* first =
+          find_a11y_node(snap, a11y::Role::Tab, "Server monitoring");
+      CHECK(first != nullptr);
+
+      const auto root_pt = [&](Point local) {
+        return Point{20 + local.x, 30 + local.y};
+      };
+      const auto click_local = [&](Point local,
+                                   MouseButton button = MouseButton::Left) {
+        const Point p = root_pt(local);
+        root.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, button));
+        root.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, button));
+      };
+      const Rect vp = strip->viewport_rect();
+      const Point wheel_root{
+          20 + vp.x + 20.0f, 30 + vp.y + vp.h * 0.5f};
+      root.dispatch_mouse(
+          {MouseKind::Wheel, wheel_root, MouseButton::None, -1.0f});
+      const float after_down = strip->scroll_offset();
+      CHECK(after_down > 0);
+      root.dispatch_mouse(
+          {MouseKind::Wheel, wheel_root, MouseButton::None, 1.0f});
+      CHECK(strip->scroll_offset() < after_down);
+      root.dispatch_mouse(
+          {MouseKind::Wheel, wheel_root, MouseButton::None, 100.0f});
+      CHECK(strip->scroll_offset() == 0);
+
+      const auto center_of = [](Rect r) {
+        return Point{r.x + r.w * 0.5f, r.y + r.h * 0.5f};
+      };
+      click_local(center_of(strip->scroll_right_rect()));
+      CHECK(strip->scroll_offset() > 0);
+      CHECK(strip->scroll_offset() <= strip->max_scroll_offset());
+      for (int i = 0; i < 30; ++i)
+        click_local(center_of(strip->scroll_right_rect()));
+      CHECK(strip->scroll_offset() == strip->max_scroll_offset());
+      click_local(center_of(strip->scroll_left_rect()));
+      CHECK(strip->scroll_offset() < strip->max_scroll_offset());
+
+      click_local(center_of(strip->add_rect()));
+      CHECK(adds == 1);
+
+      const auto selected_visible = [&] {
+        const Rect tr = strip->tab_rect(strip->selected());
+        const Rect view = strip->viewport_rect();
+        return tr.x >= view.x - 0.6f &&
+               tr.right() <= view.right() + 0.6f;
+      };
+      strip->set_selected(5);
+      CHECK(strip->selected() == 5);
+      CHECK(selected_visible());
+      CHECK(strip->scroll_offset() > 0);
+
+      int changed = 0;
+      int last_changed = -1;
+      strip->set_on_changed([&](int i) {
+        ++changed;
+        last_changed = i;
+      });
+      root.set_focus(strip);
+      press_key(root, kKeyHome);
+      CHECK(strip->selected() == 0 && changed == 1 && last_changed == 0);
+      CHECK(selected_visible());
+      press_key(root, kKeyEnd);
+      CHECK(strip->selected() == 5 && changed == 2 && last_changed == 5);
+      CHECK(selected_visible());
+
+      // Many tabs keep close hit targets separate and inside their tabs.
+      strip->set_items(std::vector<std::string>(24, "Document title"));
+      CHECK(strip->max_scroll_offset() > 0);
+      for (int i = 0; i < 24; ++i) {
+        const Rect tr = strip->tab_rect(i);
+        const Rect cr = strip->close_rect(i);
+        CHECK(!tr.is_empty());
+        CHECK(!cr.is_empty());
+        CHECK(tr.contains(cr));
+        if (i > 0) {
+          CHECK(!tr.intersects(strip->tab_rect(i - 1)));
+          CHECK(!cr.intersects(strip->close_rect(i - 1)));
+        }
+      }
+
+      // Shrinking the list keeps selection, scroll and hover valid.
+      strip->set_selected(23);
+      CHECK(strip->scroll_offset() > 0);
+      const Rect last_close = strip->close_rect(23);
+      const Point hover_root{
+          20 + last_close.x + last_close.w * 0.5f,
+          30 + last_close.y + last_close.h * 0.5f};
+      root.dispatch_mouse(
+          mouse(MouseKind::Move, hover_root.x, hover_root.y));
+      const int before_shrink = changed;
+      strip->set_items({"One", "Two"});
+      CHECK(strip->item_count() == 2);
+      CHECK(strip->selected() == 1);
+      CHECK(changed == before_shrink);
+      CHECK(strip->max_scroll_offset() == 0);
+      CHECK(strip->scroll_offset() == 0);
+      CHECK(strip->scroll_left_rect().is_empty());
+      CHECK(strip->scroll_right_rect().is_empty());
+      NullCanvas shrunk;
+      strip->paint_tree(shrunk);
+      CHECK(!shrunk.texts.empty());
+      a11y::Node after = a11y::snapshot(root);
+      CHECK(count_a11y_role(after, a11y::Role::Tab) == 2);
+      CHECK(find_a11y_node(after, a11y::Role::Tab, "One") != nullptr);
+    }
+  }
+  set_ui_scale(old_scale);
+}
+
+void test_tab_strip_keyboard_and_focus() {
+  RootView root;
+  root.set_size({640, 200});
+  auto* field1 = root.add_child(std::make_unique<TextField>());
+  field1->set_bounds({10, 10, 120, 28});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({10, 50, 360, 30});
+  strip->set_items({"One", "Two", "Three"});
+  int adds = 0;
+  strip->set_on_add([&] { ++adds; });
+  auto* field2 = root.add_child(std::make_unique<TextField>());
+  field2->set_bounds({10, 90, 120, 28});
+  root.layout();
+
+  // One Tab stop; virtual close/add controls are not focus stops.
+  root.set_focus(field1);
+  root.dispatch_key(key_down(kKeyTab));
+  CHECK(root.focused() == strip);
+  root.dispatch_key(key_down(kKeyTab, false, true));
+  CHECK(root.focused() == field1);
+  root.dispatch_key(key_down(kKeyTab));
+  CHECK(root.focused() == strip);
+  root.dispatch_key(key_down(kKeyTab));
+  CHECK(root.focused() == field2);
+  root.set_focus(strip);
+
+  int changed = 0;
+  int last_changed = -1;
+  strip->set_on_changed([&](int i) {
+    ++changed;
+    last_changed = i;
+  });
+  // Char and Up alone do not move selection.
+  root.dispatch_key(char_key(' '));
+  root.dispatch_key(key_up(kKeyRight));
+  CHECK(strip->selected() == 0 && changed == 0);
+
+  press_key(root, kKeyRight);
+  CHECK(strip->selected() == 1 && changed == 1 && last_changed == 1);
+  root.dispatch_key(char_key('x'));
+  root.dispatch_key(key_up(kKeyRight));
+  CHECK(changed == 1);
+  press_key(root, kKeyRight);
+  CHECK(strip->selected() == 2 && changed == 2);
+  press_key(root, kKeyRight);
+  CHECK(strip->selected() == 0 && changed == 3);  // wraps
+  press_key(root, kKeyLeft);
+  CHECK(strip->selected() == 2 && changed == 4);  // wraps
+  press_key(root, kKeyHome);
+  CHECK(strip->selected() == 0 && changed == 5);
+  press_key(root, kKeyHome);
+  CHECK(changed == 5);
+  press_key(root, kKeyEnd);
+  CHECK(strip->selected() == 2 && changed == 6);
+  press_key(root, kKeyEnd);
+  CHECK(changed == 6);
+
+  // Delete asks to close the selected tab; Char 0x7F and Up do not repeat.
+  int close_calls = 0;
+  int last_close = -1;
+  strip->set_on_close([&](int i) {
+    ++close_calls;
+    last_close = i;
+    strip->set_items({"One", "Three"});
+  });
+  strip->set_selected(1);
+  CHECK(strip->selected() == 1 && changed == 6);
+  press_key(root, kKeyDelete, 0x7F);
+  CHECK(close_calls == 1 && last_close == 1);
+  CHECK(strip->item_count() == 2);
+  CHECK(strip->selected() >= 0 && strip->selected() < 2);
+  CHECK(changed == 6);
+  press_key(root, kKeyHome);
+  CHECK(strip->selected() == 0 && changed == 7);
+
+  // Context menu is mouse only here.
+  int context_calls = 0;
+  strip->set_on_context([&](int, Point) { ++context_calls; });
+  press_key(root, kKeyF10);
+  press_key(root, kKeyEnter, '\r');
+  CHECK(context_calls == 0);
+
+  // Selection callback may replace items; further keys see valid state.
+  {
+    RootView r;
+    r.set_size({300, 100});
+    auto* s = r.add_child(std::make_unique<TabStrip>());
+    s->set_bounds({10, 10, 240, 30});
+    s->set_items({"A", "B", "C"});
+    s->set_selected(0);
+    int calls = 0;
+    s->set_on_changed([&](int) {
+      ++calls;
+      s->set_items({"X", "Y"});
+      s->set_selected(0);
+    });
+    r.set_focus(s);
+    press_key(r, kKeyRight);
+    CHECK(calls == 1);
+    CHECK(s->item_count() == 2 && s->selected() == 0);
+    CHECK(s->title(0) == "X");
+  }
+}
+
+void test_tab_strip_a11y() {
+  class MockSink final : public a11y::ChangeSink {
+   public:
+    std::vector<std::vector<a11y::ChangeEvent>> batches;
+    void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+      batches.push_back(events);
+    }
+  };
+
+  RootView root;
+  root.set_size({500, 160});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({20, 30, 400, 30});
+  strip->set_accessible_name("Document tabs");
+  strip->set_items({"Alpha", "Beta", "Gamma"});
+  strip->set_selected(1);
+  int changed = 0;
+  int last_changed = -1;
+  int closed = 0;
+  int last_closed = -1;
+  int adds = 0;
+  strip->set_on_changed([&](int i) {
+    ++changed;
+    last_changed = i;
+  });
+  strip->set_on_close([&](int i) {
+    ++closed;
+    last_closed = i;
+  });
+  strip->set_on_add([&] { ++adds; });
+
+  CHECK(strip->a11y_exposed());
+  CHECK(strip->a11y_role() == a11y::Role::TabGroup);
+  CHECK(strip->a11y_name() == "Document tabs");
+  CHECK(strip->a11y_value() == "Beta");
+  CHECK(a11y::has_action(strip->a11y_actions(), a11y::Action::Increment));
+  CHECK(a11y::has_action(strip->a11y_actions(), a11y::Action::Decrement));
+
+  a11y::Node snap = a11y::snapshot(root);
+  CHECK(snap.children.size() == 1);
+  const a11y::Node& group = snap.children[0];
+  CHECK(group.role == a11y::Role::TabGroup);
+  CHECK(group.name == "Document tabs");
+  CHECK(group.value == "Beta");
+  CHECK(a11y::has_action(group.actions, a11y::Action::Increment));
+  CHECK(a11y::has_action(group.actions, a11y::Action::Decrement));
+  CHECK(a11y::has_action(group.actions, a11y::Action::Focus));
+  CHECK(count_a11y_role(group, a11y::Role::Tab) == 3);
+  CHECK(count_a11y_role(group, a11y::Role::Button) == 4);
+
+  const char* titles[] = {"Alpha", "Beta", "Gamma"};
+  for (int i = 0; i < 3; ++i) {
+    const a11y::Node* tab = find_a11y_node(group, a11y::Role::Tab, titles[i]);
+    CHECK(tab != nullptr);
+    if (!tab) continue;
+    CHECK(tab->selected == (i == 1));
+    CHECK(!tab->focused);
+    CHECK(tab->index_in_set == static_cast<size_t>(i));
+    CHECK(tab->item_count == 3);
+    CHECK(a11y::has_action(tab->actions, a11y::Action::Select));
+    CHECK(a11y::has_action(tab->actions, a11y::Action::Press));
+    const Rect tr = strip->tab_rect(i);
+    CHECK(std::fabs(tab->bounds.x - (20 + tr.x)) < 0.01f);
+    CHECK(std::fabs(tab->bounds.y - (30 + tr.y)) < 0.01f);
+    CHECK(std::fabs(tab->bounds.w - tr.w) < 0.01f);
+    CHECK(std::fabs(tab->bounds.h - tr.h) < 0.01f);
+
+    const std::string close_name = std::string("Close ") + titles[i];
+    const a11y::Node* close =
+        find_a11y_node(group, a11y::Role::Button, close_name);
+    CHECK(close != nullptr);
+    if (close) {
+      CHECK(a11y::has_action(close->actions, a11y::Action::Press));
+      const Rect cr = strip->close_rect(i);
+      CHECK(std::fabs(close->bounds.x - (20 + cr.x)) < 0.01f);
+      CHECK(std::fabs(close->bounds.w - cr.w) < 0.01f);
+    }
+  }
+  const a11y::Node* add = find_a11y_node(group, a11y::Role::Button, "Add tab");
+  CHECK(add != nullptr);
+  if (add) {
+    CHECK(a11y::has_action(add->actions, a11y::Action::Press));
+    const Rect ar = strip->add_rect();
+    CHECK(std::fabs(add->bounds.x - (20 + ar.x)) < 0.01f);
+  }
+  CHECK(find_a11y_node(group, a11y::Role::Button, "Scroll tabs left") ==
+        nullptr);
+  CHECK(find_a11y_node(group, a11y::Role::Button, "Scroll tabs right") ==
+        nullptr);
+
+  MockSink sink;
+  a11y::set_change_sink(&sink);
+  auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+  auto has_event = [&](uint64_t id, a11y::Change bit) {
+    for (const auto& batch : sink.batches) {
+      for (const a11y::ChangeEvent& event : batch) {
+        if (event.node_id == id && a11y::has_change(event.changes, bit))
+          return true;
+      }
+    }
+    return false;
+  };
+
+  const a11y::Node* beta =
+      find_a11y_node(snap, a11y::Role::Tab, "Beta");
+  const a11y::Node* gamma =
+      find_a11y_node(snap, a11y::Role::Tab, "Gamma");
+  const a11y::Node* alpha =
+      find_a11y_node(snap, a11y::Role::Tab, "Alpha");
+  CHECK(beta && gamma && alpha);
+  const uint64_t beta_id = beta ? beta->id : 0;
+  const uint64_t gamma_id = gamma ? gamma->id : 0;
+  const uint64_t alpha_id = alpha ? alpha->id : 0;
+  sink.batches.clear();
+
+  // Focus on the strip reports the selected tab as focused.
+  root.set_focus(strip);
+  pump();
+  CHECK(has_event(beta_id, a11y::Change::Focused));
+  snap = a11y::snapshot(root);
+  CHECK(snap.children.size() == 1 && !snap.children[0].focused);
+  const a11y::Node* beta_focused =
+      find_a11y_node(snap, a11y::Role::Tab, "Beta");
+  const a11y::Node* alpha_after =
+      find_a11y_node(snap, a11y::Role::Tab, "Alpha");
+  CHECK(beta_focused && beta_focused->focused);
+  CHECK(alpha_after && !alpha_after->focused);
+  sink.batches.clear();
+
+  // App selection notifies tabs and group but not on_changed.
+  strip->set_selected(2);
+  pump();
+  CHECK(strip->selected() == 2 && changed == 0);
+  CHECK(has_event(beta_id, a11y::Change::Selected));
+  CHECK(has_event(beta_id, a11y::Change::Focused));
+  CHECK(has_event(gamma_id, a11y::Change::Selected));
+  CHECK(has_event(gamma_id, a11y::Change::Focused));
+  CHECK(has_event(strip->a11y_id(), a11y::Change::Selection));
+  snap = a11y::snapshot(root);
+  CHECK(snap.children[0].value == "Gamma");
+  const a11y::Node* gamma_now =
+      find_a11y_node(snap, a11y::Role::Tab, "Gamma");
+  const a11y::Node* beta_now =
+      find_a11y_node(snap, a11y::Role::Tab, "Beta");
+  CHECK(gamma_now && gamma_now->focused && gamma_now->selected);
+  CHECK(beta_now && !beta_now->focused && !beta_now->selected);
+  sink.batches.clear();
+
+  // Keyboard selection reports once and updates accessibility.
+  press_key(root, kKeyHome);
+  pump();
+  CHECK(strip->selected() == 0 && changed == 1 && last_changed == 0);
+  CHECK(has_event(alpha_id, a11y::Change::Selected));
+  snap = a11y::snapshot(root);
+  const a11y::Node* alpha_now =
+      find_a11y_node(snap, a11y::Role::Tab, "Alpha");
+  CHECK(alpha_now && alpha_now->focused && alpha_now->selected);
+  sink.batches.clear();
+
+  // Virtual actions select, close and add; the strip does not mutate its list.
+  const a11y::Node* beta_tab =
+      find_a11y_node(snap, a11y::Role::Tab, "Beta");
+  CHECK(beta_tab != nullptr);
+  if (beta_tab) {
+    CHECK(a11y::perform(root, beta_tab->id, a11y::Action::Select));
+    CHECK(strip->selected() == 1 && changed == 2 && last_changed == 1);
+    CHECK(a11y::perform(root, beta_tab->id, a11y::Action::Press));
+    CHECK(changed == 2);
+  }
+  const a11y::Node* close_beta =
+      find_a11y_node(snap, a11y::Role::Button, "Close Beta");
+  CHECK(close_beta != nullptr);
+  if (close_beta) {
+    CHECK(a11y::perform(root, close_beta->id, a11y::Action::Press));
+    CHECK(closed == 1 && last_closed == 1);
+    CHECK(strip->item_count() == 3 && strip->selected() == 1);
+  }
+  const a11y::Node* add_btn =
+      find_a11y_node(snap, a11y::Role::Button, "Add tab");
+  CHECK(add_btn != nullptr);
+  if (add_btn) {
+    CHECK(a11y::perform(root, add_btn->id, a11y::Action::Press));
+    CHECK(adds == 1);
+  }
+  CHECK(a11y::perform(root, strip->a11y_id(), a11y::Action::Increment));
+  CHECK(strip->selected() == 2 && changed == 3);
+  CHECK(a11y::perform(root, strip->a11y_id(), a11y::Action::Decrement));
+  CHECK(strip->selected() == 1 && changed == 4);
+  pump();
+  sink.batches.clear();
+
+  // Fewer items refresh structure and keep the reduced tab focused.
+  strip->set_items({"Only"});
+  pump();
+  CHECK(has_event(strip->a11y_id(), a11y::Change::Structure));
+  snap = a11y::snapshot(root);
+  CHECK(snap.children.size() == 1);
+  CHECK(count_a11y_role(snap.children[0], a11y::Role::Tab) == 1);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Only") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Beta") == nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Button, "Close Only") != nullptr);
+  CHECK(count_a11y_role(snap.children[0], a11y::Role::Button) == 2);
+  const a11y::Node* only =
+      find_a11y_node(snap, a11y::Role::Tab, "Only");
+  CHECK(only && only->selected && only->focused);
+  CHECK(only && only->index_in_set == 0 && only->item_count == 1);
+  sink.batches.clear();
+
+  // Clearing on_add removes the add element and notifies structure.
+  strip->set_on_add({});
+  pump();
+  CHECK(has_event(strip->a11y_id(), a11y::Change::Structure));
+  CHECK(strip->add_rect().is_empty());
+  snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(snap, a11y::Role::Button, "Add tab") == nullptr);
+  CHECK(count_a11y_role(snap.children[0], a11y::Role::Button) == 1);
+  sink.batches.clear();
+
+  // Overflow exposes scroll buttons as enabled/disabled press actions.
+  strip->set_on_add([] {});
+  strip->set_bounds({20, 30, 180, 30});
+  strip->set_items({"One", "Two", "Three", "Four", "Five"});
+  CHECK(strip->max_scroll_offset() > 0);
+  snap = a11y::snapshot(root);
+  const a11y::Node* scroll_left =
+      find_a11y_node(snap, a11y::Role::Button, "Scroll tabs left");
+  const a11y::Node* scroll_right =
+      find_a11y_node(snap, a11y::Role::Button, "Scroll tabs right");
+  CHECK(scroll_left && scroll_right);
+  if (scroll_left && scroll_right) {
+    CHECK(!scroll_left->enabled);
+    CHECK(scroll_right->enabled);
+    CHECK(!a11y::perform(root, scroll_left->id, a11y::Action::Press));
+    CHECK(strip->scroll_offset() == 0);
+    CHECK(a11y::perform(root, scroll_right->id, a11y::Action::Press));
+    CHECK(strip->scroll_offset() > 0);
+    pump();
+    snap = a11y::snapshot(root);
+    const a11y::Node* scroll_left_now =
+        find_a11y_node(snap, a11y::Role::Button, "Scroll tabs left");
+    CHECK(scroll_left_now && scroll_left_now->enabled);
+  }
+  pump();
+  sink.batches.clear();
+
+  // Focus loss clears the selected tab's focused state and notifies it.
+  snap = a11y::snapshot(root);
+  const a11y::Node* one_before =
+      find_a11y_node(snap, a11y::Role::Tab, "One");
+  CHECK(one_before && one_before->focused);
+  const uint64_t one_id = one_before ? one_before->id : 0;
+  sink.batches.clear();
+  root.set_focus(nullptr);
+  pump();
+  CHECK(has_event(one_id, a11y::Change::Focused));
+  snap = a11y::snapshot(root);
+  CHECK(!snap.children[0].focused);
+  const a11y::Node* one = find_a11y_node(snap, a11y::Role::Tab, "One");
+  CHECK(one && !one->focused);
+  a11y::set_change_sink(nullptr);
+}
+
+void test_tab_strip_title_bold_and_no_close() {
+  RootView root;
+  root.set_size({700, 120});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({10, 10, 560, 30});
+  strip->set_items({"Connection", "Display", "Server monitoring", "Read-only"});
+  int changed = 0;
+  strip->set_on_changed([&](int) { ++changed; });
+  CHECK(strip->close_rect(0).is_empty());
+  CHECK(strip->close_rect(3).is_empty());
+  a11y::Node snap = a11y::snapshot(root);
+  CHECK(count_a11y_role(snap, a11y::Role::Button) == 0);
+  const float no_close_w = strip->tab_rect(0).w;
+
+  // No close target: clicking where the close button would be selects.
+  const Rect tab1 = strip->tab_rect(1);
+  const Point p{10 + tab1.right() - 8.0f, 10 + tab1.y + tab1.h * 0.5f};
+  root.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Left));
+  CHECK(strip->selected() == 1 && changed == 1);
+
+  strip->set_on_close([](int) {});
+  CHECK(!strip->close_rect(0).is_empty());
+  CHECK(std::fabs((strip->tab_rect(0).w - no_close_w) - 16.0f) < 0.1f);
+  snap = a11y::snapshot(root);
+  CHECK(count_a11y_role(snap, a11y::Role::Button) == 4);
+
+  // Every tab reserves the bold title width; selection does not move tabs.
+  for (int i = 0; i < 4; ++i) {
+    const float bold =
+        measure_ui_text(strip->title(i), FontSpec{12.0f, true});
+    CHECK(strip->tab_rect(i).w - 32.0f >= bold - 0.01f);
+  }
+  strip->set_selected(0);
+  const Rect before = strip->tab_rect(1);
+  strip->set_selected(1);
+  CHECK(strip->tab_rect(1).w == before.w);
+  CHECK(strip->tab_rect(1).x == before.x);
+
+  strip->set_on_close({});
+  CHECK(strip->close_rect(0).is_empty());
+  CHECK(std::fabs(strip->tab_rect(0).w - no_close_w) < 0.01f);
+  snap = a11y::snapshot(root);
+  CHECK(count_a11y_role(snap, a11y::Role::Button) == 0);
+}
+
+void test_tab_strip_set_items_selection_and_notifications() {
+  {
+    RootView root;
+    root.set_size({420, 120});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 10, 360, 30});
+    strip->set_on_close([](int) {});
+    strip->set_items({"One", "Two", "Three"});
+    strip->set_selected(1);
+    int changed = 0;
+    strip->set_on_changed([&](int) { ++changed; });
+
+    strip->set_items({"Two", "Three"}, 0);
+    CHECK(strip->selected() == 0);
+    CHECK(strip->title(0) == "Two");
+    CHECK(strip->item_count() == 2);
+    CHECK(changed == 0);
+    strip->set_items({"Two", "Three"}, 1);
+    CHECK(strip->selected() == 1 && changed == 0);
+    strip->set_items({"A", "B"}, 99);
+    CHECK(strip->selected() == 1 && strip->title(1) == "B");
+    strip->set_items({"A", "B"}, -5);
+    CHECK(strip->selected() == 0 && strip->title(0) == "A");
+    strip->set_items({}, 0);
+    CHECK(strip->selected() == -1 && strip->item_count() == 0);
+    strip->set_items({"One", "Two", "Three"});
+    CHECK(strip->selected() == 0);
+    strip->set_selected(2);
+    strip->set_items({"Alpha", "Beta", "Gamma"});
+    CHECK(strip->selected() == 2 && strip->title(2) == "Gamma");
+    strip->set_items({"X", "Y"});
+    CHECK(strip->selected() == 1 && strip->title(1) == "Y");
+    CHECK(changed == 0);
+  }
+
+  class MockSink final : public a11y::ChangeSink {
+   public:
+    std::vector<std::vector<a11y::ChangeEvent>> batches;
+    void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+      batches.push_back(events);
+    }
+  };
+  RootView root;
+  root.set_size({420, 140});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({10, 10, 360, 30});
+  strip->set_on_close([](int) {});
+  strip->set_items({"One", "Two", "Three"});
+  strip->set_selected(1);
+  root.set_focus(strip);
+  MockSink sink;
+  a11y::set_change_sink(&sink);
+  auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+  auto has_event = [&](uint64_t id, a11y::Change bit) {
+    for (const auto& batch : sink.batches) {
+      for (const a11y::ChangeEvent& event : batch) {
+        if (event.node_id == id && a11y::has_change(event.changes, bit))
+          return true;
+      }
+    }
+    return false;
+  };
+  pump();
+  sink.batches.clear();
+  const uint64_t tab0_id = a11y::make_virtual_id(strip->a11y_id(), 0);
+  const uint64_t tab1_id = a11y::make_virtual_id(strip->a11y_id(), 1);
+
+  // A new title under the selected index announces Name and keeps focus.
+  strip->set_items({"One", "Three"}, 1);
+  pump();
+  CHECK(has_event(tab1_id, a11y::Change::Name));
+  CHECK(has_event(tab1_id, a11y::Change::Focused));
+  CHECK(has_event(strip->a11y_id(), a11y::Change::Structure));
+  a11y::Node snap = a11y::snapshot(root);
+  const a11y::Node* three =
+      find_a11y_node(snap, a11y::Role::Tab, "Three");
+  CHECK(three && three->selected && three->focused);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Two") == nullptr);
+  sink.batches.clear();
+
+  strip->set_items({"First", "Three", "Four"}, 1);
+  pump();
+  CHECK(has_event(tab0_id, a11y::Change::Name));
+  CHECK(!has_event(tab0_id, a11y::Change::Focused));
+  CHECK(has_event(tab1_id, a11y::Change::Focused));
+  sink.batches.clear();
+
+  root.set_focus(nullptr);
+  pump();
+  sink.batches.clear();
+  strip->set_items({"First", "Second", "Four"}, 1);
+  pump();
+  CHECK(has_event(tab1_id, a11y::Change::Name));
+  CHECK(!has_event(tab1_id, a11y::Change::Focused));
+  a11y::set_change_sink(nullptr);
+}
+
+void test_tab_strip_visibility_and_empty_focus() {
+  class MockSink final : public a11y::ChangeSink {
+   public:
+    std::vector<std::vector<a11y::ChangeEvent>> batches;
+    void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+      batches.push_back(events);
+    }
+  };
+
+  {
+    RootView root;
+    root.set_size({640, 160});
+    auto* field1 = root.add_child(std::make_unique<TextField>());
+    field1->set_bounds({10, 10, 120, 28});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 50, 360, 30});
+    auto* field2 = root.add_child(std::make_unique<TextField>());
+    field2->set_bounds({10, 90, 120, 28});
+    root.layout();
+    CHECK(!strip->can_focus());
+
+    root.set_focus(field1);
+    root.dispatch_key(key_down(kKeyTab));
+    CHECK(root.focused() == field2);
+    root.dispatch_key(key_down(kKeyTab, false, true));
+    CHECK(root.focused() == field1);
+
+    strip->set_items({"A", "B"});
+    CHECK(strip->can_focus());
+    root.layout();
+    root.set_focus(field1);
+    root.dispatch_key(key_down(kKeyTab));
+    CHECK(root.focused() == strip);
+
+    MockSink sink;
+    a11y::set_change_sink(&sink);
+    auto pump = [] {
+      detail::pump_loop_for_test(std::chrono::steady_clock::now());
+    };
+    auto has_event = [&](uint64_t id, a11y::Change bit) {
+      for (const auto& batch : sink.batches) {
+        for (const a11y::ChangeEvent& event : batch) {
+          if (event.node_id == id && a11y::has_change(event.changes, bit))
+            return true;
+        }
+      }
+      return false;
+    };
+    pump();
+    sink.batches.clear();
+
+    strip->set_items({});
+    pump();
+    CHECK(root.focused() == strip);
+    CHECK(!strip->can_focus());
+    CHECK(has_event(strip->a11y_id(), a11y::Change::Focused));
+    a11y::Node snap = a11y::snapshot(root);
+    const a11y::Node* group =
+        find_a11y_node(snap, a11y::Role::TabGroup, "Tabs");
+    CHECK(group != nullptr);
+    if (group) CHECK(group->focused);
+    CHECK(count_a11y_role(snap, a11y::Role::Tab) == 0);
+    NullCanvas canvas;
+    strip->paint_tree(canvas);
+    CHECK(has_color(canvas.fill_colors, Theme::colors().text));
+
+    root.dispatch_key(key_down(kKeyTab));
+    CHECK(root.focused() == field1);
+    strip->set_items({"Back"});
+    root.set_focus(strip);
+    snap = a11y::snapshot(root);
+    group = find_a11y_node(snap, a11y::Role::TabGroup, "Tabs");
+    CHECK(group != nullptr && !group->focused);
+    const a11y::Node* back =
+        find_a11y_node(snap, a11y::Role::Tab, "Back");
+    CHECK(back && back->focused && back->selected);
+    a11y::set_change_sink(nullptr);
+  }
+
+  {
+    RootView root;
+    root.set_size({1000, 160});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_on_close([](int) {});
+    strip->set_bounds({10, 10, 900, 30});
+    strip->set_items({"Document 1", "Document 2", "Document 3",
+                      "Document 4", "Document 5", "Document 6",
+                      "Document 7", "Document 8"});
+    strip->set_selected(7);
+    const auto selected_visible = [&](int index) {
+      const Rect tr = strip->tab_rect(index);
+      const Rect view = strip->viewport_rect();
+      return tr.x >= view.x - 0.6f &&
+             tr.right() <= view.right() + 0.6f;
+    };
+    CHECK(selected_visible(7));
+    strip->set_bounds({10, 10, 400, 30});
+    CHECK(selected_visible(7));
+    CHECK(strip->scroll_offset() > 0);
+
+    strip->set_selected(0);
+    strip->set_scroll_offset(strip->max_scroll_offset());
+    CHECK(strip->scroll_offset() > 0);
+    CHECK(!selected_visible(0));
+    const float scrolled = strip->scroll_offset();
+    strip->set_bounds({10, 10, 380, 30});
+    CHECK(std::fabs(strip->scroll_offset() - scrolled) < 0.6f);
+    CHECK(!selected_visible(0));
+  }
+
+  {
+    RootView root;
+    root.set_size({500, 140});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 10, 400, 30});
+    strip->set_on_close([](int) {});
+    std::vector<std::string> titles = {
+        "First document title", "Second document title",
+        "Third document title", "Fourth document title",
+        "Fifth document title"};
+    strip->set_items(titles);
+    strip->set_selected(4);
+    const auto selected_visible = [&](int index) {
+      const Rect tr = strip->tab_rect(index);
+      const Rect view = strip->viewport_rect();
+      return tr.x >= view.x - 0.6f &&
+             tr.right() <= view.right() + 0.6f;
+    };
+    CHECK(selected_visible(4));
+    titles.push_back("Sixth document title");
+    titles.push_back("Seventh document title");
+    titles.push_back("Eighth document title");
+    strip->set_items(titles);
+    CHECK(strip->selected() == 4);
+    CHECK(selected_visible(4));
+
+    strip->set_selected(0);
+    strip->set_scroll_offset(strip->max_scroll_offset());
+    CHECK(!selected_visible(0));
+    const float scrolled = strip->scroll_offset();
+    titles.push_back("Ninth document title");
+    strip->set_items(titles);
+    CHECK(std::fabs(strip->scroll_offset() - scrolled) < 0.6f);
+    CHECK(!selected_visible(0));
+  }
+}
+
+void test_tab_strip_theme_and_scale() {
+  ThemeColors custom = classic_modern_theme();
+  custom.chrome = Color::rgb(30, 40, 50);
+  custom.bevel_shadow = Color::rgb(60, 70, 80);
+  custom.card_border = Color::rgb(90, 100, 110);
+  custom.control_border = Color::rgb(120, 130, 140);
+  custom.card = Color::rgb(210, 220, 230);
+  custom.button = Color::rgb(150, 160, 170);
+  custom.panel = Color::rgb(60, 70, 80);
+  custom.button_hover = Color::rgb(170, 180, 190);
+  custom.text = Color::rgb(11, 22, 33);
+  custom.text_dim = Color::rgb(44, 55, 66);
+  custom.accent = Color::rgb(77, 88, 99);
+  custom.accent_strong = Color::rgb(88, 99, 110);
+  custom.danger = Color::rgb(200, 30, 40);
+  custom.button_disabled = Color::rgb(200, 202, 204);
+  custom.bevel_light = Color::rgb(240, 242, 244);
+  Theme::Scope theme(custom);
+
+  RootView root;
+  root.set_size({500, 140});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_on_close([](int) {});
+  strip->set_bounds({20, 30, 400, 30});
+  strip->set_items({"Alpha", "Beta"});
+  strip->set_selected(0);
+  strip->set_on_add([] {});
+  root.layout();
+  root.set_focus(strip);
+
+  NullCanvas canvas;
+  strip->paint_tree(canvas);
+  CHECK(!canvas.texts.empty());
+  CHECK(has_color(canvas.fill_colors,
+                  mix(custom.chrome, custom.bevel_shadow, 0.16f)));
+  CHECK(has_color(canvas.rounded_colors, custom.card));
+  CHECK(has_color(canvas.rounded_colors,
+                  mix(custom.button, custom.panel, 0.55f)));
+  CHECK(has_color(canvas.text_colors, custom.text));
+  CHECK(has_color(canvas.text_colors, custom.text_dim));
+  CHECK(has_color(canvas.fill_colors, custom.text));  // dotted focus outline
+
+  const Rect close_beta = strip->close_rect(1);
+  root.dispatch_mouse(mouse(MouseKind::Move,
+                            20 + close_beta.x + close_beta.w * 0.5f,
+                            30 + close_beta.y + close_beta.h * 0.5f));
+  NullCanvas hot_canvas;
+  strip->paint_tree(hot_canvas);
+  CHECK(has_color(hot_canvas.rounded_colors,
+                  mix(custom.button_hover, custom.danger, 0.18f)));
+  CHECK(has_color(hot_canvas.line_colors, custom.danger));
+
+  const float old_scale = ui_scale();
+  const Color background = Color::rgb(255, 255, 255);
+  auto packed = [](Color c) {
+    return (static_cast<uint32_t>(c.a) << 24) |
+           (static_cast<uint32_t>(c.r) << 16) |
+           (static_cast<uint32_t>(c.g) << 8) | c.b;
+  };
+  for (float scale : {1.0f, 1.25f}) {
+    RootView r;
+    r.set_size({300, 100});
+    auto* bg = r.add_child(std::make_unique<SolidFillView>(background));
+    bg->set_bounds({0, 0, 300, 100});
+    auto* s = r.add_child(std::make_unique<TabStrip>());
+    s->set_bounds({20, 16, 220, 30});
+    s->set_items({"Alpha", "Beta"});
+    s->set_selected(0);
+    s->set_on_add([] {});
+    const int pw = static_cast<int>(std::lround(300 * scale));
+    const int ph = static_cast<int>(std::lround(100 * scale));
+    Blend2DCanvas blend;
+    CHECK(blend.attach(pw, ph, scale));
+    r.invalidate();
+    blend.begin_frame();
+    r.dispatch_paint(blend);
+    blend.end_frame();
+    BLImageData data;
+    bl_image_get_data(&blend.image(), &data);
+    const auto pixel_at = [&](float lx, float ly) {
+      const int px = static_cast<int>(std::lround((20 + lx) * scale));
+      const int py = static_cast<int>(std::lround((16 + ly) * scale));
+      return bl_pixel(data, px, py);
+    };
+    const Rect t0 = s->tab_rect(0);
+    const Rect t1 = s->tab_rect(1);
+    CHECK(pixel_at(1, 1) ==
+          packed(mix(custom.chrome, custom.bevel_shadow, 0.16f)));
+    CHECK(pixel_at(t0.x + 6, t0.h - 4) == packed(custom.card));
+    CHECK(pixel_at(t1.x + 6, t1.h - 4) ==
+          packed(mix(custom.button, custom.panel, 0.55f)));
+  }
+  set_ui_scale(old_scale);
+}
+
 int main() {
 #ifdef _WIN32
   // No WER dialog on crash: let the process die so CI/ssh runs see it.
@@ -7618,6 +11733,24 @@ int main() {
   RUN(test_button_mouse);
   RUN(test_button_keyboard);
   RUN(test_icon_button);
+  RUN(test_toolbar_button_paint_and_label);
+  RUN(test_toolbar_button_fractional_scale_paint);
+  RUN(test_toolbar_button_theme_and_states);
+  RUN(test_toolbar_button_mouse_focus_keyboard);
+  RUN(test_toolbar_button_space_arming);
+  RUN(test_toolbar_button_narrow_layout);
+  RUN(test_toolbar_button_disabled_image);
+  RUN(test_toolbar_button_lifetimes);
+  RUN(test_toolbar_button_checkable_a11y);
+  RUN(test_tab_strip_mouse_callbacks);
+  RUN(test_tab_strip_set_items_and_lifetimes);
+  RUN(test_tab_strip_overflow_scroll);
+  RUN(test_tab_strip_keyboard_and_focus);
+  RUN(test_tab_strip_a11y);
+  RUN(test_tab_strip_title_bold_and_no_close);
+  RUN(test_tab_strip_set_items_selection_and_notifications);
+  RUN(test_tab_strip_visibility_and_empty_focus);
+  RUN(test_tab_strip_theme_and_scale);
   RUN(test_textfield_editing);
   RUN(test_textfield_selection_clipboard);
   RUN(test_textfield_password_masking);
@@ -7644,6 +11777,7 @@ int main() {
   RUN(test_theme_override);
   RUN(test_a11y_snapshot);
   RUN(test_a11y_actions);
+  RUN(test_a11y_change_notifications);
   RUN(test_ime_composition);
   RUN(test_loop_core_one_shot_ordering);
   RUN(test_loop_core_cancel);
@@ -7661,6 +11795,7 @@ int main() {
   RUN(test_scroll_view_bubbling);
   RUN(test_scroll_view_not_scrollable_bubbles);
   RUN(test_list_view_virtualization);
+  RUN(test_list_a11y);
   RUN(test_list_view_append_is_incremental);
   RUN(test_list_view_insert_keeps_prefix);
   RUN(test_list_view_factory_change_remeasures);
@@ -7711,6 +11846,14 @@ int main() {
   RUN(test_menu_dispatch_and_escape);
   RUN(test_menu_submenu_cascade);
   RUN(test_context_menu_layer);
+  RUN(test_menu_a11y);
+  RUN(test_menu_keyboard_navigation);
+  RUN(test_menu_keyboard_submenus);
+  RUN(test_menu_space_preserves_text);
+  RUN(test_menu_keyboard_handler_lifetime);
+  RUN(test_menu_bar_keyboard);
+  RUN(test_menu_keyboard_highlight_paint);
+  RUN(test_menu_a11y_focus_notifications);
   RUN(test_split_view);
   RUN(test_split_cursor);
   RUN(test_split_view_vertical);
@@ -7734,6 +11877,7 @@ int main() {
   RUN(test_combobox_popup);
   RUN(test_combobox_arrow_width);
   RUN(test_tabs);
+  RUN(test_compact_metric_overrides);
   RUN(test_progress_slider_groupbox);
   RUN(test_root_input_block);
   RUN(test_text_layout_malformed_utf8);

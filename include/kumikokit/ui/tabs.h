@@ -27,6 +27,11 @@ class Tabs : public View {
   const std::string& tab_label(int index) const;
   Rect tab_rect(int index) const;
   Rect panel_rect() const;
+  // Page content insets inside the tab panel; defaults 12 and 9.
+  void set_page_inset(float inset);
+  float page_inset() const { return page_inset_; }
+  void set_page_top_offset(float offset);
+  float page_top_offset() const { return page_top_offset_; }
 
   void layout() override;
   void on_paint(Canvas& canvas) override;
@@ -54,8 +59,12 @@ class Tabs : public View {
 
   float tab_width(int index) const;
 
+  static constexpr float kDefaultPageInset = 12.0f;
+  static constexpr float kDefaultPageTopOffset = 9.0f;
   std::vector<Tab> tabs_;
   int selected_ = 0;
+  float page_inset_ = kDefaultPageInset;
+  float page_top_offset_ = kDefaultPageTopOffset;
   std::function<void(int)> on_changed_;
 };
 

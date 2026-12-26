@@ -464,12 +464,15 @@ class Win32Window final : public Window {
 #if KUMIKOKIT_WIN32_NATIVE_CANVAS
         if (device_lost) InvalidateRect(hwnd, nullptr, FALSE);
 #endif
+        if (owns(hwnd)) a11y_window_stale(hwnd);
         return 0;
       }
 
       case WM_SIZE: {
+        const HWND hwnd = hwnd_;
         Size s = client_size();
         delegate_.on_resize(s);
+        if (owns(hwnd)) a11y_window_stale(hwnd);
         return 0;
       }
 

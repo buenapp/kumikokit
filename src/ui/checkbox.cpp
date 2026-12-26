@@ -22,6 +22,7 @@ CheckBox::CheckBox(std::string label, bool checked)
 void CheckBox::set_label(std::string label) {
   if (label_ == label) return;
   label_ = std::move(label);
+  a11y::notify(*this, a11y::Change::Name);
   invalidate();
 }
 
@@ -29,6 +30,7 @@ void CheckBox::set_checked(bool checked) {
   if (checked_ == checked && !mixed_) return;
   checked_ = checked;
   mixed_ = false;
+  a11y::notify(*this, a11y::Change::Checked | a11y::Change::Value);
   invalidate();
 }
 
@@ -36,6 +38,7 @@ void CheckBox::set_indeterminate(bool mixed) {
   if (mixed_ == mixed) return;
   mixed_ = mixed;
   if (mixed) checked_ = false;
+  a11y::notify(*this, a11y::Change::Checked | a11y::Change::Value);
   invalidate();
 }
 
@@ -43,6 +46,7 @@ void CheckBox::set_enabled(bool enabled) {
   if (enabled_ == enabled) return;
   enabled_ = enabled;
   if (!enabled_) hovered_ = false;
+  a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
 }
 
@@ -54,6 +58,7 @@ void CheckBox::toggle() {
   } else {
     checked_ = !checked_;
   }
+  a11y::notify(*this, a11y::Change::Checked | a11y::Change::Value);
   invalidate();
   if (on_toggled_) on_toggled_(checked_);
 }

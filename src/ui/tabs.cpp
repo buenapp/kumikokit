@@ -13,8 +13,6 @@ namespace {
 constexpr float kTabTop = 27.0f;
 constexpr float kTabStartX = 0.0f;
 constexpr float kTabFontSize = 12.0f;
-constexpr float kPageInset = 12.0f;
-constexpr float kPageTopOffset = 9.0f;
 }  // namespace
 
 View* Tabs::add_tab(std::string label, std::unique_ptr<View> content) {
@@ -24,6 +22,7 @@ View* Tabs::add_tab(std::string label, std::unique_ptr<View> content) {
   const int index = static_cast<int>(tabs_.size()) - 1;
   raw->set_visible(index == selected_);
   if (size().w > 1 && size().h > 1) layout();
+  a11y::notify(*this, a11y::Change::Structure | a11y::Change::Value);
   invalidate();
   return raw;
 }
@@ -55,6 +54,22 @@ Rect Tabs::panel_rect() const {
   return {0.0f, kTabTop, s.w, s.h - kTabTop};
 }
 
+void Tabs::set_page_inset(float inset) {
+  inset = std::max(0.0f, inset);
+  if (page_inset_ == inset) return;
+  page_inset_ = inset;
+  layout();
+  invalidate();
+}
+
+void Tabs::set_page_top_offset(float offset) {
+  offset = std::max(0.0f, offset);
+  if (page_top_offset_ == offset) return;
+  page_top_offset_ = offset;
+  layout();
+  invalidate();
+}
+
 void Tabs::set_selected(int index) {
   if (index < 0 || index >= static_cast<int>(tabs_.size()))
     return;
@@ -63,6 +78,7 @@ void Tabs::set_selected(int index) {
   for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
     tabs_[i].page->set_visible(i == selected_);
   }
+  a11y::notify(*this, a11y::Change::Selection | a11y::Change::Value);
   layout();
   invalidate();
   if (on_changed_) on_changed_(selected_);
@@ -86,10 +102,10 @@ void Tabs::layout() {
   const Rect panel = panel_rect();
   for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
     View* page = tabs_[i].page;
-    const float px = kPageInset;
-    const float py = panel.y + kPageTopOffset;
-    const float pw = std::max(0.0f, s.w - 2.0f * kPageInset);
-    const float ph = std::max(0.0f, s.h - py - kPageInset);
+    const float px = page_inset_;
+    const float py = panel.y + page_top_offset_;
+    const float pw = std::max(0.0f, s.w - 2.0f * page_inset_);
+    const float ph = std::max(0.0f, s.h - py - page_inset_);
     page->set_bounds({px, py, pw, ph});
   }
   View::layout();

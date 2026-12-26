@@ -14,6 +14,8 @@ struct MenuItem {
   std::string label;
   std::string shortcut;  // display hint only ("Ctrl+Q"); keys stay app-side
   bool enabled = true;
+  // Checked state. MenuItem has no separate checkable flag, so false cannot
+  // distinguish an unchecked checkable item from a plain item.
   bool checked = false;
   bool separator = false;
   std::vector<MenuItem> submenu;

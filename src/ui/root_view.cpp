@@ -191,6 +191,11 @@ bool RootView::dispatch_key(const KeyEvent& e) {
     focus_trap_->on_key(e);
     return true;
   }
+  if (!handled && e.kind == KeyKind::Down) {
+    for (const auto& child : children()) {
+      if (child->on_root_key(e)) return true;
+    }
+  }
   return handled;
 }
 
@@ -199,6 +204,8 @@ bool RootView::set_focus(View* v) {
   if (v == focused_) return true;
   View* old = focused_;
   focused_ = v;
+  if (old) a11y::notify(*old, a11y::Change::Focused);
+  if (v) a11y::notify(*v, a11y::Change::Focused);
   // Either callback may delete its view or move the focus again, so neither
   // view is touched after its callback.
   if (old) old->invalidate();

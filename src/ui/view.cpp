@@ -49,6 +49,7 @@ std::unique_ptr<View> View::remove_child(View* child) {
   std::unique_ptr<View> owned = std::move(*it);
   children_.erase(it);
   if (r) {
+    a11y::notify(*this, a11y::Change::Structure);
     report_removed(owned.get(), *r);
     // The detached subtree is no longer painted; invalidate the area it
     // occupied while its parent chain still maps to device pixels.
@@ -120,6 +121,7 @@ View* View::hit_test(Point p) {
 void View::set_visible(bool v) {
   if (visible_ == v) return;
   visible_ = v;
+  if (parent_) a11y::notify(*parent_, a11y::Change::Structure);
   invalidate();
   if (visible_) return;
   if (RootView* r = root()) r->release_subtree(this);  // may delete this

@@ -29,7 +29,9 @@
 #include "kumikokit/ui/scrollview.h"
 #include "kumikokit/ui/slider.h"
 #include "kumikokit/ui/switch.h"
+#include "kumikokit/ui/tab_strip.h"
 #include "kumikokit/ui/tabs.h"
+#include "kumikokit/ui/toolbar_button.h"
 #include "kumikokit/ui/textarea.h"
 #include "kumikokit/ui/textfield.h"
 #include "kumikokit/ui/textview.h"
@@ -1231,6 +1233,7 @@ class GalleryContent final : public View {
     build_selection();
     build_tabs();
     build_menus();
+    build_toolbar_strip();
     progress_timer_ = set_timer(
         std::chrono::milliseconds(900),
         [this] {
@@ -1257,7 +1260,7 @@ class GalleryContent final : public View {
     }
   }
 
-  float preferred_height_for_width(float) const override { return 942.0f; }
+  float preferred_height_for_width(float) const override { return 1050.0f; }
 
   float category_y(const std::string& category) const {
     if (category == "Text & Inputs") return std::max(0.0f, text_group_->bounds().y - 14.0f);
@@ -1306,6 +1309,9 @@ class GalleryContent final : public View {
     y += 250.0f + gap;
     menus_group_->set_bounds({x_right, y, right_w, 229.0f});
     layout_menus();
+    y += 229.0f + gap;
+    toolbar_tabs_group_->set_bounds({x_right, y, right_w, 164.0f});
+    layout_toolbar_strip();
     View::layout();
   }
 
@@ -1678,6 +1684,127 @@ class GalleryContent final : public View {
     menus_note_->set_bounds({inner_x, 140.0f, inner_w, 58.0f});
   }
 
+  // --- Toolbar buttons & document tab strip card ------------------------
+  void build_toolbar_strip() {
+    toolbar_tabs_group_ = add_group("Toolbar & Document Tabs");
+    toolbar_subhead_ =
+        add_label(toolbar_tabs_group_, "TOOLBAR BUTTONS", 10.5f, true, true);
+    const auto draw_connect = [](Canvas& c, const Rect& r, Color color) {
+      const float cx = r.x + r.w * 0.5f;
+      const float cy = r.y + r.h * 0.5f;
+      c.stroke_rounded_rect({cx - 6.0f, cy - 3.0f, 7.0f, 6.0f}, 2.0f, color,
+                            1.4f);
+      c.stroke_rounded_rect({cx - 1.0f, cy - 3.0f, 7.0f, 6.0f}, 2.0f, color,
+                            1.4f);
+      c.stroke_line({cx - 2.0f, cy}, {cx + 2.0f, cy}, color, 1.3f);
+    };
+    const auto draw_disconnect = [](Canvas& c, const Rect& r, Color color) {
+      const float cx = r.x + r.w * 0.5f;
+      const float cy = r.y + r.h * 0.5f;
+      c.stroke_line({cx - 4.5f, cy - 4.5f}, {cx + 4.5f, cy + 4.5f}, color,
+                    1.5f);
+      c.stroke_line({cx + 4.5f, cy - 4.5f}, {cx - 4.5f, cy + 4.5f}, color,
+                    1.5f);
+    };
+    const auto draw_lock = [](Canvas& c, const Rect& r, Color color) {
+      const float cx = r.x + r.w * 0.5f;
+      const float cy = r.y + r.h * 0.5f;
+      stroke_arc(c, {cx, cy - 1.0f}, 4.0f, 200.0f, 340.0f, color, 1.4f);
+      c.stroke_rect({cx - 5.0f, cy - 1.0f, 10.0f, 8.0f}, color, 1.4f);
+      c.fill_rect({cx - 1.0f, cy + 2.0f, 2.0f, 3.0f}, color);
+    };
+
+    connect_btn_ = toolbar_tabs_group_->add_child(
+        std::make_unique<ToolbarButton>(
+            ToolbarButton::IconDraw(draw_connect), "Connect..."));
+    connect_btn_->set_emphasized(true);
+    connect_btn_->set_on_click([this] {
+      status("Toolbar button: Connect");
+    });
+    disconnect_btn_ = toolbar_tabs_group_->add_child(
+        std::make_unique<ToolbarButton>(
+            ToolbarButton::IconDraw(draw_disconnect), "Disconnect"));
+    disconnect_btn_->set_on_click([this] {
+      status("Toolbar button: Disconnect");
+    });
+    new_key_btn_ = toolbar_tabs_group_->add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Plus, "New Key..."));
+    new_key_btn_->set_on_click([this] {
+      status("Toolbar button: New Key");
+    });
+    read_only_btn_ = toolbar_tabs_group_->add_child(
+        std::make_unique<ToolbarButton>(ToolbarButton::IconDraw(draw_lock),
+                                        "Read-only"));
+    read_only_btn_->set_checkable(true);
+    read_only_btn_->set_checked(false);
+    read_only_btn_->set_on_click([this] {
+      status(std::string("Toolbar button: Read-only ") +
+             (read_only_btn_->checked() ? "on" : "off"));
+    });
+
+    tab_subhead_ = add_label(toolbar_tabs_group_, "DOCUMENT TAB STRIP",
+                             10.5f, true, true);
+    doc_tabs_ = {"Connection", "Server monitoring", "Keys", "Logs"};
+    tab_strip_ = toolbar_tabs_group_->add_child(std::make_unique<TabStrip>());
+    tab_strip_->set_accessible_name("Document tabs");
+    tab_strip_->set_items(doc_tabs_);
+    tab_strip_->set_on_changed([this](int index) {
+      status("Document tab: " + tab_strip_->title(index));
+    });
+    tab_strip_->set_on_close([this](int index) {
+      if (index < 0 || index >= static_cast<int>(doc_tabs_.size())) return;
+      const std::string title = doc_tabs_[index];
+      const int old_selected = tab_strip_->selected();
+      doc_tabs_.erase(doc_tabs_.begin() + index);
+      int next_selected = old_selected;
+      if (doc_tabs_.empty()) {
+        next_selected = -1;
+      } else if (index < old_selected) {
+        next_selected = old_selected - 1;
+      } else if (index == old_selected) {
+        next_selected =
+            std::min(index, static_cast<int>(doc_tabs_.size()) - 1);
+      }
+      tab_strip_->set_items(doc_tabs_, next_selected);
+      status("Closed document tab: " + title);
+    });
+    tab_strip_->set_on_add([this] {
+      doc_tabs_.push_back("Untitled " + std::to_string(next_doc_tab_++));
+      tab_strip_->set_items(doc_tabs_,
+                            static_cast<int>(doc_tabs_.size()) - 1);
+      status("Added document tab: " +
+             tab_strip_->title(tab_strip_->selected()));
+    });
+    tab_strip_->set_on_context([this](int index, Point point) {
+      if (index >= 0 && index < static_cast<int>(doc_tabs_.size()))
+        status("Document tab context: " + doc_tabs_[index]);
+      if (callbacks_.open_context_menu) callbacks_.open_context_menu(point);
+    });
+    tab_hint_ = add_label(
+        toolbar_tabs_group_,
+        "Close, add and right-click document tabs; Left/Right, Home/End "
+        "and Delete work from the keyboard.",
+        11.0f, false, true, true);
+  }
+
+  void layout_toolbar_strip() {
+    const float w = toolbar_tabs_group_->size().w;
+    const float inner_x = 13.0f;
+    const float inner_w = std::max(160.0f, w - 26.0f);
+    toolbar_subhead_->set_bounds({inner_x, 21.0f, inner_w, 13.0f});
+    const float gap = 6.0f;
+    const float btn_w = std::max(72.0f, (inner_w - 3.0f * gap) / 4.0f);
+    ToolbarButton* buttons[] = {connect_btn_, disconnect_btn_, new_key_btn_,
+                                read_only_btn_};
+    for (int i = 0; i < 4; ++i)
+      buttons[i]->set_bounds(
+          {inner_x + static_cast<float>(i) * (btn_w + gap), 36.0f, btn_w,
+           28.0f});
+    tab_subhead_->set_bounds({inner_x, 74.0f, inner_w, 13.0f});
+    tab_strip_->set_bounds({inner_x, 92.0f, inner_w, 30.0f});
+    tab_hint_->set_bounds({inner_x, 128.0f, inner_w, 26.0f});
+  }
+
   GalleryCallbacks callbacks_;
 
   GroupBox* buttons_group_ = nullptr;
@@ -1747,6 +1874,18 @@ class GalleryContent final : public View {
   Label* tooltip_hint_ = nullptr;
   InfoStripView* info_strip_ = nullptr;
   Label* menus_note_ = nullptr;
+
+  GroupBox* toolbar_tabs_group_ = nullptr;
+  Label* toolbar_subhead_ = nullptr;
+  ToolbarButton* connect_btn_ = nullptr;
+  ToolbarButton* disconnect_btn_ = nullptr;
+  ToolbarButton* new_key_btn_ = nullptr;
+  ToolbarButton* read_only_btn_ = nullptr;
+  Label* tab_subhead_ = nullptr;
+  TabStrip* tab_strip_ = nullptr;
+  Label* tab_hint_ = nullptr;
+  std::vector<std::string> doc_tabs_;
+  int next_doc_tab_ = 1;
 };
 
 // --- Root shell ------------------------------------------------------------

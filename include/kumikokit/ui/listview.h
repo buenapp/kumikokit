@@ -7,6 +7,8 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "kumikokit/color.h"
@@ -67,6 +69,12 @@ class ListView : public View {
     }
     // Fills a (possibly recycled) row view with the data at `index`.
     virtual void bind_row(View& row, size_t index) = 0;
+    // Optional stable row identity used by accessibility collection
+    // metadata. Zero means unset. index_of() is the reverse lookup and
+    // returns kNoIndex when the id is unknown.
+    static constexpr size_t kNoIndex = static_cast<size_t>(-1);
+    virtual uint64_t item_id(size_t /*index*/) const { return 0; }
+    virtual size_t index_of(uint64_t /*item_id*/) const { return kNoIndex; }
   };
 
   void set_model(Model* model);  // not owned
@@ -76,6 +84,18 @@ class ListView : public View {
   void set_background(Color color) {
     background_ = color;
     invalidate();
+  }
+
+  // Single-row selection state. Selecting a row through accessibility or
+  // set_selected_row updates SimpleListRow views automatically and reports
+  // through on_selection_changed. Row indices clamp to no selection when
+  // out of range.
+  std::optional<size_t> selected_row() const { return selected_row_; }
+  void set_selected_row(std::optional<size_t> row);
+  void clear_selection() { set_selected_row(std::nullopt); }
+  void set_on_selection_changed(
+      std::function<void(std::optional<size_t>)> cb) {
+    on_selection_changed_ = std::move(cb);
   }
 
   // Model data changed: drops every cached height. Without estimates this
@@ -153,6 +173,11 @@ class ListView : public View {
 
   bool a11y_exposed() const override { return true; }
   a11y::Role a11y_role() const override { return a11y::Role::List; }
+  std::string a11y_value() const override;
+  a11y::Action a11y_actions() const override;
+  bool a11y_perform(a11y::Action action, std::string_view value,
+                    double number) override;
+  size_t a11y_item_count() const override { return row_count(); }
 
  private:
   static constexpr size_t kNoRebind = static_cast<size_t>(-1);
@@ -187,6 +212,8 @@ class ListView : public View {
   ScrollAnchor capture_scroll_anchor() const;
   void relayout_anchored(const ScrollAnchor& anchor, size_t anchor_row,
                          bool keep_anchor);
+  void update_row_a11y(View& row, size_t index);
+  void sync_realized_selection();
 
   Model* model_ = nullptr;
   std::function<std::unique_ptr<View>()> factory_;
@@ -219,6 +246,40 @@ class ListView : public View {
   std::map<size_t, View*> active_;  // index -> row (owned as children)
   std::vector<std::unique_ptr<View>> pool_;
   std::optional<Color> background_;
+  std::optional<size_t> selected_row_;
+  std::optional<uint64_t> selected_item_id_;
+  std::function<void(std::optional<size_t>)> on_selection_changed_;
+  bool simple_rows_ = false;
+};
+
+// Opt-in row view for lists whose rows only need a text label. Exposes
+// Role::ListItem with the label as its name and Select action; when created
+// by a ListView, selecting it updates the list's selected_row() and the
+// selected state follows the list.
+class SimpleListRow : public View {
+ public:
+  explicit SimpleListRow(std::string label = {});
+  void set_label(std::string label);
+  const std::string& label() const { return label_; }
+  void set_selected(bool selected);
+  bool selected() const { return selected_; }
+  void set_on_select(std::function<void()> cb);
+
+  bool a11y_exposed() const override { return true; }
+  a11y::Role a11y_role() const override { return a11y::Role::ListItem; }
+  std::string a11y_name() const override { return label_; }
+  bool a11y_selected() const override { return selected_; }
+  a11y::Action a11y_actions() const override { return a11y::Action::Select; }
+  bool a11y_perform(a11y::Action action, std::string_view value,
+                    double number) override;
+  void on_paint(Canvas& canvas) override;
+
+ private:
+  friend class ListView;
+  std::string label_;
+  bool selected_ = false;
+  std::function<void()> on_select_;
+  std::function<void()> list_select_;
 };
 
 }  // namespace kumiko

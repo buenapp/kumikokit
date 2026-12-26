@@ -14,6 +14,7 @@ void ProgressBar::set_value(float value) {
   const float clamped = std::clamp(value, 0.0f, 1.0f);
   if (value_ == clamped) return;
   value_ = clamped;
+  a11y::notify(*this, a11y::Change::Value);
   invalidate();
 }
 

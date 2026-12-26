@@ -630,20 +630,25 @@ TextArea::~TextArea() {
 }
 
 void TextArea::set_text(std::string text) {
-  edit_.set_text(normalize_newlines(text));
+  const std::string normalized = normalize_newlines(text);
+  const bool changed = edit_.text() != normalized;
+  edit_.set_text(normalized);
   impl_->scroll_offset = 0;
   impl_->click_count = 0;
   impl_->has_desired_x = false;
   impl_->caret_side = 0;
   layout_changed();
   scroll_to_caret();
+  if (changed) a11y::notify(*this, a11y::Change::Value | a11y::Change::Text);
   invalidate();
 }
 
 const std::string& TextArea::text() const { return edit_.text(); }
 
 void TextArea::set_placeholder(std::string text) {
+  const bool changed = placeholder_ != text;
   placeholder_ = std::move(text);
+  if (changed) a11y::notify(*this, a11y::Change::Name);
   if (edit_.text().empty()) invalidate();
 }
 
@@ -654,6 +659,7 @@ void TextArea::set_enabled(bool enabled) {
     impl_->dragging = false;
     if (focused_) ime_composition_cancel();
   }
+  a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
 }
 
@@ -695,6 +701,7 @@ void TextArea::select_all() {
   impl_->caret_side = 0;
   impl_->follow_caret_pending = true;
   scroll_to_caret();
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 
@@ -799,6 +806,7 @@ void TextArea::ime_composition_begin() {
   impl_->set_scroll(impl_->scroll_offset);
   impl_->follow_caret_pending = true;
   scroll_to_caret();
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 
@@ -823,6 +831,7 @@ void TextArea::ime_composition_update(const IMEComposition& comp) {
   scroll_to_caret();
   if (has_parent && std::fabs(height_now() - old_height) > 0.01f)
     parent()->layout();
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 
@@ -841,6 +850,7 @@ void TextArea::ime_composition_cancel() {
   composition_ = {};
   impl_->clear_composition();
   impl_->set_scroll(impl_->scroll_offset);
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 
@@ -1383,6 +1393,7 @@ void TextArea::scroll_to_caret() {
 }
 
 void TextArea::changed() {
+  a11y::notify(*this, a11y::Change::Value | a11y::Change::Text);
   invalidate();
   if (on_changed_) {
     const auto cb = on_changed_;
@@ -1456,6 +1467,7 @@ void TextArea::set_caret(size_t pos, bool selecting) {
   impl_->caret_side = 0;
   impl_->follow_caret_pending = true;
   scroll_to_caret();
+  a11y::notify(*this, a11y::Change::Text);
   invalidate();
 }
 

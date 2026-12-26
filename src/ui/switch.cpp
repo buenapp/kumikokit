@@ -23,12 +23,14 @@ Switch::Switch(std::string label, bool on)
 void Switch::set_label(std::string label) {
   if (label_ == label) return;
   label_ = std::move(label);
+  a11y::notify(*this, a11y::Change::Name);
   invalidate();
 }
 
 void Switch::set_on(bool on) {
   if (on_ == on) return;
   on_ = on;
+  a11y::notify(*this, a11y::Change::Checked | a11y::Change::Value);
   invalidate();
 }
 
@@ -36,12 +38,14 @@ void Switch::set_enabled(bool enabled) {
   if (enabled_ == enabled) return;
   enabled_ = enabled;
   if (!enabled_) hovered_ = false;
+  a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
 }
 
 void Switch::toggle() {
   if (!enabled_) return;
   on_ = !on_;
+  a11y::notify(*this, a11y::Change::Checked | a11y::Change::Value);
   invalidate();
   if (on_toggled_) on_toggled_(on_);
 }

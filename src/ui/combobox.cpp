@@ -164,6 +164,8 @@ std::string ComboBox::a11y_name() const {
 void ComboBox::set_items(std::vector<std::string> items) {
   items_ = std::move(items);
   if (selected_ >= static_cast<int>(items_.size())) selected_ = -1;
+  a11y::notify(*this, a11y::Change::Value | a11y::Change::Name |
+                           a11y::Change::Structure);
   invalidate();
 }
 
@@ -172,6 +174,8 @@ void ComboBox::set_selected(int index) {
     index = -1;
   if (selected_ == index) return;
   selected_ = index;
+  a11y::notify(*this, a11y::Change::Selection | a11y::Change::Value |
+                           a11y::Change::Name);
   invalidate();
 }
 
@@ -182,6 +186,7 @@ void ComboBox::set_enabled(bool enabled) {
     hovered_ = false;
     if (popup_) popup_->close();
   }
+  a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
 }
 
@@ -209,6 +214,10 @@ void ComboBox::choose(int index) {
     return;
   const bool changed = index != selected_;
   selected_ = index;
+  if (changed) {
+    a11y::notify(*this, a11y::Change::Selection | a11y::Change::Value |
+                             a11y::Change::Name);
+  }
   invalidate();
   if (changed && on_changed_) on_changed_(selected_, items_[selected_]);
 }
@@ -253,10 +262,14 @@ void ComboBox::open() {
   auto layer = std::make_unique<Popup>(this, selected_);
   layer->set_popup_rect({x, y, w, h});
   popup_ = layer.get();
-  popup_->set_on_destroyed([this] { popup_ = nullptr; });
+  popup_->set_on_destroyed([this] {
+    popup_ = nullptr;
+    a11y::notify(*this, a11y::Change::Expanded);
+  });
   popup_->set_bounds({0, 0, r->size().w, r->size().h});
   r->add_child(std::move(layer));
   popup_->grab_focus();
+  a11y::notify(*this, a11y::Change::Expanded);
   invalidate();
 }
 

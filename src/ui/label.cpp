@@ -8,8 +8,10 @@ namespace kumiko {
 Label::Label(std::string text) : text_(std::move(text)) {}
 
 void Label::set_text(std::string text) {
+  if (text == text_) return;
   text_ = std::move(text);
   laid_width_ = -1;
+  a11y::notify(*this, a11y::Change::Name);
   invalidate();
 }
 

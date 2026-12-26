@@ -11,13 +11,14 @@ headless test suite.
   embedding surface (Win32 implemented).
 * **View tree**: layout, damage tracking, clipping, focus traversal/traps,
   pointer grab, hover tracking, wheel bubbling.
-* **Widgets**: Button, IconButton, TextField (selection, clipboard, password
-  masking, IME), TextArea (multi-line wrapping, scrolling, undo/redo, IME),
-  CheckBox, RadioButton, Switch, ComboBox, Tabs, ProgressBar,
-  Slider, GroupBox, Tooltip, Label, TextView, ImageView, ScrollView,
-  virtualized ListView, SplitView, and styleable tree-row helpers with
-  native OS folder icons (Win32, macOS, Unix icon themes, Haiku Tracker)
-  and an optional icon provider.
+* **Widgets**: Button, IconButton, ToolbarButton, TextField (selection,
+  clipboard, password masking, IME), TextArea (multi-line wrapping,
+  scrolling, undo/redo, IME), CheckBox, RadioButton, Switch, ComboBox, Tabs,
+  document TabStrip (closable and addable tabs with overflow scrolling),
+  ProgressBar, Slider, GroupBox, Tooltip, Label, TextView, ImageView,
+  ScrollView, virtualized ListView, SplitView, and styleable tree-row
+  helpers with native OS folder icons (Win32, macOS, Unix icon themes,
+  Haiku Tracker) and an optional icon provider.
 * **Chrome**: owner-drawn and native menus, submenus, context menus, overlay
   layers, modal dialogs, confirm dialogs and native confirm windows.
 * **File dialogs**: `show_open_file_dialog` (`kumikokit/file_dialog.h`) with

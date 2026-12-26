@@ -50,6 +50,14 @@ bool ScrollView::take_bottom_scroll_request() {
   return requested;
 }
 
+void ScrollView::set_scrollbar_width(float width) {
+  width = std::max(0.0f, width);
+  if (scrollbar_width_ == width) return;
+  scrollbar_width_ = width;
+  update_content_bounds();
+  invalidate();
+}
+
 void ScrollView::set_scrollbar_track_color(Color color) {
   scrollbar_track_color_ = color;
   invalidate();
@@ -80,7 +88,7 @@ void ScrollView::update_content_bounds() {
   if (!contents_) return;
   const float vw = size().w;
   const float vh = size().h;
-  float strip_w = vw - kScrollbarWidth;
+  float strip_w = vw - scrollbar_width_;
   if (strip_w < 0.0f) strip_w = vw;
   const bool has_strip = strip_w < vw;
 
@@ -229,8 +237,8 @@ void ScrollView::update_content_bounds() {
 }
 
 Rect ScrollView::scrollbar_track_rect() const {
-  if (!scrollable()) return {};
-  return {size().w - kScrollbarWidth, 0, kScrollbarWidth, size().h};
+  if (!scrollable() || scrollbar_width_ <= 0.0f) return {};
+  return {size().w - scrollbar_width_, 0, scrollbar_width_, size().h};
 }
 
 Rect ScrollView::scrollbar_thumb_rect() const {
@@ -250,7 +258,7 @@ void ScrollView::on_paint(Canvas& canvas) {
   const Size s = size();
   canvas.fill_rect({0, 0, s.w, s.h},
                    background_ ? *background_ : tc.panel);
-  if (!scrollable()) return;
+  if (!scrollable() || scrollbar_width_ <= 0.0f) return;
   const Rect track = scrollbar_track_rect();
   const Color track_fill =
       scrollbar_track_color_.value_or(mix(tc.chrome, tc.panel, 0.35f));

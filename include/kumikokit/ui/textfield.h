@@ -53,6 +53,9 @@ class TextField : public View, public IMETarget {
   // still work.
   void set_password(bool password);
   bool password() const { return password_; }
+  // Horizontal inset for text, caret, selection and IME geometry; default 10.
+  void set_padding(float horizontal);
+  float padding() const { return padding_; }
   void set_on_changed(std::function<void(const std::string&)> cb);
   void set_on_submit(std::function<void(const std::string&)> cb);
 
@@ -127,6 +130,7 @@ class TextField : public View, public IMETarget {
   std::function<void(const std::string&)> on_changed_;
   std::function<void(const std::string&)> on_submit_;
   Clipboard* clipboard_ = nullptr;
+  float padding_ = kPadX;
   float scroll_x_ = 0;
   bool password_ = false;
   bool enabled_ = true;
