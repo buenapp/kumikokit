@@ -14,6 +14,11 @@ struct MouseEvent {
   Point pos;  // logical
   MouseButton button = MouseButton::None;
   float wheel_delta = 0;  // in wheel lines, positive = up
+  // Click count for MouseKind::Down: 1 is a single click, 2 double, 3
+  // triple, and 4, 5, ... continuing fast clicks. It is 0 for Up, Move,
+  // Leave and Wheel. A hand-built Down left at 0 is treated as a single
+  // click.
+  int click_count = 0;
 };
 
 enum class KeyKind { Down, Char, Up };
@@ -30,6 +35,9 @@ struct KeyEvent {
   // native editing chords (Cmd+C/V/X/A on macOS/Haiku, Ctrl elsewhere)
   // work on every backend.
   bool accel = false;
+  // True when this Down repeats a key that is still held. The initial press
+  // of a key has false.
+  bool repeat = false;
 };
 
 // Well-known virtual keys (mapped per platform; values are kumikokit-internal).

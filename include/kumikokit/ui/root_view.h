@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "kumikokit/ui/view.h"
@@ -26,6 +27,7 @@ struct Damage {
 class RootView : public View {
  public:
   RootView();
+  ~RootView() override;
 
   RootView* root() override { return this; }
 
@@ -38,7 +40,22 @@ class RootView : public View {
   // Entry points for the platform layer (window coordinates).
   void dispatch_paint(Canvas& canvas);
   void dispatch_mouse(const MouseEvent& e);
+  // Internal: redelivers a press that dismissed an overlay to the view
+  // underneath. It arrives as a fresh single click while the backend's
+  // continuing raw count is kept for later clicks.
+  void dispatch_mouse_forwarded(const MouseEvent& e);
   bool dispatch_key(const KeyEvent& e);
+  // Restarts click counting for this window when `view` was the last click
+  // target: the next button press arrives with click_count 1 and following
+  // presses count up from there. Another view target or button also
+  // restarts. TextArea calls this when its text is replaced or it loses
+  // focus.
+  void reset_click_count(const View* view);
+  // Called by backends before a focused input method consumes a key event
+  // instead of dispatch_key. Updates the held-Space state and returns true
+  // for a repeat of a Space press that moved focus, whose inserted Space
+  // text must be dropped.
+  bool note_ime_key(const KeyEvent& e);
   // Blocks pointer/keyboard input while a modal native dialog is open.
   // Blocking cancels a press in progress: its release will not arrive here.
   void set_input_blocked(bool blocked);
@@ -95,8 +112,16 @@ class RootView : public View {
   void notify_damage();
   void cancel_press();
   void update_cursor(CursorShape shape);
+  bool update_held_space(const KeyEvent& e);
+  int click_count_for(const MouseEvent& e, uint64_t target_id);
 
   View* mouse_target_ = nullptr;  // implicit grab while a button is down
+  uint64_t last_click_target_ = 0;
+  int last_click_button_ = 0;
+  int last_click_raw_ = 0;
+  int last_click_delivered_ = 0;
+  bool has_click_ = false;
+  bool click_reset_ = false;
   View* hovered_ = nullptr;
   View* focused_ = nullptr;
   View* focus_trap_ = nullptr;
@@ -104,9 +129,17 @@ class RootView : public View {
   Damage damage_;
   double damage_scale_ = 1.0;
   bool input_blocked_ = false;
+  // A Space press whose handled Down moved focus (or whose handled Char
+  // moved focus) suppresses Space repeats of that press until it ends.
+  // dispatch_key uses space_drop_char_ for the pending Char; input methods
+  // ask note_ime_key() when insertText delivers the repeat directly.
+  bool space_suppress_ = false;
+  bool space_drop_char_ = false;
   CursorShape cursor_shape_ = CursorShape::Default;
   std::function<void()> invalidate_cb_;
   std::function<void(CursorShape)> cursor_cb_;
+  // Lets dispatch_key notice that a handler deleted this RootView.
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
 }  // namespace kumiko

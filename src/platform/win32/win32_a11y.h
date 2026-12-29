@@ -20,6 +20,13 @@ LRESULT a11y_wm_getobject(HWND hwnd, WindowDelegate& delegate, WPARAM wp,
 // one fresh snapshot. Called when the window paints or changes size.
 void a11y_window_stale(HWND hwnd);
 
+// Window focus callbacks, called from the UI thread on WM_SETFOCUS and
+// WM_KILLFOCUS. A focus gain raises one focus event for the focused control
+// (or the window) after pending UI focus changes settle; no provider or
+// snapshot is created when no client is listening.
+void a11y_window_focus_gained(HWND hwnd, WindowDelegate& delegate);
+void a11y_window_focus_lost(HWND hwnd);
+
 // Disconnects providers that clients still hold for `hwnd`: they outlive
 // the window and its delegate. Call while handling WM_DESTROY.
 void a11y_window_destroyed(HWND hwnd);

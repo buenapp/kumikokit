@@ -169,6 +169,7 @@ class View {
   virtual bool a11y_expanded() const { return false; }
   virtual bool a11y_editable() const { return false; }
   virtual bool a11y_read_only() const { return false; }
+  virtual bool a11y_password() const { return false; }
   virtual bool a11y_modal() const { return false; }
   virtual bool a11y_default_action() const { return false; }
   // Optional numeric range (Slider, ProgressBar).

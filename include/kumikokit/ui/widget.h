@@ -52,6 +52,11 @@ class Widget final : public WindowDelegate {
 
   void show();
   void close();
+  // Consulted before a user close request is accepted: true lets the window
+  // close and false keeps it open. Widget::close() does not ask.
+  void set_on_close_request(std::function<bool()> cb) {
+    on_close_request_ = std::move(cb);
+  }
   // One-shot callback posted after the native window has been closed
   // (titlebar close, Escape, or Widget::close()).
   void set_on_close(std::function<void()> cb) {
@@ -70,6 +75,7 @@ class Widget final : public WindowDelegate {
   void on_resize(Size logical_size) override;
   void on_mouse(const MouseEvent& e) override;
   void on_key(const KeyEvent& e) override;
+  bool note_ime_key(const KeyEvent& e) override;
   a11y::Node on_a11y_snapshot() override;
   bool on_a11y_action(uint64_t id, a11y::Action action,
                       std::string_view value, double number) override;
@@ -87,7 +93,9 @@ class Widget final : public WindowDelegate {
   View* contents_ = nullptr;
   MenuBarView* bar_ = nullptr;
   std::function<void()> on_close_;
+  std::function<bool()> on_close_request_;
   std::function<bool(const KeyEvent&)> on_key_hook_;
+  std::shared_ptr<char> lifetime_ = std::make_shared<char>(0);
   bool close_notified_ = false;
 };
 

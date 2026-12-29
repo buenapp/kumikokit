@@ -5,6 +5,7 @@
 #include "button_glyph.h"
 #include "kumikokit/canvas.h"
 #include "kumikokit/events.h"
+#include "kumikokit/measure.h"
 #include "kumikokit/theme.h"
 #include "kumikokit/ui/root_view.h"
 #include "widget_style.h"
@@ -13,13 +14,49 @@ namespace kumiko {
 
 namespace {
 constexpr float kFontSize = 12;
+constexpr FontSpec kLabelFont{kFontSize};
 constexpr float kIconSize = 16;
 constexpr float kIconGap = 5;
 constexpr float kEdgePad = 4;
+constexpr float kBaselineFactor = 0.35f;
 constexpr uint8_t kDisabledImageAlpha = 170;
 
 float overflow_start(float available, float extent) {
   return std::max(0.0f, std::min(kEdgePad, available - extent));
+}
+
+struct LabelMetrics {
+  float text_w = 0;
+  float line_h = 0;
+};
+
+enum class ContentKind { None, LabelOnly, IconOnly, Beside, Below };
+
+struct ContentGeometry {
+  ContentKind kind = ContentKind::None;
+  float content_w = 0;
+  float content_h = 0;
+};
+
+ContentGeometry content_geometry(bool has_icon, bool has_label,
+                                 ToolbarButton::LabelPlacement placement,
+                                 const LabelMetrics& label) {
+  if (!has_icon) {
+    if (!has_label) return {};
+    return {ContentKind::LabelOnly, label.text_w, label.line_h};
+  }
+  if (!has_label)
+    return {ContentKind::IconOnly, kIconSize, kIconSize};
+  if (placement == ToolbarButton::LabelPlacement::Beside)
+    return {ContentKind::Beside, kIconSize + kIconGap + label.text_w,
+            std::max(kIconSize, label.line_h)};
+  return {ContentKind::Below, std::max(kIconSize, label.text_w),
+          kIconSize + kIconGap + label.line_h};
+}
+
+Size natural_size_for(const ContentGeometry& geometry) {
+  return {geometry.content_w + 2 * kEdgePad,
+          geometry.content_h + 2 * kEdgePad};
 }
 }  // namespace
 
@@ -122,6 +159,17 @@ void ToolbarButton::set_enabled(bool enabled) {
   }
   a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
+}
+
+Size ToolbarButton::preferred_size() const {
+  const bool has_label = !label_.empty();
+  LabelMetrics label;
+  if (has_label) {
+    label.text_w = measure_ui_text(label_, kLabelFont);
+    label.line_h = ui_line_height(kLabelFont);
+  }
+  return natural_size_for(
+      content_geometry(has_icon(), has_label, label_placement_, label));
 }
 
 void ToolbarButton::click() {
@@ -260,48 +308,57 @@ void ToolbarButton::on_paint(Canvas& canvas) {
                              pressed_, focused, emphasized_,
                              checkable_ && checked_);
   const Color foreground = enabled_ ? theme.text : theme.text_disabled;
-  const bool label = !label_.empty();
-  if (!has_icon()) {
-    if (!label) return;
-    const float tw = canvas.measure_text(label_, kFontSize);
-    const float baseline = s.h * 0.5f + kFontSize * 0.35f;
-    const float x = tw <= s.w ? (s.w - tw) * 0.5f
-                              : overflow_start(s.w, 1.0f);
-    canvas.draw_text(label_, {x, baseline}, FontSpec{kFontSize}, foreground);
-    return;
+  const bool has_label = !label_.empty();
+  LabelMetrics label;
+  if (has_label) {
+    label.text_w = canvas.measure_text(label_, kLabelFont);
+    label.line_h = canvas.line_height(kLabelFont);
   }
-  const float icon_size = kIconSize;
-  if (!label) {
-    const float x = std::max(0.0f, (s.w - icon_size) * 0.5f);
-    const float y = std::max(0.0f, (s.h - icon_size) * 0.5f);
-    paint_icon(canvas, {x, y, icon_size, icon_size}, foreground);
-    return;
-  }
-  const float tw = canvas.measure_text(label_, kFontSize);
-  if (label_placement_ == LabelPlacement::Beside) {
-    const float content_w = icon_size + kIconGap + tw;
-    const float x0 = content_w <= s.w
-                         ? (s.w - content_w) * 0.5f
-                         : overflow_start(s.w, icon_size);
-    const float y0 = std::max(0.0f, (s.h - icon_size) * 0.5f);
-    paint_icon(canvas, {x0, y0, icon_size, icon_size}, foreground);
-    const float baseline = s.h * 0.5f + kFontSize * 0.35f;
-    canvas.draw_text(label_, {x0 + icon_size + kIconGap, baseline},
-                     FontSpec{kFontSize}, foreground);
-  } else {
-    const float line_h = canvas.line_height(kFontSize);
-    const float content_h = icon_size + kIconGap + line_h;
-    const float y0 = content_h <= s.h
-                         ? (s.h - content_h) * 0.5f
-                         : overflow_start(s.h, icon_size);
-    const float icon_x = std::max(0.0f, (s.w - icon_size) * 0.5f);
-    paint_icon(canvas, {icon_x, y0, icon_size, icon_size}, foreground);
-    const float text_x = tw <= s.w ? (s.w - tw) * 0.5f
-                                   : overflow_start(s.w, 1.0f);
-    const float baseline =
-        y0 + icon_size + kIconGap + line_h * 0.5f + kFontSize * 0.35f;
-    canvas.draw_text(label_, {text_x, baseline}, FontSpec{kFontSize},
-                     foreground);
+  const ContentGeometry geometry =
+      content_geometry(has_icon(), has_label, label_placement_, label);
+  switch (geometry.kind) {
+    case ContentKind::None:
+      return;
+    case ContentKind::LabelOnly: {
+      const float baseline = s.h * 0.5f + kFontSize * kBaselineFactor;
+      const float x = label.text_w <= s.w
+                          ? (s.w - label.text_w) * 0.5f
+                          : overflow_start(s.w, 1.0f);
+      canvas.draw_text(label_, {x, baseline}, kLabelFont, foreground);
+      return;
+    }
+    case ContentKind::IconOnly: {
+      const float x = std::max(0.0f, (s.w - kIconSize) * 0.5f);
+      const float y = std::max(0.0f, (s.h - kIconSize) * 0.5f);
+      paint_icon(canvas, {x, y, kIconSize, kIconSize}, foreground);
+      return;
+    }
+    case ContentKind::Beside: {
+      const float x0 = geometry.content_w <= s.w
+                           ? (s.w - geometry.content_w) * 0.5f
+                           : overflow_start(s.w, kIconSize);
+      const float y0 = std::max(0.0f, (s.h - kIconSize) * 0.5f);
+      paint_icon(canvas, {x0, y0, kIconSize, kIconSize}, foreground);
+      const float baseline = s.h * 0.5f + kFontSize * kBaselineFactor;
+      canvas.draw_text(label_, {x0 + kIconSize + kIconGap, baseline},
+                       kLabelFont, foreground);
+      return;
+    }
+    case ContentKind::Below: {
+      const float y0 = geometry.content_h <= s.h
+                           ? (s.h - geometry.content_h) * 0.5f
+                           : overflow_start(s.h, kIconSize);
+      const float icon_x = std::max(0.0f, (s.w - kIconSize) * 0.5f);
+      paint_icon(canvas, {icon_x, y0, kIconSize, kIconSize}, foreground);
+      const float text_x = label.text_w <= s.w
+                               ? (s.w - label.text_w) * 0.5f
+                               : overflow_start(s.w, 1.0f);
+      const float baseline = y0 + kIconSize + kIconGap +
+                             label.line_h * 0.5f +
+                             kFontSize * kBaselineFactor;
+      canvas.draw_text(label_, {text_x, baseline}, kLabelFont, foreground);
+      return;
+    }
   }
 }
 

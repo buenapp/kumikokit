@@ -35,13 +35,18 @@ loop services: portable LoopCore + per-backend hooks (src/core)
 
 * `kumiko::Window::create(WindowDesc, WindowDelegate&)` creates the native
   window; `WindowDesc` carries title, logical size, minimum size, PNG window
-  icon and dialog/owner hints.
+  icon and dialog/owner hints. `Window::set_title` changes the native title
+  after creation; invalid UTF-8 and embedded NUL bytes become U+FFFD, Wayland
+  shortens long titles at a UTF-8 boundary to fit its message limit, and the
+  accessible window name follows the title.
 * `WindowDelegate` receives `on_paint(Canvas&)`, `on_resize`, `on_mouse`,
   `on_key`, `on_close_requested`, accessibility snapshots and IME targets.
   `on_paint`, `on_resize`, `on_key`, `on_close_requested` and the `IMETarget`
   composition calls may close or delete the window. Backends check that it is
   still open before they use it again, and hold the canvas until `on_paint`
-  returns.
+  returns. `Widget::set_on_close_request` runs before a user close is
+  accepted; true lets the window close and false keeps it open. `Widget::close`
+  closes without asking and `set_on_close` runs once after the window closes.
 * `Canvas` works in logical DIP coordinates and provides rects, rounded rects,
   gradients, lines, text measurement/drawing, clip stacks, save/restore and
   translate. `FontSpec` combines size, bold, italic and monospace; all eight
@@ -58,7 +63,24 @@ loop services: portable LoopCore + per-backend hooks (src/core)
 * Events arrive in logical coordinates with platform virtual keys normalized
   to `kumiko::Key`; letter keys are uppercase on every backend. `KeyEvent.accel`
   is the platform shortcut modifier (Ctrl on Windows/X11/Wayland, Command on
-  macOS/Haiku).
+  macOS/Haiku). `KeyEvent.repeat` marks repeated key-down events from a held
+  key. `RootView::dispatch_key` drops the Space `Char` of a press whose handled
+  `Down` moved focus, and the repeats of that held press until its `Up`.
+* `MouseEvent.click_count` is 1 for a single press, 2 for double, 3 for
+  triple, and continues with 4, 5, ... for further fast presses. It is 0 on
+  `Up`, `Move`, `Leave` and `Wheel`; a hand-built `Down` left at 0 is treated
+  as a single click. macOS uses `NSEvent.clickCount` (normalized per button)
+  and Haiku uses the `B_MOUSE_DOWN` `clicks` field (also normalized per
+  button). Win32, X11 and Wayland share a plain counter keyed by event time
+  stamp (with 32-bit millisecond wraparound), position, button and window.
+  Win32 uses `GetDoubleClickTime` and the DPI-scaled
+  `SM_CXDOUBLECLK`/`SM_CYDOUBLECLK` rectangle centered on the first click;
+  X11 reads `Net/DoubleClickTime` and `Net/DoubleClickDistance` from
+  XSETTINGS; Wayland, and X11 without settings, use fixed defaults of 500 ms
+  and 4 logical pixels. Win32 compares raw physical client pixels against the
+  DPI-scaled metrics; X11 and Wayland compare logical pixels after scaling. A
+  sequence restarts after a slow click, movement beyond the distance, another
+  button, or another window.
 
 ### View tree
 
@@ -68,7 +90,11 @@ loop services: portable LoopCore + per-backend hooks (src/core)
 * `RootView` owns the window-size root: dispatch of paint/mouse/key events,
   implicit pointer grab while a button is down, hover tracking, focus
   (`set_focus`, Tab/Shift-Tab traversal) and focus traps used by modal dialogs
-  and overlays.
+  and overlays. Click counts are isolated per view: another widget or button
+  restarts at 1, a press that closes a menu and is forwarded underneath
+  arrives as a fresh single click, and `reset_click_count()` restarts the
+  sequence after `TextArea` text replacement or blur only when that view was
+  the last click target.
 * `Widget` binds a `RootView` to a `Window` and keeps contents sized to the
   client area. `Widget::set_menu_bar` uses a native menu bar where supported
   and falls back to an owner-drawn bar; `show_context_menu`, `show_dialog` and
@@ -99,14 +125,28 @@ loop services: portable LoopCore + per-backend hooks (src/core)
   clipboard, password masking, disabled state, IME composition), `TextArea`
   (multi-line UTF-8 editing with LF-normalized hard breaks, soft wrap,
   min/max line growth, vertical scrolling, word/line/page navigation, mouse
-  selection, clipboard, grouped bounded undo/redo, inline IME preedit, key
-  hook and accessibility; shares `TextEditModel` text/caret/selection/history
-  with `TextField`), `ComboBox`
+  selection using `MouseEvent.click_count` for double-click word and
+  triple/continuing-click line selection (no private timing; text replacement
+  and blur restart the sequence), clipboard, grouped bounded undo/redo,
+  inline IME preedit, key hook, accessibility and `set_base_style` for an app
+  font and optional text color (without a color text follows the theme;
+  placeholder text keeps `theme.text_dim` when a color is set; disabled fields
+  use the disabled theme color; font changes relayout every paragraph and keep
+  the view position), logical line geometry and visible line queries, scroll
+  to line, and caret/scroll plus line layout change callbacks (paint, height
+  measurement and layout resizes never call apps directly; changes first seen
+  there are posted to the event loop); shares `TextEditModel`
+  text/caret/selection/history with
+  `TextField`), `ComboBox`
   (in-window popup list overlay), `Slider`, `ProgressBar`, form `Tabs` and
   document `TabStrip` (application-owned closable/addable tabs, overflow
   scrolling, virtual accessibility children).
 * Content: `Label`, `TextView` (multi-style wrapping rich text, grapheme
-  selection, clickable links, copy), `CodeView` (read-only monospace
+  selection, clickable links, copy, and `set_on_click` for a plain left click
+  reporting a UTF-8 byte offset into the layout text; links take precedence,
+  non-selectable views and empty text still report, points below the last line
+  clamp to it, and the callback may change the text or destroy the view),
+  `CodeView` (read-only monospace
   rich-text code surface with optional line-number gutter, padded wrapping
   layout, grapheme selection, Ctrl+C copy and Ctrl+A select all),
   `ImageView` (aspect-fit, alt-text a11y), `ListView` over a model with
@@ -167,25 +207,39 @@ view tree. Roles cover groups, buttons, check boxes, radio buttons,
 switches, text fields, static text, lists and items, combo boxes, sliders,
 progress bars, tab lists, tabs, dialogs, images and trees/tree items.
 Nodes carry stable IDs, name/description/value, bounds, enabled/focused and
-selection/check/expansion/editable/read-only/modal/default state, an action
-bitmask (press, toggle, focus, set value, increment, decrement, expand,
-collapse, select), numeric range metadata and UTF-8 text selection/caret
-offsets. Widgets expose themselves through `View::a11y_*` overrides and
+selection/check/expansion/editable/read-only/password/modal/default state,
+an action bitmask (press, toggle, focus, set value, increment, decrement,
+expand, collapse, select), numeric range metadata and UTF-8 text
+selection/caret offsets. Password fields report no value or text selection
+offsets. Dialog layers expose the `Dialog` role with optional accessible
+name/description from `DialogLayer::Options` or setters, while text fields
+and text areas take an explicit accessible name or fall back to the
+placeholder. Widgets expose themselves through `View::a11y_*` overrides and
 implement `View::a11y_perform` for actions; platform bridges dispatch
 actions through `a11y::perform` and `WindowDelegate::on_a11y_action` back
 into the live view tree.
 
 * **Win32**: UI Automation fragment providers via `WM_GETOBJECT`, including
   invoke, toggle, selection item, range value, value and expand/collapse
-  patterns, focus/hit-test recursion and rich control properties.
+  patterns, focus/hit-test recursion and rich control properties. Dialogs
+  report `IsDialog`, and password text fields report `IsPassword` and
+  notify changes.
 * **macOS**: `NSAccessibilityElement` children sourced from the snapshot,
   with roles, values, ranges, help text, selection/expansion state and
-  press/increment/decrement/value actions.
+  press/increment/decrement/value actions. Password text fields use the
+  secure text field subrole and dialogs use the dialog subrole with modal
+  state. Focusing into a dialog announces its name, localized role and
+  description once on the window after the focus change settles; a dialog
+  with neither name nor description stays silent and focus moves inside
+  the dialog or back from a nested dialog do not repeat the announcement.
 * **X11/Wayland**: AT-SPI2 bridge over libdbus when `dbus-1` is available.
   The process registers one application root, exposes the hierarchical
   accessible tree through `org.a11y.atspi.Accessible`, `Component`,
   `Action`, `Value`, `Text`, `EditableText` and `Cache` interfaces, and
-  marshals actions to the UI thread with `post_to_ui`.
+  marshals actions to the UI thread with `post_to_ui`. Password fields use
+  the `password text` role in the tree, cache and role-change property
+  events, and dialogs expose the dialog role with name, description and
+  modal state.
 * **Haiku**: no system accessibility bridge yet.
 
 Snapshot publishing, action dispatch and live change notifications are
@@ -208,40 +262,95 @@ focused state to the selected tab.
   helper/daemon APIs on Unix, `osascript` on macOS, `Shell_NotifyIcon` on
   Win32 and `BNotification` on Haiku; headless environments no-op.
 
+## Opening links
+
+`kumiko::open_url` (`include/kumikokit/url.h`) validates and normalizes links
+once in shared code before any backend sees them: only http, https and mailto
+(scheme matched case-insensitively), non-empty host without spaces for http
+and https, a valid IPv6 address when the host is bracketed, valid UTF-8 and no
+control characters are accepted; links are refused rather than trimmed or
+repaired. Accepted links become plain ASCII: spaces, quotes and non-Latin
+UTF-8 bytes are percent-encoded, brackets are encoded outside a valid IPv6
+host, a second or later `#` becomes `%23`, and a `%` not followed by two hex
+digits becomes `%25` while valid escapes stay as written. The optional
+callback receives an empty success string or an error text and is posted to
+the UI thread under the same loop-exit and app shutdown rules as the file
+dialog. Unix runs `xdg-open` without a shell after searching PATH before fork,
+passing the link as one argument, `/dev/null` as stdin and closing other
+descriptors (`close_range` through `syscall` on Linux where available, with a
+bounded descriptor loop as fallback); a detached helper thread blocks in
+`waitpid` (ECHILD when SIGCHLD is ignored is success). Success is reported
+after 3 seconds through a one-shot timer, or earlier when `xdg-open` exits 0;
+exit status after the deadline is ignored, the child is still reaped, and app
+exit does not wait for or kill a long-lived xdg-open. Win32 uses
+`ShellExecuteExW` on an apartment-threaded worker thread; macOS uses
+`NSWorkspace openURL:configuration:completionHandler:`; Haiku uses
+`be_roster->Launch` with `application/x-vnd.Be.URL.<scheme>` on a worker
+thread. Tests use a fake `xdg-open` on Unix PATH and an internal test hook on
+the other platforms.
+
 ## Native file dialogs
 
-`show_open_file_dialog` (`include/kumikokit/file_dialog.h`) opens a native
-single-file chooser and invokes the caller's callback later on the UI thread
-via `post_to_ui` when the loop executes posted tasks (callbacks still queued
-at loop exit are not guaranteed to run). Only one dialog can be open per
-process at a time, with the slot reserved atomically on entry. Win32 runs
-`GetOpenFileNameW` (`comdlg32`, `OFN_NOCHANGEDIR`; filter patterns separated
-by `;` and `*` for all files; native modal loop inside the call, then the
-callback is posted); macOS uses an `NSOpenPanel` sheet when a parent window
-exists and `beginWithCompletionHandler:` otherwise (advisory `UTType` filters
-with `UTType.data` included so extensionless files stay selectable; an
-empty-pattern group or complex pattern leaves types unrestricted); Haiku
-sends `B_REFS_RECEIVED`/`B_CANCEL` to a single process-lifetime `BHandler`
+`show_open_file_dialog` and `show_save_file_dialog`
+(`include/kumikokit/file_dialog.h`) present native choosers and invoke the
+caller's callback later on the UI thread via `post_to_ui` when the loop
+executes posted tasks (callbacks still queued at loop exit are not guaranteed
+to run). The save dialog never writes a file; its path may not exist yet. Only
+one dialog of either kind can be open per process at a time, with the slot
+reserved atomically on entry. Save suggestions are cleaned by one shared helper on every platform: the
+folder prefix is dropped (slash always, backslash only on Windows), control
+characters, newlines and `|` become `_` on every platform, and Windows
+forbidden characters become `_` only on Windows, so the suggestion is a leaf
+on every platform and use `initial_directory` for the start folder. Save
+results append
+`default_extension` with a shared helper after the native dialog closes, only
+when the last path component has no dot (`.profile` and `archive.tar.gz` stay
+unchanged; backslash is a path separator only on Windows), and set
+`overwrite_unprompted` when that final path exists after an extension was
+added or when a helper did not ask before replacing an unchanged existing
+path. Win32 runs `GetOpenFileNameW` (`comdlg32`, `OFN_NOCHANGEDIR`; filter
+patterns separated by `;` and `*` for all files; native modal loop inside the
+call, then the callback is posted) and cleans the save suggestion before
+`GetSaveFileNameW` with `OFN_OVERWRITEPROMPT`, `OFN_PATHMUSTEXIST` and
+`OFN_NOCHANGEDIR`, ignoring a returned path that is not absolute so a quit
+cannot report a selection. macOS uses an `NSOpenPanel` or `NSSavePanel` sheet
+when a parent window exists and `beginWithCompletionHandler:` otherwise
+(advisory `UTType` filters on open with `UTType.data` included so extensionless
+files stay selectable; an empty-pattern group or complex pattern leaves types
+unrestricted; the save panel leaves content types unrestricted and sets
+`extensionHidden = NO` so NSSavePanel cannot append an extension of its own
+and the Kit's default-extension rule applies uniformly); Haiku uses
+`BFilePanel` open and save modes: open sends `B_REFS_RECEIVED`, save sends
+`B_SAVE_REQUESTED` with `directory` and `name` (the cleaned leaf suggestion is
+set with `SetSaveText`), and the panel itself confirms overwrite, while both
+send `B_CANCEL` to a single process-lifetime `BHandler`
 target on `be_app` that is never deleted during the run, so Kumiko's
 `DispatchMessage` (which runs `loop_core().run_pending()` before forwarding to
 the already-selected `BHandler*`) can never forward to a freed handler. A
 unique `kk_dialog_token` field in the panel's `BMessage` template is copied by
-`TFilePanel` into both `B_REFS_RECEIVED` and `B_CANCEL`; `MessageReceived` only
-accepts messages whose token equals `current_token` while `busy`, so a trailing
-cancel from dialog 1 cannot cancel dialog 2 even if opened from callback 1. The
-matching message marks `busy = false` and moves the `BFilePanel` pointer into
-`pending_panels` plus posts a task; the task claims (erases) the wrapper from
-`pending_panels` before deleting it and invoking the callback, so ownership of
-every wrapper is always tracked by either `current_panel`, `pending_panels` or
-a local task claim. Shutdown cleanup (invoked in `QuitRequested()` before
-`BApplication::QuitRequested()`'s `_WindowQuitLoop` closes file-panel windows,
-in on-looper `Quit()`, after `BApplication::Run()` returns and in
-`~KumikoApplication()`) atomically claims `current_panel` and all
-`pending_panels` and deletes them on the looper thread, clearing callback and
-leaving queued tasks with nothing to delete or deliver (Haiku filters ignored). Unix backends
+`TFilePanel` into the confirmation and `B_CANCEL` messages; `MessageReceived`
+only accepts messages whose token equals `current_token` while `busy`, so a
+trailing cancel from dialog 1 cannot cancel dialog 2 even if opened from
+callback 1. The matching message marks `busy = false` and moves the
+`BFilePanel` pointer into `pending_panels` plus posts a task; the task claims
+(erases) the wrapper from `pending_panels` before deleting it and invoking the
+callback, so ownership of every wrapper is always tracked by either
+`current_panel`, `pending_panels` or a local task claim. Shutdown cleanup
+(invoked in `QuitRequested()` before `BApplication::QuitRequested()`'s
+`_WindowQuitLoop` closes file-panel windows, in on-looper `Quit()`, after
+`BApplication::Run()` returns and in `~KumikoApplication()`) atomically claims
+`current_panel` and all `pending_panels` and deletes them on the looper
+thread, clearing callback and leaving queued tasks with nothing to delete or
+deliver (Haiku filters ignored). Unix backends
 (XCB and Wayland) run one joinable worker thread per dialog that creates the
 `pipe2(O_CLOEXEC)` pipe (fallback `pipe` + checked `fcntl` off Linux/BSD),
-forks and `execv`s `zenity` or `kdialog` without a shell (kdialog filter uses
+forks and `execv`s `zenity` or `kdialog` without a shell (save uses zenity
+`--file-selection --save --confirm-overwrite`, which prompts on version 3 and
+is harmless apart from a stderr warning on version 4, or kdialog
+`--getsavefilename` with an absolute start path because kdialog parses its
+start argument through `QUrl::fromUserInput`; Qt confirms overwrite in save
+mode, so both helpers prompt; Unix save suggestions use the shared cleaned leaf
+and keep a leading `-` from becoming an option; kdialog filter uses
 `Label (pat1 pat2) | ...` groups matching kdialog's `|` to newline mapping and
 Qt `setNameFilter`, sanitizing label delimiters and skipping patterns with
 `|`, `;`, `\` or parens; zenity labels and patterns likewise exclude `|` in
@@ -320,7 +429,17 @@ WM-provided decorations; Haiku uses `B_DOCUMENT_WINDOW`.
 ### Cocoa
 * `NSApplication`/`NSWindow`/custom `NSView` host; CoreGraphics image present;
   `NSPasteboard` clipboard; `NSTextInputClient` IME; `NSAccessibility` bridge;
-  `CFRunLoopTimer` and GCD main-queue loop hooks.
+  `CFRunLoopTimer` and GCD main-queue loop hooks. User Quit asks each open
+  window in activation order and really closes each window that agrees; a
+  refusal cancels termination and keeps the app running. `app::quit()` and
+  closing the last window terminate without asking. With a text input focused,
+  Command chords bypass the input context while no composition is active, and
+  keys the input context turns into commands are forwarded once to the normal
+  key path when no composition was active before or after the event; their
+  function-key `Char` values (U+F700-U+F8FF) are dropped, while text delivered
+  through `insertText:` is not filtered. A held Space repeat inserted through
+  the input method is dropped when the original press moved focus. Compositions
+  and dead keys stay with the input method.
 
 ### Haiku
 * The `BApplication` thread is the UI thread: it runs every delegate call,

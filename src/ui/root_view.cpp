@@ -23,6 +23,8 @@ double attached_scale() {
 
 RootView::RootView() = default;
 
+RootView::~RootView() { *alive_ = false; }
+
 void RootView::set_size(Size s) {
   set_bounds({0, 0, s.w, s.h});
 }
@@ -95,6 +97,7 @@ void RootView::dispatch_mouse(const MouseEvent& e) {
         if (mouse_target_ != target) break;  // removed by a focus handler
         MouseEvent local = e;
         local.pos = target->point_from_root(e.pos);
+        local.click_count = click_count_for(e, target->a11y_id());
         target->on_mouse(local);
         if (mouse_target_ == target)
           update_cursor(target->cursor_shape());
@@ -177,9 +180,79 @@ void RootView::dispatch_mouse(const MouseEvent& e) {
   }
 }
 
+void RootView::reset_click_count(const View* view) {
+  if (!view || !has_click_ || view->a11y_id() != last_click_target_) return;
+  click_reset_ = true;
+}
+
+void RootView::dispatch_mouse_forwarded(const MouseEvent& e) {
+  MouseEvent copy = e;
+  copy.click_count = last_click_raw_ > 0 ? last_click_raw_ : 1;
+  click_reset_ = true;
+  dispatch_mouse(copy);
+}
+
+int RootView::click_count_for(const MouseEvent& e, uint64_t target_id) {
+  const int raw = e.click_count > 0 ? e.click_count : 1;
+  const int button = static_cast<int>(e.button);
+  const bool reset = click_reset_;
+  click_reset_ = false;
+  int count;
+  if (!has_click_ && !reset) {
+    count = raw;
+  } else if (!reset && has_click_ && target_id == last_click_target_ &&
+             button == last_click_button_ && raw > 1 &&
+             raw == last_click_raw_ + 1) {
+    count = last_click_delivered_ + 1;
+  } else {
+    count = 1;
+  }
+  has_click_ = true;
+  last_click_target_ = target_id;
+  last_click_button_ = button;
+  last_click_raw_ = raw;
+  last_click_delivered_ = count;
+  return count;
+}
+
+bool RootView::update_held_space(const KeyEvent& e) {
+  // A fresh Down ends any previous press and clears a stale suppression
+  // (including when a held Space lost its Up). A repeat of another key is
+  // not a repeat of the held Space either.
+  if (e.kind == KeyKind::Down) {
+    if (!e.repeat || e.vk != kKeySpace) {
+      space_suppress_ = false;
+      space_drop_char_ = false;
+      return false;
+    }
+    return space_suppress_;
+  }
+  if (e.kind == KeyKind::Up && e.vk == kKeySpace) {
+    space_suppress_ = false;
+    space_drop_char_ = false;
+  }
+  return false;
+}
+
+bool RootView::note_ime_key(const KeyEvent& e) {
+  const bool repeat = update_held_space(e);
+  if (repeat) space_drop_char_ = false;  // dropped at insertText instead
+  return repeat;
+}
+
 bool RootView::dispatch_key(const KeyEvent& e) {
   if (input_blocked_) return false;
+  const auto alive = alive_;
+  if (update_held_space(e)) space_drop_char_ = true;  // repeat pair's Char
+
+  if (e.kind == KeyKind::Char && e.ch == ' ' && space_drop_char_) {
+    space_drop_char_ = false;
+    return true;
+  }
+
+  const uint64_t focus_before = focused_ ? focused_->a11y_id() : 0;
   bool handled = focused_ ? focused_->on_key(e) : false;
+  if (!*alive) return handled;
   if (!handled && e.kind == KeyKind::Down && e.vk == kKeyTab && !e.ctrl &&
       !e.alt && !e.accel) {
     advance_focus(e.shift);
@@ -189,11 +262,34 @@ bool RootView::dispatch_key(const KeyEvent& e) {
   // (Escape closes it; it swallows the rest).
   if (!handled && focus_trap_ && focus_trap_ != focused_) {
     focus_trap_->on_key(e);
-    return true;
+    handled = true;
+    if (!*alive) return true;
   }
   if (!handled && e.kind == KeyKind::Down) {
     for (const auto& child : children()) {
-      if (child->on_root_key(e)) return true;
+      const bool child_handled = child->on_root_key(e);
+      if (!*alive) return child_handled;
+      if (child_handled) {
+        handled = true;
+        break;
+      }
+    }
+  }
+  if (!*alive) return handled;
+  if (e.kind == KeyKind::Down && e.vk == kKeySpace && handled) {
+    const uint64_t focus_after = focused_ ? focused_->a11y_id() : 0;
+    if (focus_after != focus_before) {
+      space_suppress_ = true;
+      space_drop_char_ = true;
+    }
+  } else if (e.kind == KeyKind::Char && e.ch == ' ' && handled) {
+    // The Char was consumed by the view that had focus (for example a
+    // ToolbarButton or menu item acting on Char); repeats of this held
+    // press must not type into the focus that handler moved to.
+    const uint64_t focus_after = focused_ ? focused_->a11y_id() : 0;
+    if (focus_after != focus_before) {
+      space_suppress_ = true;
+      space_drop_char_ = false;
     }
   }
   return handled;
@@ -202,6 +298,7 @@ bool RootView::dispatch_key(const KeyEvent& e) {
 bool RootView::set_focus(View* v) {
   if (v && (!v->can_focus() || !v->shown())) v = nullptr;
   if (v == focused_) return true;
+  const auto alive = alive_;
   View* old = focused_;
   focused_ = v;
   if (old) a11y::notify(*old, a11y::Change::Focused);
@@ -211,6 +308,7 @@ bool RootView::set_focus(View* v) {
   if (old) old->invalidate();
   if (v) v->invalidate();
   if (old) old->on_blur();
+  if (!*alive) return true;
   if (v && focused_ == v) v->on_focus();
   return true;
 }

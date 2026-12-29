@@ -498,6 +498,363 @@ int main() {
             has_line(read_lines(log_path), "--file-filter=Keys / certs | *.pem"),
         "zenity label pipe sanitized without breaking filter pattern field");
 
+  // 8d. Save dialog via zenity: args, filters, suggested and non-Latin names.
+  const std::string save_chosen = root + "/dir.with.dot/отчёт файл.out";
+  write_executable(
+      zenity_path,
+      "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + log_path + "'\n" +
+          "printf '%s\\n' '" + save_chosen + "'\nexit 0\n");
+  std::filesystem::remove(log_path, ec);
+  kumiko::SaveFileDialogOptions save_opts;
+  save_opts.title = "Save Report";
+  save_opts.initial_directory = root;
+  save_opts.initial_file = "отчёт черновик.out";
+  save_opts.filters.push_back({"Reports", {"*.out", "*.txt"}});
+  save_opts.default_extension = ".out";
+  bool save_called = false;
+  kumiko::FileDialogResult save_res;
+  kumiko::show_save_file_dialog(save_opts, [&](kumiko::FileDialogResult r) {
+    save_called = true;
+    save_res = std::move(r);
+  });
+  check(pump_until([&] { return save_called; }) &&
+            save_res.path == save_chosen && save_res.error.empty() &&
+            !save_res.overwrite_unprompted,
+        "zenity save selection returned non-Latin path cleanly");
+  const auto save_lines = read_lines(log_path);
+  check(has_line(save_lines, "--file-selection") &&
+            has_line(save_lines, "--save") &&
+            has_line(save_lines, "--confirm-overwrite"),
+        "zenity save uses --save and --confirm-overwrite");
+  check(has_line(save_lines, "--title=Save Report") &&
+            has_line(save_lines,
+                     "--filename=" + root + "/" + save_opts.initial_file),
+        "zenity save passes title and suggested non-Latin name");
+  check(has_line(save_lines, "--file-filter=Reports | *.out *.txt") &&
+            has_line(save_lines, "--file-filter=All files | *"),
+        "zenity save passes filters and all-files option");
+
+  // 8e. Default extension integration and existing file after extension.
+  std::filesystem::create_directories(root + "/dir.with.dot", ec);
+  auto run_zenity_save = [&](const kumiko::SaveFileDialogOptions& o,
+                             const std::string& output,
+                             kumiko::FileDialogResult* out) {
+    write_executable(zenity_path,
+                     "#!/bin/sh\nprintf '%s\\n' '" + output + "'\nexit 0\n");
+    bool called = false;
+    kumiko::show_save_file_dialog(o, [&](kumiko::FileDialogResult r) {
+      *out = std::move(r);
+      called = true;
+    });
+    return pump_until([&] { return called; });
+  };
+  const std::string ext_base = root + "/dir.with.dot/notes";
+  kumiko::SaveFileDialogOptions ext_opts;
+  ext_opts.default_extension = ".txt";
+  kumiko::FileDialogResult ext_res_dot;
+  check(run_zenity_save(ext_opts, ext_base, &ext_res_dot) &&
+            ext_res_dot.path == ext_base + ".txt" &&
+            ext_res_dot.error.empty() && !ext_res_dot.overwrite_unprompted,
+        "save default extension with leading dot appended");
+  ext_opts.default_extension = "txt";
+  kumiko::FileDialogResult ext_res_plain;
+  check(run_zenity_save(ext_opts, ext_base, &ext_res_plain) &&
+            ext_res_plain.path == ext_base + ".txt" &&
+            ext_res_plain.error.empty() && !ext_res_plain.overwrite_unprompted,
+        "save default extension without dot appended");
+  {
+    std::ofstream existing(ext_base + ".txt");
+    existing << "existing";
+  }
+  ext_opts.default_extension = ".txt";
+  kumiko::FileDialogResult ext_res_existing;
+  check(run_zenity_save(ext_opts, ext_base, &ext_res_existing) &&
+            ext_res_existing.path == ext_base + ".txt" &&
+            ext_res_existing.error.empty() &&
+            ext_res_existing.overwrite_unprompted,
+        "existing file hit only after adding extension is flagged");
+  const std::string archive_path = root + "/archive.tar.gz";
+  {
+    std::ofstream existing(archive_path);
+    existing << "archive";
+  }
+  kumiko::SaveFileDialogOptions archive_opts;
+  archive_opts.default_extension = ".txt";
+  kumiko::FileDialogResult archive_res;
+  check(run_zenity_save(archive_opts, archive_path, &archive_res) &&
+            archive_res.path == archive_path && archive_res.error.empty() &&
+            !archive_res.overwrite_unprompted,
+        "compound extension stays and prompted overwrite is not flagged");
+
+  // 8f. Save cancel, missing helper and helper failure.
+  write_executable(zenity_path, "#!/bin/sh\nexit 1\n");
+  bool save_cancel = false;
+  kumiko::FileDialogResult save_cancel_res;
+  kumiko::show_save_file_dialog(
+      {}, [&](kumiko::FileDialogResult r) {
+        save_cancel = true;
+        save_cancel_res = std::move(r);
+      });
+  check(pump_until([&] { return save_cancel; }) &&
+            save_cancel_res.path.empty() && save_cancel_res.error.empty() &&
+            !save_cancel_res.overwrite_unprompted,
+        "save cancel yields empty result without error");
+
+  setenv("PATH", empty_dir.c_str(), 1);
+  bool save_missing = false;
+  kumiko::FileDialogResult save_missing_res;
+  kumiko::show_save_file_dialog(
+      {}, [&](kumiko::FileDialogResult r) {
+        save_missing = true;
+        save_missing_res = std::move(r);
+      });
+  check(pump_until([&] { return save_missing; }) &&
+            save_missing_res.path.empty() &&
+            save_missing_res.error.find("No system file dialog") !=
+                std::string::npos &&
+            !save_missing_res.overwrite_unprompted,
+        "save missing helper reports clear error");
+  restore_full_path();
+
+  write_executable(zenity_path, "#!/bin/sh\nexit 255\n");
+  bool save_fail = false;
+  kumiko::FileDialogResult save_fail_res;
+  kumiko::show_save_file_dialog(
+      {}, [&](kumiko::FileDialogResult r) {
+        save_fail = true;
+        save_fail_res = std::move(r);
+      });
+  check(pump_until([&] { return save_fail; }) &&
+            save_fail_res.path.empty() &&
+            save_fail_res.error.find("255") != std::string::npos &&
+            !save_fail_res.overwrite_unprompted,
+        "save helper failure reported as error");
+
+  // 8g. kdialog save args, suggested name, filters, and missing prompt flag.
+  setenv("PATH", kd_dir.c_str(), 1);
+  const std::string kd_save_existing = root + "/kd-existing.bin";
+  {
+    std::ofstream existing(kd_save_existing);
+    existing << "old";
+  }
+  write_executable(
+      kdialog_path,
+      "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + kd_log + "'\n" +
+          "printf '%s\\n' '" + kd_save_existing + "'\nexit 0\n");
+  std::filesystem::remove(kd_log, ec);
+  kumiko::SaveFileDialogOptions kd_save_opts;
+  kd_save_opts.title = "KDE Save";
+  kd_save_opts.initial_directory = root;
+  kd_save_opts.initial_file = "suggested name.bin";
+  kd_save_opts.filters.push_back({"Binary", {"*.bin"}});
+  bool kd_save_done = false;
+  kumiko::FileDialogResult kd_save_res;
+  kumiko::show_save_file_dialog(
+      kd_save_opts, [&](kumiko::FileDialogResult r) {
+        kd_save_done = true;
+        kd_save_res = std::move(r);
+      });
+  check(pump_until([&] { return kd_save_done; }) &&
+            kd_save_res.path == kd_save_existing &&
+            kd_save_res.error.empty() &&
+            !kd_save_res.overwrite_unprompted,
+        "kdialog save existing path is prompted so not flagged");
+  const auto kd_save_lines = read_lines(kd_log);
+  check(has_line(kd_save_lines, "--getsavefilename") &&
+            has_line(kd_save_lines, "--") &&
+            has_line(kd_save_lines, root + "/suggested name.bin") &&
+            has_line(kd_save_lines, "Binary (*.bin) | All files (*)") &&
+            has_line(kd_save_lines, "--title") &&
+            has_line(kd_save_lines, "KDE Save"),
+        "kdialog save passes section, --, suggested name and filter");
+
+  write_executable(kdialog_path, "#!/bin/sh\nexit 1\n");
+  bool kd_save_cancel = false;
+  kumiko::FileDialogResult kd_save_cancel_res;
+  kumiko::show_save_file_dialog(
+      {}, [&](kumiko::FileDialogResult r) {
+        kd_save_cancel = true;
+        kd_save_cancel_res = std::move(r);
+      });
+  check(pump_until([&] { return kd_save_cancel; }) &&
+            kd_save_cancel_res.path.empty() &&
+            kd_save_cancel_res.error.empty() &&
+            !kd_save_cancel_res.overwrite_unprompted,
+        "kdialog save cancel yields empty result without error");
+
+  write_executable(kdialog_path, "#!/bin/sh\nexit 2\n");
+  bool kd_save_err = false;
+  kumiko::FileDialogResult kd_save_err_res;
+  kumiko::show_save_file_dialog(
+      {}, [&](kumiko::FileDialogResult r) {
+        kd_save_err = true;
+        kd_save_err_res = std::move(r);
+      });
+  check(pump_until([&] { return kd_save_err; }) &&
+            kd_save_err_res.path.empty() &&
+            !kd_save_err_res.error.empty() &&
+            !kd_save_err_res.overwrite_unprompted,
+        "kdialog save failure reported as error");
+
+  // 8h. Suggested save names cannot become options or another folder.
+  auto has_absolute_path_ending =
+      [](const std::vector<std::string>& lines, const std::string& suffix) {
+        for (const std::string& line : lines) {
+          if (line.size() > suffix.size() && line.front() == '/' &&
+              line.compare(line.size() - suffix.size(), suffix.size(),
+                           suffix) == 0)
+            return true;
+        }
+        return false;
+      };
+  restore_full_path();
+  write_executable(
+      zenity_path,
+      "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + log_path + "'\n" +
+          "printf '%s\\n' '" + chosen_path + "'\nexit 0\n");
+  kumiko::SaveFileDialogOptions unsafe_opts;
+  unsafe_opts.initial_directory = root;
+  unsafe_opts.initial_file = "-danger|name\n/../outside";
+  std::filesystem::remove(log_path, ec);
+  bool unsafe_done = false;
+  kumiko::show_save_file_dialog(
+      unsafe_opts, [&](kumiko::FileDialogResult) { unsafe_done = true; });
+  check(pump_until([&] { return unsafe_done; }),
+        "zenity unsafe save suggestion completes");
+  const auto unsafe_lines = read_lines(log_path);
+  check(has_line(unsafe_lines, "--filename=" + root + "/outside") &&
+            !has_line(unsafe_lines, "-danger|name\n/../outside"),
+        "zenity save suggestion stays a leaf under start folder");
+
+  unsafe_opts.initial_file = "bad|name\nline";
+  std::filesystem::remove(log_path, ec);
+  unsafe_done = false;
+  kumiko::show_save_file_dialog(
+      unsafe_opts, [&](kumiko::FileDialogResult) { unsafe_done = true; });
+  check(pump_until([&] { return unsafe_done; }),
+        "zenity save pipe/newline suggestion completes");
+  const auto unsafe_lines2 = read_lines(log_path);
+  check(has_line(unsafe_lines2, "--filename=" + root + "/bad_name_line"),
+        "zenity save suggestion removes pipe and newline");
+
+  unsafe_opts.initial_directory.clear();
+  unsafe_opts.initial_file = "-dash";
+  std::filesystem::remove(log_path, ec);
+  unsafe_done = false;
+  kumiko::show_save_file_dialog(
+      unsafe_opts, [&](kumiko::FileDialogResult) { unsafe_done = true; });
+  check(pump_until([&] { return unsafe_done; }),
+        "zenity save dash suggestion completes");
+  const auto unsafe_lines3 = read_lines(log_path);
+  check(has_line(unsafe_lines3, "--filename=./-dash") &&
+            !has_line(unsafe_lines3, "-dash"),
+        "zenity save dash suggestion is not an option");
+
+  unsafe_opts.initial_directory = root;
+  unsafe_opts.initial_file = "back\\slash.txt";
+  std::filesystem::remove(log_path, ec);
+  unsafe_done = false;
+  kumiko::show_save_file_dialog(
+      unsafe_opts, [&](kumiko::FileDialogResult) { unsafe_done = true; });
+  check(pump_until([&] { return unsafe_done; }),
+        "zenity save backslash suggestion completes");
+  const auto unsafe_lines4 = read_lines(log_path);
+  check(has_line(unsafe_lines4,
+                 "--filename=" + root + "/back\\slash.txt"),
+        "POSIX save suggestion keeps backslash in the file name");
+
+  setenv("PATH", kd_dir.c_str(), 1);
+  write_executable(
+      kdialog_path,
+      "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + kd_log + "'\n" +
+          "printf '%s\\n' '" + chosen_path + "'\nexit 0\n");
+  unsafe_opts.initial_directory = root;
+  unsafe_opts.initial_file = "-danger|name\n/../outside";
+  std::filesystem::remove(kd_log, ec);
+  unsafe_done = false;
+  kumiko::show_save_file_dialog(
+      unsafe_opts, [&](kumiko::FileDialogResult) { unsafe_done = true; });
+  check(pump_until([&] { return unsafe_done; }),
+        "kdialog unsafe save suggestion completes");
+  const auto kd_unsafe_lines = read_lines(kd_log);
+  check(has_line(kd_unsafe_lines, "--") &&
+            has_line(kd_unsafe_lines, root + "/outside") &&
+            !has_line(kd_unsafe_lines, "-danger|name\n/../outside"),
+        "kdialog save suggestion stays a leaf after -- separator");
+
+  unsafe_opts.initial_directory.clear();
+  unsafe_opts.initial_file = "-dash";
+  std::filesystem::remove(kd_log, ec);
+  unsafe_done = false;
+  kumiko::show_save_file_dialog(
+      unsafe_opts, [&](kumiko::FileDialogResult) { unsafe_done = true; });
+  check(pump_until([&] { return unsafe_done; }),
+        "kdialog save dash suggestion completes");
+  const auto kd_unsafe_lines2 = read_lines(kd_log);
+  check(has_absolute_path_ending(kd_unsafe_lines2, "/-dash") &&
+            !has_line(kd_unsafe_lines2, "-dash"),
+        "kdialog save dash suggestion is absolute and not an option");
+
+  unsafe_opts.initial_file = "untitled.txt";
+  std::filesystem::remove(kd_log, ec);
+  unsafe_done = false;
+  kumiko::show_save_file_dialog(
+      unsafe_opts, [&](kumiko::FileDialogResult) { unsafe_done = true; });
+  check(pump_until([&] { return unsafe_done; }),
+        "kdialog save bare suggestion completes");
+  const auto kd_abs_lines = read_lines(kd_log);
+  check(has_absolute_path_ending(kd_abs_lines, "/untitled.txt"),
+        "kdialog save passes an absolute start path for bare hint");
+
+  // 8i. One dialog slot is shared between open and save in both directions.
+  restore_full_path();
+  write_executable(
+      zenity_path,
+      "#!/bin/sh\n" + sleep_bin + " 0.3\nprintf '%s\\n' '" + chosen_path +
+          "'\n");
+  bool busy_save_done = false, busy_open_done = false;
+  kumiko::FileDialogResult busy_save_res, busy_open_res;
+  kumiko::show_save_file_dialog(
+      {}, [&](kumiko::FileDialogResult r) {
+        busy_save_done = true;
+        busy_save_res = std::move(r);
+      });
+  kumiko::show_open_file_dialog(
+      {}, [&](kumiko::FileDialogResult r) {
+        busy_open_done = true;
+        busy_open_res = std::move(r);
+      });
+  check(pump_until([&] { return busy_open_done; }) &&
+            busy_open_res.path.empty() &&
+            busy_open_res.error.find("already open") != std::string::npos &&
+            !busy_open_res.overwrite_unprompted,
+        "open dialog rejected while save dialog is open");
+  check(pump_until([&] { return busy_save_done; }) &&
+            busy_save_res.path == chosen_path && busy_save_res.error.empty(),
+        "save dialog completes after rejected open");
+
+  bool busy_open2_done = false, busy_save2_done = false;
+  kumiko::FileDialogResult busy_open2_res, busy_save2_res;
+  kumiko::show_open_file_dialog(
+      {}, [&](kumiko::FileDialogResult r) {
+        busy_open2_done = true;
+        busy_open2_res = std::move(r);
+      });
+  kumiko::show_save_file_dialog(
+      {}, [&](kumiko::FileDialogResult r) {
+        busy_save2_done = true;
+        busy_save2_res = std::move(r);
+      });
+  check(pump_until([&] { return busy_save2_done; }) &&
+            busy_save2_res.path.empty() &&
+            busy_save2_res.error.find("already open") != std::string::npos &&
+            !busy_save2_res.overwrite_unprompted,
+        "save dialog rejected while open dialog is open");
+  check(pump_until([&] { return busy_open2_done; }) &&
+            busy_open2_res.path == chosen_path &&
+            busy_open2_res.error.empty(),
+        "open dialog completes after rejected save");
+
   // 9. Sensitivity control + live helper at process exit. Helper holds a
   // FIFO it opened O_RDWR on fd 3 and blocks in shell builtin `read` on that
   // fd: with no writer line sent, it cannot exit on its own (unlike sleep
@@ -613,6 +970,74 @@ int main() {
   }
   check(helper_gone, "in-flight helper process killed at shutdown and not orphaned");
 
+  // 9b. App exit while a save dialog helper is still open: same shutdown kill
+  // and reap guarantee as the open dialog.
+  std::filesystem::remove(ready_file, ec);
+  std::filesystem::remove(pid_file, ec);
+  fflush(nullptr);
+  const auto save_exit_start = std::chrono::steady_clock::now();
+  const pid_t save_exit_child = fork();
+  check(save_exit_child >= 0, "fork for save exit test succeeded");
+  if (save_exit_child == 0) {
+    setenv("PATH", exit_bin.c_str(), 1);
+    kumiko::show_save_file_dialog({}, [](kumiko::FileDialogResult) {});
+    const auto child_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+    while (std::chrono::steady_clock::now() < child_deadline) {
+      if (std::filesystem::exists(ready_file)) {
+        std::ifstream pin(pid_file);
+        long hp = -1;
+        pin >> hp;
+        if (hp > 0 && kill(static_cast<pid_t>(hp), 0) == 0) std::exit(0);
+        _exit(43);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    _exit(42);
+  }
+
+  int save_exit_status = 0;
+  pid_t save_wrc = 0;
+  while (std::chrono::steady_clock::now() - save_exit_start <
+         std::chrono::seconds(8)) {
+    save_wrc = waitpid(save_exit_child, &save_exit_status, WNOHANG);
+    if (save_wrc == save_exit_child) break;
+    if (save_wrc < 0) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (save_wrc != save_exit_child && save_exit_child > 0) {
+    kill(save_exit_child, SIGKILL);
+    while (waitpid(save_exit_child, &save_exit_status, 0) < 0 && errno == EINTR) {
+    }
+  }
+  const auto save_exit_elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - save_exit_start)
+          .count();
+  check(save_wrc == save_exit_child && WIFEXITED(save_exit_status) &&
+            WEXITSTATUS(save_exit_status) == 0 &&
+            save_exit_elapsed_ms < 8000,
+        "exit with live save helper exits cleanly and promptly");
+
+  std::ifstream save_pid_in(pid_file);
+  long save_helper_pid = -1;
+  save_pid_in >> save_helper_pid;
+  bool save_helper_gone = false;
+  if (save_helper_pid > 0) {
+    const auto h_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    while (std::chrono::steady_clock::now() < h_deadline) {
+      if (kill(static_cast<pid_t>(save_helper_pid), 0) != 0 &&
+          errno == ESRCH) {
+        save_helper_gone = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  check(save_helper_gone,
+        "in-flight save helper killed at shutdown and not orphaned");
+
   // 10. Race hammer: another thread calls std::exit(0) while main thread of
   // the child is repeatedly launching file dialogs. Must never orphan a live
   // helper past exit, miss an unpublished worker, or terminate abnormally.
@@ -662,7 +1087,11 @@ int main() {
       });
       exit_thread.detach();
       for (;;) {
-        kumiko::show_open_file_dialog({}, [](kumiko::FileDialogResult) {});
+        if (iter % 2 == 0) {
+          kumiko::show_open_file_dialog({}, [](kumiko::FileDialogResult) {});
+        } else {
+          kumiko::show_save_file_dialog({}, [](kumiko::FileDialogResult) {});
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
     }

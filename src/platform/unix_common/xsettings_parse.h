@@ -3,14 +3,27 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace kumiko::xsettings {
 
-// Parses an XSETTINGS property blob and extracts the Net/IconThemeName
-// string. Returns false for truncated, malformed or non-string payloads.
-inline bool parse_icon_theme(const uint8_t* data, size_t len,
-                             std::string* out) {
-  if (!data || !out || len < 12) return false;
+struct Settings {
+  std::string icon_theme;
+  bool icon_theme_invalid = false;
+  bool has_double_click_time = false;
+  int32_t double_click_time_ms = 0;
+  bool has_double_click_distance = false;
+  int32_t double_click_distance = 0;
+};
+
+// Parses an XSETTINGS property blob into out. Returns false for truncated,
+// malformed or unsupported payloads, but keeps any settings read before the
+// error. Integer settings must be non-negative to be reported. A bad icon
+// theme does not discard the other settings.
+inline bool parse_settings(const uint8_t* data, size_t len, Settings* out) {
+  if (!out) return false;
+  *out = Settings{};
+  if (!data || len < 12) return false;
   if (data[0] > 1) return false;
   const bool lsb = data[0] == 0;
   auto u16 = [&](size_t pos, uint16_t* value) -> bool {
@@ -52,17 +65,30 @@ inline bool parse_icon_theme(const uint8_t* data, size_t len,
     if (pos + name_pad > len) return false;
     pos += name_pad;
     if (type == 0) {
-      if (pos + 4 > len) return false;
+      uint32_t raw = 0;
+      if (!u32(pos, &raw)) return false;
       pos += 4;
+      const int32_t value = static_cast<int32_t>(raw);
+      if (name == "Net/DoubleClickTime" && value >= 0) {
+        out->has_double_click_time = true;
+        out->double_click_time_ms = value;
+      } else if (name == "Net/DoubleClickDistance" && value >= 0) {
+        out->has_double_click_distance = true;
+        out->double_click_distance = value;
+      }
     } else if (type == 1) {
       uint32_t value_len = 0;
       if (!u32(pos, &value_len)) return false;
       pos += 4;
       if (pos + value_len > len) return false;
       if (name == "Net/IconThemeName") {
-        if (value_len == 0 || value_len > 255) return false;
-        *out = std::string(reinterpret_cast<const char*>(data + pos),
-                           value_len);
+        if (value_len == 0 || value_len > 255) {
+          out->icon_theme_invalid = true;
+        } else {
+          out->icon_theme.assign(
+              reinterpret_cast<const char*>(data + pos), value_len);
+          out->icon_theme_invalid = false;
+        }
       }
       pos += value_len;
       const size_t value_pad = (4 - (value_len % 4)) % 4;
@@ -76,6 +102,18 @@ inline bool parse_icon_theme(const uint8_t* data, size_t len,
     }
   }
   return true;
+}
+
+// Extracts only Net/IconThemeName. A theme read before a later malformed
+// entry is kept in out even though false is returned.
+inline bool parse_icon_theme(const uint8_t* data, size_t len,
+                             std::string* out) {
+  if (!out) return false;
+  Settings settings;
+  const bool complete = parse_settings(data, len, &settings);
+  if (!settings.icon_theme.empty())
+    *out = std::move(settings.icon_theme);
+  return complete && !settings.icon_theme_invalid;
 }
 
 }  // namespace kumiko::xsettings

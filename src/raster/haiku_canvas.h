@@ -26,7 +26,7 @@ class Image;
 // and end_frame() after, then presents bitmap(). Everything rasterizes into
 // an offscreen bitmap at physical pixel size, so geometry and glyphs land
 // on whole pixels.
-class HaikuCanvas final : public Canvas, private TextMeasurer {
+class HaikuCanvas final : public Canvas {
  public:
   HaikuCanvas();
   ~HaikuCanvas() override;
@@ -66,10 +66,6 @@ class HaikuCanvas final : public Canvas, private TextMeasurer {
   void translate(Point d) override;
 
  private:
-  // TextMeasurer: event-time metrics through the same BFont faces painting
-  // uses.
-  float measure(std::string_view utf8, const FontSpec& font) override;
-
   struct TextFont {
     BFont font;
     float line_height_px = 0.0f;

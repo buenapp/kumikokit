@@ -4,8 +4,10 @@
 // and delivers results to the UI via post_to_ui.
 
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -22,6 +24,7 @@
 
 #include "kumikokit/app.h"
 #include "kumikokit/file_dialog.h"
+#include "../file_dialog_common.h"
 
 namespace kumiko {
 namespace {
@@ -29,8 +32,19 @@ namespace {
 constexpr size_t kMaxOutputBytes = 64 * 1024;
 constexpr int kDrainChunksPerPass = 64;
 
+enum class DialogKind { kOpen, kSave };
+
 struct JobData {
   std::function<void(FileDialogResult)> callback;
+};
+
+struct DialogOptions {
+  DialogKind kind = DialogKind::kOpen;
+  std::string title;
+  std::string initial_directory;
+  std::string initial_file;
+  std::vector<FileDialogFilter> filters;
+  std::string default_extension;
 };
 
 struct DialogState {
@@ -151,20 +165,66 @@ std::string find_helper(const char* name) {
 
 enum class HelperKind { kZenity, kKDialog };
 
+std::string avoid_leading_option(const std::string& path) {
+  if (!path.empty() && path.front() == '-') return "./" + path;
+  return path;
+}
+
+std::string current_directory() {
+  char buf[PATH_MAX];
+  if (getcwd(buf, sizeof(buf))) return buf;
+  return "/";
+}
+
+std::string absolute_save_start(std::string path) {
+  if (!path.empty() && path.front() == '/') return path;
+  if (path.empty()) {
+    const char* home = std::getenv("HOME");
+    if (home && home[0] == '/') return home;
+    return current_directory();
+  }
+  const std::string cwd = current_directory();
+  if (cwd == "/") return "/" + path;
+  return cwd + "/" + path;
+}
+
 std::vector<std::string> build_argv_strings(HelperKind kind,
-                                            const OpenFileDialogOptions& opts) {
+                                            const DialogOptions& opts) {
+  const bool save = opts.kind == DialogKind::kSave;
   std::vector<std::string> args;
   const std::string title =
-      opts.title.empty() ? std::string("Open File") : opts.title;
+      opts.title.empty()
+          ? (save ? std::string("Save File") : std::string("Open File"))
+          : opts.title;
+  const std::string hint =
+      save ? file_dialog_detail::clean_suggested_file_name(opts.initial_file,
+                                                           false)
+           : opts.initial_file;
   if (kind == HelperKind::kZenity) {
-    args = {"zenity", "--file-selection", "--title=" + title};
-    if (!opts.initial_file.empty() && !opts.initial_directory.empty()) {
-      args.push_back("--filename=" + opts.initial_directory + "/" +
-                     opts.initial_file);
-    } else if (!opts.initial_directory.empty()) {
-      args.push_back("--filename=" + opts.initial_directory + "/");
-    } else if (!opts.initial_file.empty()) {
-      args.push_back("--filename=" + opts.initial_file);
+    if (save) {
+      args = {"zenity", "--file-selection", "--save", "--confirm-overwrite",
+              "--title=" + title};
+      if (!hint.empty() && !opts.initial_directory.empty()) {
+        std::string dir = opts.initial_directory;
+        if (dir.back() != '/') dir += '/';
+        args.push_back("--filename=" + dir + hint);
+      } else if (!opts.initial_directory.empty()) {
+        std::string dir = opts.initial_directory;
+        if (dir.back() != '/') dir += '/';
+        args.push_back("--filename=" + dir);
+      } else if (!hint.empty()) {
+        args.push_back("--filename=" + avoid_leading_option(hint));
+      }
+    } else {
+      args = {"zenity", "--file-selection", "--title=" + title};
+      if (!opts.initial_file.empty() && !opts.initial_directory.empty()) {
+        args.push_back("--filename=" + opts.initial_directory + "/" +
+                       opts.initial_file);
+      } else if (!opts.initial_directory.empty()) {
+        args.push_back("--filename=" + opts.initial_directory + "/");
+      } else if (!opts.initial_file.empty()) {
+        args.push_back("--filename=" + opts.initial_file);
+      }
     }
     for (const auto& f : opts.filters) {
       std::vector<std::string> pats;
@@ -179,19 +239,34 @@ std::vector<std::string> build_argv_strings(HelperKind kind,
     // kdialog replaces '|' with '\n' and calls Qt setNameFilter, which splits
     // on '\n' (when ";;" is absent) and parses "Label (pattern1 pattern2)".
     // "--" ends option parsing so directory hints never parse as flags.
-    args = {"kdialog", "--title", title, "--getopenfilename", "--"};
-    std::string start_dir = opts.initial_directory;
-    if (!opts.initial_file.empty() &&
-        (start_dir.empty() || opts.initial_file.find('/') != std::string::npos)) {
-      start_dir = opts.initial_file;
-    } else if (!opts.initial_file.empty()) {
-      start_dir += "/" + opts.initial_file;
+    if (save) {
+      args = {"kdialog", "--title", title, "--getsavefilename", "--"};
+      std::string start_dir = opts.initial_directory;
+      if (!hint.empty()) {
+        if (start_dir.empty()) {
+          start_dir = hint;
+        } else {
+          if (start_dir.back() != '/') start_dir += '/';
+          start_dir += hint;
+        }
+      }
+      args.push_back(absolute_save_start(std::move(start_dir)));
+    } else {
+      args = {"kdialog", "--title", title, "--getopenfilename", "--"};
+      std::string start_dir = opts.initial_directory;
+      if (!opts.initial_file.empty() &&
+          (start_dir.empty() ||
+           opts.initial_file.find('/') != std::string::npos)) {
+        start_dir = opts.initial_file;
+      } else if (!opts.initial_file.empty()) {
+        start_dir += "/" + opts.initial_file;
+      }
+      if (start_dir.empty()) {
+        const char* home = std::getenv("HOME");
+        start_dir = (home && *home) ? home : ".";
+      }
+      args.push_back(start_dir);
     }
-    if (start_dir.empty()) {
-      const char* home = std::getenv("HOME");
-      start_dir = (home && *home) ? home : ".";
-    }
-    args.push_back(start_dir);
     std::vector<std::string> groups;
     for (const auto& f : opts.filters) {
       std::vector<std::string> pats;
@@ -260,7 +335,7 @@ struct ChildContext {
   int read_fd = -1;  // -1 once pipe read fd closed
 };
 
-void run_helper_process(DialogState& s, const OpenFileDialogOptions& options,
+void run_helper_process(DialogState& s, const DialogOptions& options,
                         ChildContext& ctx, FileDialogResult& out) {
   std::string helper = find_helper("zenity");
   HelperKind kind = HelperKind::kZenity;
@@ -471,7 +546,7 @@ void run_helper_process(DialogState& s, const OpenFileDialogOptions& options,
 }
 
 void worker_main(DialogState& s, std::shared_ptr<JobData> data,
-                 std::shared_ptr<const OpenFileDialogOptions> options) {
+                 std::shared_ptr<const DialogOptions> options) {
   // Startup gate: launcher holds s.mu until s.worker assignment completes,
   // so worker never forks a helper before s.worker is published for join.
   {
@@ -484,6 +559,19 @@ void worker_main(DialogState& s, std::shared_ptr<JobData> data,
     FileDialogResult result;
     run_helper_process(s, *options, ctx, result);
     if (s.shutting_down.load(std::memory_order_relaxed)) return;
+    if (options->kind == DialogKind::kSave && !result.path.empty()) {
+      const std::string chosen = result.path;
+      const std::string final_path = file_dialog_detail::apply_default_extension(
+          chosen, options->default_extension);
+      bool exists = false;
+      if (!final_path.empty()) {
+        struct stat st {};
+        exists = ::stat(final_path.c_str(), &st) == 0;
+      }
+      result.path = final_path;
+      result.overwrite_unprompted = file_dialog_detail::overwrite_unprompted(
+          chosen, final_path, true, exists);
+    }
     post_completion(s, data, std::move(result));
   } catch (...) {
     // Outer noexcept boundary: never let bad_alloc escape a std::thread entry.
@@ -504,18 +592,16 @@ void worker_main(DialogState& s, std::shared_ptr<JobData> data,
   }
 }
 
-}  // namespace
-
-void show_open_file_dialog(const OpenFileDialogOptions& options,
-                           std::function<void(FileDialogResult)> callback) {
+void launch_dialog(DialogOptions request,
+                   std::function<void(FileDialogResult)> callback) {
   DialogState& s = state();
 
   std::shared_ptr<JobData> data;
-  std::shared_ptr<const OpenFileDialogOptions> opts_copy;
+  std::shared_ptr<const DialogOptions> opts_copy;
   try {
     data = std::make_shared<JobData>();
     data->callback = std::move(callback);
-    opts_copy = std::make_shared<OpenFileDialogOptions>(options);
+    opts_copy = std::make_shared<DialogOptions>(std::move(request));
   } catch (...) {
     return;
   }
@@ -558,6 +644,37 @@ void show_open_file_dialog(const OpenFileDialogOptions& options,
     }
     post_result(std::move(data->callback),
                 "Could not start file dialog worker thread");
+  }
+}
+
+}  // namespace
+
+void show_open_file_dialog(const OpenFileDialogOptions& options,
+                           std::function<void(FileDialogResult)> callback) {
+  try {
+    DialogOptions request;
+    request.kind = DialogKind::kOpen;
+    request.title = options.title;
+    request.initial_directory = options.initial_directory;
+    request.initial_file = options.initial_file;
+    request.filters = options.filters;
+    launch_dialog(std::move(request), std::move(callback));
+  } catch (...) {
+  }
+}
+
+void show_save_file_dialog(const SaveFileDialogOptions& options,
+                           std::function<void(FileDialogResult)> callback) {
+  try {
+    DialogOptions request;
+    request.kind = DialogKind::kSave;
+    request.title = options.title;
+    request.initial_directory = options.initial_directory;
+    request.initial_file = options.initial_file;
+    request.filters = options.filters;
+    request.default_extension = options.default_extension;
+    launch_dialog(std::move(request), std::move(callback));
+  } catch (...) {
   }
 }
 

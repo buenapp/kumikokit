@@ -6,6 +6,12 @@
 // Logical units are DIP; scale comes from Xft.dpi (default 96 → 1.0).
 
 #include <xcb/xcb.h>
+#ifdef KUMIKOKIT_HAVE_XCB_XKB
+// xcb/xkb.h names two struct fields `explicit`, which C++ reserves.
+#define explicit xcb_xkb_explicit
+#include <xcb/xkb.h>
+#undef explicit
+#endif
 #ifdef KUMIKOKIT_HAVE_XCB_CURSOR
 #include <xcb/xcb_cursor.h>
 #endif
@@ -25,6 +31,7 @@
 #include <vector>
 
 #include "../../raster/blend2d_canvas.h"
+#include "../../raster/platform_text.h"
 #include "../folder_icon.h"
 #include "../unix_common/atspi_bridge.h"
 #include "../unix_common/default_font.h"
@@ -34,8 +41,11 @@
 #include "kumikokit/app.h"
 #include "kumikokit/clipboard.h"
 #include "kumikokit/image.h"
+#include "kumikokit/measure.h"
 #include "kumikokit/ui/tree_row.h"
 #include "kumikokit/window.h"
+#include "platform/click_counter.h"
+#include "platform/window_title.h"
 
 namespace kumiko {
 namespace {
@@ -67,6 +77,9 @@ struct XcbState {
   xcb_atom_t atom_xsettings_settings = XCB_ATOM_NONE;
   xcb_window_t xsettings_win = 0;
   std::string active_icon_theme;
+  platform::ClickCounter click_counter;
+  uint32_t double_click_ms = platform::kDefaultDoubleClickTimeMs;
+  float double_click_distance = platform::kDefaultDoubleClickDistance;
   std::string sel_text;
   bool sel_owned = false;
   xcb_atom_t atom_incr = XCB_ATOM_NONE;
@@ -81,6 +94,9 @@ struct XcbState {
   std::map<std::pair<xcb_window_t, xcb_atom_t>, OutgoingTransfer> transfers;
 
   std::map<xcb_window_t, class XcbWindow*> windows;
+  uintptr_t atspi_active_key = 0;
+  uintptr_t pending_focus_key = 0;
+  bool in_dispatch = false;
   // Events that arrived while a clipboard read was waiting for its reply;
   // the loop dispatches them before newer ones.
   std::deque<xcb_generic_event_t*> deferred;
@@ -121,8 +137,9 @@ struct XcbState {
     return dpi > 0 ? dpi : 96.0f;
   }
 
-  // Reads Net/IconThemeName from the XSETTINGS manager window. Returns
-  // true when the active theme changed since the previous read.
+  // Reads Net/IconThemeName, Net/DoubleClickTime and
+  // Net/DoubleClickDistance from the XSETTINGS manager window. Returns true
+  // when the active theme changed since the previous read.
   bool update_xsettings_theme() {
     if (!conn || atom_xsettings_s0 == XCB_ATOM_NONE) return false;
     if (!xsettings_win) {
@@ -147,12 +164,24 @@ struct XcbState {
         xcb_get_property_reply(conn, ck, nullptr);
     if (!reply) return false;
     std::string theme;
+    uint32_t click_ms = platform::kDefaultDoubleClickTimeMs;
+    float click_distance = platform::kDefaultDoubleClickDistance;
     if (reply->format == 8) {
-      xsettings::parse_icon_theme(
+      xsettings::Settings settings;
+      xsettings::parse_settings(
           static_cast<const uint8_t*>(xcb_get_property_value(reply)),
-          static_cast<size_t>(xcb_get_property_value_length(reply)), &theme);
+          static_cast<size_t>(xcb_get_property_value_length(reply)),
+          &settings);
+      theme = std::move(settings.icon_theme);
+      if (settings.has_double_click_time &&
+          settings.double_click_time_ms > 0)
+        click_ms = static_cast<uint32_t>(settings.double_click_time_ms);
+      if (settings.has_double_click_distance)
+        click_distance = static_cast<float>(settings.double_click_distance);
     }
     free(reply);
+    double_click_ms = click_ms;
+    double_click_distance = click_distance;
     const bool changed = theme != active_icon_theme;
     active_icon_theme = theme;
     platform::set_freedesktop_icon_theme(theme);
@@ -228,6 +257,23 @@ struct XcbState {
                                     &major, &minor, &base_event,
                                     &base_error) != 1)
       return false;
+#ifdef KUMIKOKIT_HAVE_XCB_XKB
+    // Repeated keys arrive as KeyPress alone (no synthetic KeyRelease) with
+    // the key already tracked as down by the window.
+    if (const xcb_query_extension_reply_t* ext =
+            xcb_get_extension_data(conn, &xcb_xkb_id);
+        ext && ext->present) {
+      const uint32_t flag =
+          XCB_XKB_PER_CLIENT_FLAG_DETECTABLE_AUTO_REPEAT;
+      xcb_generic_error_t* error = nullptr;
+      xcb_xkb_per_client_flags_cookie_t cookie = xcb_xkb_per_client_flags(
+          conn, XCB_XKB_ID_USE_CORE_KBD, flag, flag, 0, 0, 0);
+      if (auto* reply =
+              xcb_xkb_per_client_flags_reply(conn, cookie, &error))
+        free(reply);
+      free(error);
+    }
+#endif
     int32_t device_id = xkb_x11_get_core_keyboard_device_id(conn);
     if (device_id < 0) return false;
     keymap = xkb_x11_keymap_new_from_device(xkb_ctx, conn, device_id,
@@ -240,10 +286,20 @@ struct XcbState {
 
 XcbState g;
 
+void sync_atspi_focus() {
+  const uintptr_t desired = g.pending_focus_key;
+  if (desired == g.atspi_active_key) return;
+  if (desired != 0)
+    platform::atspi::set_active_window(desired);
+  else if (g.atspi_active_key != 0)
+    platform::atspi::clear_active_window(g.atspi_active_key);
+  g.atspi_active_key = desired;
+}
+
 class XcbWindow final : public Window {
  public:
   XcbWindow(const WindowDesc& desc, WindowDelegate& delegate)
-      : delegate_(delegate), title_(desc.title) {
+      : delegate_(delegate) {
     canvas_->set_default_font_path(platform::default_ui_font_path());
 
     win_ = xcb_generate_id(g.conn);
@@ -267,15 +323,9 @@ class XcbWindow final : public Window {
     gc_ = xcb_generate_id(g.conn);
     xcb_create_gc(g.conn, gc_, win_, 0, nullptr);
 
-    // Title: UTF-8 _NET_WM_NAME plus WM_NAME fallback.
-    xcb_atom_t net_wm_name = g.intern("_NET_WM_NAME");
-    xcb_atom_t utf8_string = g.intern("UTF8_STRING");
-    xcb_change_property(g.conn, XCB_PROP_MODE_REPLACE, win_, net_wm_name,
-                        utf8_string, 8, desc.title.size(),
-                        desc.title.data());
-    xcb_change_property(g.conn, XCB_PROP_MODE_REPLACE, win_, XCB_ATOM_WM_NAME,
-                        XCB_ATOM_STRING, 8, desc.title.size(),
-                        desc.title.data());
+    net_wm_name_atom_ = g.intern("_NET_WM_NAME");
+    utf8_string_atom_ = g.intern("UTF8_STRING");
+    apply_title(platform::sanitize_window_title(desc.title));
     xcb_change_property(g.conn, XCB_PROP_MODE_REPLACE, win_, g.wm_protocols,
                         XCB_ATOM_ATOM, 32, 1, &g.wm_delete_window);
     apply_icon(desc);
@@ -324,12 +374,19 @@ class XcbWindow final : public Window {
 
   void destroy() {
     if (!win_) return;
-    platform::atspi::remove_window(static_cast<uintptr_t>(win_));
+    const uintptr_t key = static_cast<uintptr_t>(win_);
+    if (g.pending_focus_key == key) g.pending_focus_key = 0;
+    if (g.atspi_active_key == key) {
+      platform::atspi::clear_active_window(key);
+      g.atspi_active_key = 0;
+    }
+    platform::atspi::remove_window(key);
     g.windows.erase(win_);
     xcb_free_gc(g.conn, gc_);
     xcb_destroy_window(g.conn, win_);
     xcb_flush(g.conn);
     win_ = 0;
+    if (!g.in_dispatch) sync_atspi_focus();
     if (g.windows.empty()) g.quit = true;
   }
 
@@ -383,6 +440,13 @@ class XcbWindow final : public Window {
   }
 
   void close() override { destroy(); }
+
+  void set_title(std::string_view title) override {
+    if (!win_ || !g.conn) return;
+    const std::string clean = platform::sanitize_window_title(title);
+    if (clean == title_) return;
+    apply_title(clean);
+  }
 
   // The loop paints once after the current callbacks finish, however many
   // changes they made.
@@ -488,9 +552,11 @@ class XcbWindow final : public Window {
     bool alt = mod_active(XKB_MOD_NAME_ALT);
     bool shift = mod_active(XKB_MOD_NAME_SHIFT);
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g.xkb_st, keycode);
+    const bool repeat = pressed && keys_down_[detail];
+    keys_down_[detail] = pressed;
     delegate_.on_key(
         {pressed ? KeyKind::Down : KeyKind::Up, 0, map_keysym(sym), ctrl,
-         alt, shift, ctrl});
+         alt, shift, ctrl, repeat});
 
     // The key-down handler may have closed and deleted this window.
     if (!g.windows.count(win)) return;
@@ -503,7 +569,8 @@ class XcbWindow final : public Window {
     }
   }
 
-  void on_button(uint8_t detail, int16_t x, int16_t y, bool pressed) {
+  void on_button(uint8_t detail, int16_t x, int16_t y, uint32_t time,
+                 bool pressed) {
     Point pos{static_cast<float>(x) / g.scale,
               static_cast<float>(y) / g.scale};
     if (detail == 4 || detail == 5) {  // wheel
@@ -532,8 +599,18 @@ class XcbWindow final : public Window {
     MouseButton btn = detail == 1   ? MouseButton::Left
                       : detail == 2 ? MouseButton::Middle
                                     : MouseButton::Right;
-    delegate_.on_mouse(
-        {pressed ? MouseKind::Down : MouseKind::Up, pos, btn, 0});
+    int click_count = 0;
+    if (pressed) {
+      // XSETTINGS distances are toolkit pixels; event positions are scaled
+      // to logical DIP, so the setting is compared in logical pixels.
+      const platform::ClickThresholds thresholds{
+          g.double_click_ms, g.double_click_distance,
+          g.double_click_distance};
+      click_count = g.click_counter.press(
+          time, pos, btn, static_cast<uintptr_t>(win_), thresholds);
+    }
+    delegate_.on_mouse({pressed ? MouseKind::Down : MouseKind::Up, pos, btn,
+                        0, click_count});
   }
 
   void on_motion(int16_t x, int16_t y) {
@@ -549,14 +626,37 @@ class XcbWindow final : public Window {
 
   bool close_requested() { return delegate_.on_close_requested(); }
 
+  // A release outside this window (focus moved while a key was held) is
+  // never delivered, so forget those keys when the window loses focus.
+  void clear_keys_down() {
+    for (bool& down : keys_down_) down = false;
+  }
+
  private:
   bool mod_active(const char* name) {
     return xkb_state_mod_name_is_active(g.xkb_st, name,
                                         XKB_STATE_MODS_EFFECTIVE) > 0;
   }
 
+  void apply_title(const std::string& clean) {
+    if (!win_ || !g.conn || net_wm_name_atom_ == XCB_ATOM_NONE ||
+        utf8_string_atom_ == XCB_ATOM_NONE)
+      return;
+    title_ = clean;
+    xcb_change_property(g.conn, XCB_PROP_MODE_REPLACE, win_,
+                        net_wm_name_atom_, utf8_string_atom_, 8,
+                        static_cast<uint32_t>(title_.size()), title_.data());
+    xcb_change_property(g.conn, XCB_PROP_MODE_REPLACE, win_, XCB_ATOM_WM_NAME,
+                        XCB_ATOM_STRING, 8,
+                        static_cast<uint32_t>(title_.size()), title_.data());
+    xcb_flush(g.conn);
+    platform::atspi::set_window_title(static_cast<uintptr_t>(win_), title_);
+  }
+
   xcb_window_t win_ = 0;
   xcb_gcontext_t gc_ = 0;
+  xcb_atom_t net_wm_name_atom_ = XCB_ATOM_NONE;
+  xcb_atom_t utf8_string_atom_ = XCB_ATOM_NONE;
   WindowDelegate& delegate_;
   std::string title_;
   int origin_x_ = 0;
@@ -567,6 +667,7 @@ class XcbWindow final : public Window {
   int w_px_ = 0;
   int h_px_ = 0;
   int buttons_down_ = 0;
+  bool keys_down_[256] = {};
   bool dialog_ = false;
   bool dirty_ = false;  // repaint due at the end of this loop iteration
 };
@@ -698,12 +799,37 @@ void dispatch(xcb_generic_event_t* event) {
       break;
     }
     case XCB_FOCUS_IN: {
+      auto* e = reinterpret_cast<xcb_focus_in_event_t*>(event);
       // Fallback for desktops without an XSETTINGS manager: pick up icon
       // changes when the user returns from a settings dialog.
       if (!g.xsettings_win) {
         tree::refresh_native_icons();
         for (auto& [win, window] : g.windows) window->invalidate();
       }
+      // Grabs and pointer-following focus changes do not represent a window
+      // activation; Normal and WhileGrabbed (for example while a window
+      // manager holds a grab during Alt+Tab) do.
+      if (e->mode == XCB_NOTIFY_MODE_GRAB ||
+          e->mode == XCB_NOTIFY_MODE_UNGRAB ||
+          e->detail == XCB_NOTIFY_DETAIL_POINTER ||
+          e->detail == XCB_NOTIFY_DETAIL_POINTER_ROOT)
+        break;
+      if (g.windows.count(e->event) != 0)
+        g.pending_focus_key = static_cast<uintptr_t>(e->event);
+      break;
+    }
+    case XCB_FOCUS_OUT: {
+      auto* e = reinterpret_cast<xcb_focus_out_event_t*>(event);
+      auto it = g.windows.find(e->event);
+      if (it != g.windows.end()) it->second->clear_keys_down();
+      if (e->mode == XCB_NOTIFY_MODE_GRAB ||
+          e->mode == XCB_NOTIFY_MODE_UNGRAB ||
+          e->detail == XCB_NOTIFY_DETAIL_POINTER ||
+          e->detail == XCB_NOTIFY_DETAIL_POINTER_ROOT)
+        break;
+      if (it != g.windows.end() &&
+          g.pending_focus_key == static_cast<uintptr_t>(e->event))
+        g.pending_focus_key = 0;
       break;
     }
     case XCB_KEY_PRESS:
@@ -719,7 +845,7 @@ void dispatch(xcb_generic_event_t* event) {
       auto* e = reinterpret_cast<xcb_button_press_event_t*>(event);
       auto it = g.windows.find(e->event);
       if (it != g.windows.end())
-        it->second->on_button(e->detail, e->event_x, e->event_y,
+        it->second->on_button(e->detail, e->event_x, e->event_y, e->time,
                               type == XCB_BUTTON_PRESS);
       break;
     }
@@ -772,6 +898,7 @@ void paint_dirty_windows() {
 std::unique_ptr<Window> Window::create(const WindowDesc& desc,
                                        WindowDelegate& delegate) {
   if (!g.conn && !g.init()) return nullptr;
+  set_ui_scale(g.scale);
   return std::make_unique<XcbWindow>(desc, delegate);
 }
 
@@ -925,11 +1052,15 @@ int run() {
     // Painting makes round trips and flushing may read, and both can queue
     // new events, so repeat until the queue stays empty.
     do {
+      g.in_dispatch = true;
       while (xcb_generic_event_t* event = next_event()) {
         dispatch(event);
         free(event);
-        if (g.quit) return;
+        if (g.quit) break;
       }
+      g.in_dispatch = false;
+      sync_atspi_focus();
+      if (g.quit) return;
       paint_dirty_windows();
       xcb_flush(g.conn);
       if (xcb_generic_event_t* queued = xcb_poll_for_queued_event(g.conn))
@@ -945,6 +1076,8 @@ void quit() {
   g.quit = true;
   unix::wake_loop();
 }
+
+float platform::main_display_scale() { return 1.0f; }
 
 std::string platform::default_ui_font_path() {
   return unix::default_ui_font_path();

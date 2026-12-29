@@ -24,7 +24,7 @@ class Image;
 // before on_paint and end_frame() after, then presents image().
 // Everything is rasterized into a bitmap context at physical pixel size
 // with a top-left origin, so geometry and glyphs land on whole pixels.
-class CGCanvas final : public Canvas, private TextMeasurer {
+class CGCanvas final : public Canvas {
  public:
   CGCanvas();
   ~CGCanvas() override;
@@ -68,10 +68,6 @@ class CGCanvas final : public Canvas, private TextMeasurer {
   void translate(Point d) override;
 
  private:
-  // TextMeasurer: event-time metrics through the same Core Text fonts
-  // painting uses.
-  float measure(std::string_view utf8, const FontSpec& font) override;
-
   struct TextFont {
     CTFontRef font = nullptr;  // owned
     float line_height_px = 0.0f;

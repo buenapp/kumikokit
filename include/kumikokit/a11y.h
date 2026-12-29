@@ -98,6 +98,7 @@ enum class Change : uint32_t {
   Expanded = 1u << 9,
   Bounds = 1u << 10,
   Structure = 1u << 11,
+  Password = 1u << 12,
 };
 
 inline constexpr Change operator|(Change a, Change b) {
@@ -152,6 +153,7 @@ struct Node {
   bool expanded = false;
   bool editable = false;
   bool read_only = false;
+  bool password = false;
   bool modal = false;
   bool default_action = false;
   Action actions = Action::None;

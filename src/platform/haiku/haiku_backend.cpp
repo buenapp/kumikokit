@@ -48,9 +48,11 @@
 #else
 #include "../../raster/blend2d_canvas.h"
 #endif
+#include "../../raster/platform_text.h"
 #include "kumikokit/app.h"
 #include "kumikokit/ui/tree_row.h"
 #include "kumikokit/window.h"
+#include "../window_title.h"
 
 namespace kumiko::detail {
 void shutdown_open_file_dialog();
@@ -235,6 +237,15 @@ int32 current_buttons(BView* view) {
   return msg ? msg->GetInt32("buttons", 0) : 0;
 }
 
+int32 current_clicks(BView* view) {
+  BWindow* w = view->Window();
+  BMessage* msg = w ? w->CurrentMessage() : nullptr;
+  int32 clicks = 1;
+  if (msg && msg->FindInt32("clicks", &clicks) == B_OK && clicks > 0)
+    return clicks;
+  return 1;
+}
+
 MouseButton button_from_buttons(int32 buttons) {
   if (buttons & B_PRIMARY_MOUSE_BUTTON) return MouseButton::Left;
   if (buttons & B_TERTIARY_MOUSE_BUTTON) return MouseButton::Middle;
@@ -293,17 +304,25 @@ class KumikoView : public BView {
   // Tells the input server whether this view shows compositions inline. If
   // not, it opens its own input window and sends the result as keys. Locked.
   void SetInputMethodAware(bool aware);
+  // A key held while the window loses focus never sends its KeyUp.
+  void ClearHeldKey() { held_key_.clear(); }
 
  private:
   // Mouse hooks read the live pointer: the position carried by the event
   // can lag behind it (a VNC server injects button events at a stale point).
   Point pointer_position();
   void push_mouse(const MouseEvent& e);
-  void push_key(const char* bytes, int32 numBytes, bool down);
+  int normalized_click_count(int32 native_clicks, MouseButton button);
+  void push_key(const char* bytes, int32 numBytes, bool down, bool repeat);
 
   const uint64_t window_;
   const std::shared_ptr<FrameStore> frames_;
   MouseButton down_button_ = MouseButton::None;
+  bool has_click_ = false;
+  MouseButton last_click_button_ = MouseButton::None;
+  int32 last_native_clicks_ = 0;
+  int last_click_count_ = 0;
+  std::string held_key_;
 };
 
 class KumikoBWindow : public BWindow {
@@ -339,11 +358,23 @@ class HaikuWindow final : public Window {
     canvas_->set_default_font_path(platform::default_ui_font_path());
 #endif
     BRect frame(60, 60, 60 + desc.width - 1, 60 + desc.height - 1);
-    bwin_ = new KumikoBWindow(frame, desc.title.c_str(), id_, frames_);
+    bwin_ = new KumikoBWindow(frame, "", id_, frames_);
+    set_title(desc.title);
     g.windows[id_] = this;
   }
 
   ~HaikuWindow() override { close(); }
+
+  void set_title(std::string_view title) override {
+    if (!bwin_) return;
+    const std::string clean = platform::sanitize_window_title(title);
+    if (clean == title_) return;
+    title_ = clean;
+    if (bwin_->Lock()) {
+      bwin_->SetTitle(title_.c_str());
+      bwin_->Unlock();
+    }
+  }
 
   void show() override {
     if (!bwin_) return;
@@ -448,7 +479,8 @@ class HaikuWindow final : public Window {
 
   void on_mouse(const MouseEvent& e) { delegate_.on_mouse(e); }
 
-  void on_key_event(const std::string& bytes, bool down, uint32_t mods) {
+  void on_key_event(const std::string& bytes, bool down, uint32_t mods,
+                    bool repeat = false) {
     if (bytes.empty()) return;
     const uint64_t id = id_;
     const bool ctrl = (mods & B_CONTROL_KEY) != 0;
@@ -458,7 +490,7 @@ class HaikuWindow final : public Window {
     const uint8_t b = static_cast<uint8_t>(bytes[0]);
     delegate_.on_key({down ? KeyKind::Down : KeyKind::Up, 0,
                       map_byte_to_vk(b, ctrl || accel), ctrl, alt, shift,
-                      accel});
+                      accel, down && repeat});
     if (!down || ctrl || accel || b < 0x20) return;
     const char* p = bytes.data();
     const char* end = p + bytes.size();
@@ -513,6 +545,7 @@ class HaikuWindow final : public Window {
 #endif
   const std::shared_ptr<FrameStore> frames_;
   KumikoBWindow* bwin_ = nullptr;  // null once closed
+  std::string title_;
   int w_;
   int h_;
   bool shown_ = false;
@@ -770,12 +803,27 @@ void KumikoView::push_mouse(const MouseEvent& e) {
               [e](HaikuWindow& w) { w.on_mouse(e); }});
 }
 
-void KumikoView::push_key(const char* bytes, int32 numBytes, bool down) {
+int KumikoView::normalized_click_count(int32 native_clicks,
+                                       MouseButton button) {
+  const int raw = native_clicks > 0 ? native_clicks : 1;
+  int count = 1;
+  if (has_click_ && button == last_click_button_ && raw > 1 &&
+      raw == last_native_clicks_ + 1)
+    count = last_click_count_ + 1;
+  has_click_ = true;
+  last_click_button_ = button;
+  last_native_clicks_ = raw;
+  last_click_count_ = count;
+  return count;
+}
+
+void KumikoView::push_key(const char* bytes, int32 numBytes, bool down,
+                          bool repeat) {
   if (!bytes || numBytes <= 0) return;
   push_event({window_, UiEvent::Merge::kNever,
               [text = std::string(bytes, static_cast<size_t>(numBytes)), down,
-               mods = current_modifiers(this)](HaikuWindow& w) {
-                w.on_key_event(text, down, mods);
+               repeat, mods = current_modifiers(this)](HaikuWindow& w) {
+                w.on_key_event(text, down, mods, repeat);
               }});
 }
 
@@ -785,7 +833,10 @@ void KumikoView::MouseDown(BPoint where) {
   SetMouseEventMask(B_POINTER_EVENTS,
                     B_LOCK_WINDOW_FOCUS | B_NO_POINTER_HISTORY);
   down_button_ = button_from_buttons(current_buttons(this));
-  push_mouse({MouseKind::Down, pointer_position(), down_button_, 0});
+  const int click_count =
+      normalized_click_count(current_clicks(this), down_button_);
+  push_mouse({MouseKind::Down, pointer_position(), down_button_, 0,
+              click_count});
   BView::MouseDown(where);  // takes keyboard focus (B_NAVIGABLE)
 }
 
@@ -808,12 +859,20 @@ void KumikoView::MouseMoved(BPoint, uint32 code, const BMessage*) {
 }
 
 void KumikoView::KeyDown(const char* bytes, int32 numBytes) {
-  push_key(bytes, numBytes, true);
+  if (bytes && numBytes > 0) {
+    const std::string key(bytes, static_cast<size_t>(numBytes));
+    push_key(bytes, numBytes, true, key == held_key_);
+    held_key_ = key;
+  }
   BView::KeyDown(bytes, numBytes);  // lets the menu bar see key nav
 }
 
 void KumikoView::KeyUp(const char* bytes, int32 numBytes) {
-  push_key(bytes, numBytes, false);
+  if (bytes && numBytes > 0) {
+    const std::string key(bytes, static_cast<size_t>(numBytes));
+    if (key == held_key_) held_key_.clear();
+  }
+  push_key(bytes, numBytes, false, false);
   BView::KeyUp(bytes, numBytes);
 }
 
@@ -866,6 +925,7 @@ bool KumikoBWindow::QuitRequested() {
 }
 
 void KumikoBWindow::WindowActivated(bool focus) {
+  if (!focus && view_) view_->ClearHeldKey();
   push_event({window_, UiEvent::Merge::kNever, [focus](HaikuWindow& w) {
                 if (focus)
                   w.on_activated();
@@ -941,6 +1001,8 @@ void quit() {
   g.quit_pending = true;
   wake_ui();
 }
+
+float platform::main_display_scale() { return 1.0f; }
 
 std::string platform::default_ui_font_path() {
   return ui_font_path(platform::FontRole::kRegular);

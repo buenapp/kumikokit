@@ -531,7 +531,8 @@ void check_close_in_paint() {
 // Injects a mouse event where the app server reads those of the input server,
 // so that it picks the views to tell as it does for a real mouse. Returns
 // false where that port has another name.
-bool device_mouse(uint32 what, BPoint screen, int32 buttons) {
+bool device_mouse(uint32 what, BPoint screen, int32 buttons,
+                  int32 clicks = 1) {
   const port_id port = find_port("input server target");
   if (port < 0) return false;
   BMessage msg(what);
@@ -539,7 +540,7 @@ bool device_mouse(uint32 what, BPoint screen, int32 buttons) {
   msg.AddPoint("where", screen);
   msg.AddInt32("buttons", buttons);
   msg.AddInt32("modifiers", 0);
-  if (what == B_MOUSE_DOWN) msg.AddInt32("clicks", 1);
+  if (what == B_MOUSE_DOWN) msg.AddInt32("clicks", clicks);
   std::vector<char> bytes(static_cast<size_t>(msg.FlattenedSize()));
   if (msg.Flatten(bytes.data(), static_cast<ssize_t>(bytes.size())) != B_OK)
     return false;
@@ -608,6 +609,51 @@ void check_pointer(TestWindow& t, BWindow* window, BView* view) {
     CHECK(t.mouse.empty());
   }
   send(B_MOUSE_MOVED, restore, false);
+}
+
+void check_click_counts(TestWindow& t, BWindow* window, BView* view) {
+  using kumiko::MouseKind;
+  BPoint inside;
+  if (window->Lock()) {
+    window->Activate();
+    inside = view->ConvertToScreen(BPoint(45, 45));
+    window->Unlock();
+  }
+  const int base_down = t.downs.load();
+  const int base_up = t.ups.load();
+  {
+    std::lock_guard<std::mutex> lock(g_progress_mutex);
+    t.mouse.clear();
+  }
+  for (int32 clicks : {0, 1, 2, 3, 4}) {
+    if (!device_mouse(B_MOUSE_DOWN, inside, B_PRIMARY_MOUSE_BUTTON,
+                      clicks)) {
+      printf("no input port, click count checks skipped\n");
+      return;
+    }
+    device_mouse(B_MOUSE_UP, inside, 0);
+  }
+  CHECK(wait_for([&] {
+    int downs = 0;
+    for (const kumiko::MouseEvent& e : t.mouse)
+      if (e.kind == MouseKind::Down && e.button == kumiko::MouseButton::Left)
+        ++downs;
+    return downs == 5 && t.downs >= base_down + 5 &&
+           t.ups >= base_up + 5;
+  }));
+  {
+    std::lock_guard<std::mutex> lock(g_progress_mutex);
+    std::vector<int> counts;
+    bool ups_zero = true;
+    for (const kumiko::MouseEvent& e : t.mouse) {
+      if (e.kind == MouseKind::Down &&
+          e.button == kumiko::MouseButton::Left)
+        counts.push_back(e.click_count);
+      if (e.kind == MouseKind::Up) ups_zero = ups_zero && e.click_count == 0;
+    }
+    CHECK(counts == std::vector<int>({1, 1, 2, 3, 4}));
+    CHECK(ups_zero);
+  }
 }
 
 // Runs on its own thread and drives the windows like the system would.
@@ -702,6 +748,7 @@ void drive(TestWindow& a, TestWindow& b, bool check_screen) {
 
   check_close_in_paint();
   check_pointer(a, wa, view);
+  check_click_counts(a, wa, view);
 
   if (check_screen) {
     const int before = a.paints;

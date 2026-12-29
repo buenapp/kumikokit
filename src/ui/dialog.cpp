@@ -55,6 +55,18 @@ View* DialogLayer::hit_content(Point p) {
   return nullptr;
 }
 
+void DialogLayer::set_accessible_name(std::string name) {
+  if (opts_.name == name) return;
+  opts_.name = std::move(name);
+  a11y::notify(*this, a11y::Change::Name);
+}
+
+void DialogLayer::set_accessible_description(std::string description) {
+  if (opts_.description == description) return;
+  opts_.description = std::move(description);
+  a11y::notify(*this, a11y::Change::Description);
+}
+
 bool DialogLayer::on_key(const KeyEvent& e) {
   if (e.kind == KeyKind::Down && e.vk == kKeyTab) {
     // The layer itself holds focus: start traversal inside the panel.
@@ -297,12 +309,14 @@ std::unique_ptr<Widget> show_native_confirm(Widget& owner, std::string title,
 
 DialogLayer* show_confirm(RootView& root, std::string title,
                           std::string message, ConfirmOptions opts) {
+  DialogLayer::Options dialog_opts;
+  dialog_opts.name = title;
+  dialog_opts.description = message;
   auto panel = std::make_unique<ConfirmPanel>(
       std::move(title), message, opts.ok_label, opts.cancel_label);
   ConfirmPanel* panel_ptr = panel.get();
 
   // Size to the message: fixed width, wrapped-message height + chrome.
-  DialogLayer::Options dialog_opts;
   dialog_opts.panel_size.w = 380;
   const float msg_w = dialog_opts.panel_size.w - 36;
   text::Layout msg_layout;

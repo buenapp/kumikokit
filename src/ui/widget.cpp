@@ -120,8 +120,16 @@ void Widget::notify_closed() {
 }
 
 bool Widget::on_close_requested() {
-  notify_closed();
-  return true;
+  if (!on_close_request_) {
+    notify_closed();
+    return true;
+  }
+  auto handler = on_close_request_;
+  std::weak_ptr<char> lifetime = lifetime_;
+  const bool allow = handler();
+  if (lifetime.expired()) return allow;
+  if (allow) notify_closed();
+  return allow;
 }
 
 void Widget::on_paint(Canvas& canvas) { root_.dispatch_paint(canvas); }
@@ -139,6 +147,10 @@ void Widget::on_mouse(const MouseEvent& e) { root_.dispatch_mouse(e); }
 void Widget::on_key(const KeyEvent& e) {
   if (on_key_hook_ && on_key_hook_(e)) return;
   root_.dispatch_key(e);
+}
+
+bool Widget::note_ime_key(const KeyEvent& e) {
+  return root_.note_ime_key(e);
 }
 
 a11y::Node Widget::on_a11y_snapshot() { return a11y::snapshot(root_); }

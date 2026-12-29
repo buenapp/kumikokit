@@ -46,6 +46,8 @@ class TextField : public View, public IMETarget {
   void set_caret(size_t pos, bool selecting = false);
   const std::string& text() const { return edit_.text(); }
   void set_placeholder(std::string text);
+  void set_accessible_name(std::string name);
+  const std::string& accessible_name() const { return accessible_name_; }
   void set_enabled(bool enabled);
   bool enabled() const { return enabled_; }
   // Masks the rendered value with one dot per codepoint; copy/cut are
@@ -76,13 +78,16 @@ class TextField : public View, public IMETarget {
 
   bool a11y_exposed() const override { return true; }
   a11y::Role a11y_role() const override { return a11y::Role::TextField; }
-  std::string a11y_name() const override { return placeholder_; }
+  std::string a11y_name() const override {
+    return accessible_name_.empty() ? placeholder_ : accessible_name_;
+  }
   std::string a11y_value() const override {
     return password_ ? std::string() : edit_.text();
   }
   bool a11y_enabled() const override { return enabled_; }
   a11y::Action a11y_actions() const override { return a11y::Action::SetValue; }
   bool a11y_editable() const override { return enabled_; }
+  bool a11y_password() const override { return password_; }
   bool a11y_perform(a11y::Action action, std::string_view value,
                     double number) override;
   bool a11y_text_selection(size_t* start, size_t* end) const override;
@@ -127,6 +132,7 @@ class TextField : public View, public IMETarget {
 
   TextEditModel edit_;
   std::string placeholder_;
+  std::string accessible_name_;
   std::function<void(const std::string&)> on_changed_;
   std::function<void(const std::string&)> on_submit_;
   Clipboard* clipboard_ = nullptr;

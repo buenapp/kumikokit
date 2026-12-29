@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "../src/raster/blend2d_canvas.h"
@@ -57,6 +58,28 @@ std::vector<uint8_t> read_bytes(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary);
   return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
                               std::istreambuf_iterator<char>());
+}
+
+std::string ascii_lower(std::string text) {
+  for (char& ch : text) {
+    if (ch >= 'A' && ch <= 'Z')
+      ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  return text;
+}
+
+std::filesystem::path find_face_file(const std::filesystem::path& directory,
+                                     const char* name) {
+  const std::filesystem::path exact = directory / name;
+  if (std::filesystem::exists(exact)) return exact;
+  const std::string wanted = ascii_lower(name);
+  std::error_code ec;
+  for (const auto& entry :
+       std::filesystem::directory_iterator(directory, ec)) {
+    if (ascii_lower(entry.path().filename().string()) == wanted)
+      return entry.path();
+  }
+  return {};
 }
 
 // Builds a TrueType collection from standalone font files so collection
@@ -270,28 +293,33 @@ int main(int argc, char** argv) {
   const FaceRequest all_styles[] = {
       {false, false}, {true, false}, {false, true}, {true, true}};
   const std::filesystem::path font_path(argv[1]);
-  const std::string font_name = font_path.filename().string();
+  const std::string font_name =
+      ascii_lower(font_path.filename().string());
   struct SiblingFont {
     const char* name;
     bool bold;
     bool italic;
   };
   std::vector<SiblingFont> siblings;
-  if (font_name == "DejaVuSans.ttf")
+  if (font_name == "dejavusans.ttf")
     siblings = {{"DejaVuSans-Bold.ttf", true, false},
                 {"DejaVuSans-Oblique.ttf", false, true},
                 {"DejaVuSans-BoldOblique.ttf", true, true}};
-  else if (font_name == "NotoSans-Regular.ttf")
+  else if (font_name == "notosans-regular.ttf")
     siblings = {{"NotoSans-Bold.ttf", true, false},
                 {"NotoSans-Italic.ttf", false, true},
                 {"NotoSans-BoldItalic.ttf", true, true}};
+  else if (font_name == "segoeui.ttf")
+    siblings = {{"segoeuib.ttf", true, false},
+                {"segoeuii.ttf", false, true},
+                {"segoeuiz.ttf", true, true}};
   if (!siblings.empty()) {
     std::vector<std::filesystem::path> faces{font_path};
     std::vector<FaceRequest> provided{{false, false}};
     std::string missing;
     for (const SiblingFont& sibling : siblings) {
-      const auto path = font_path.parent_path() / sibling.name;
-      if (!std::filesystem::exists(path)) {
+      const auto path = find_face_file(font_path.parent_path(), sibling.name);
+      if (path.empty()) {
         if (!missing.empty()) missing += ", ";
         missing += sibling.name;
         continue;

@@ -6,59 +6,101 @@
 #include <string_view>
 #include <vector>
 
+#include "kumikokit/color.h"
 #include "kumikokit/events.h"
 #include "kumikokit/ui/view.h"
 
 namespace kumiko {
 
-// Horizontal document tab strip. The application owns the item list: the
-// strip never adds, removes or reorders tabs itself. Callbacks only report
-// close, add, context-menu and selection requests.
+// Horizontal document tab strip; the application owns the item list and the
+// strip only reports close, add, context-menu and selection requests.
 //
-// Each tab has a close button while on_close is set; clearing on_close hides
-// the close buttons and their a11y elements and gives the title the extra space.
-// Setting on_add shows a fixed add (+) button at the right edge; clearing it
-// hides the button. A left click on a close button or a middle click on a tab
-// reports on_close(index) only when the same mouse button's press and release
-// hit the same target of the same tab; moving off cancels it. Right-clicking
-// a tab reports on_context(index, point) with point in the strip's root
-// window-client coordinates (same space as point_to_root). A context menu is
-// mouse-only; no keyboard gesture opens it.
+// Tabs have close buttons while on_close is set and a fixed add (+) button at
+// the right edge while on_add is set. A close click (or middle-click on a tab)
+// reports on_close(index) only when press and release hit the same tab and
+// target; moving off or removing the tab cancels it. Right-click reports
+// on_context(index, root_point); no keyboard gesture opens it.
 //
-// set_items(titles) replaces the list and keeps the selected index (clamped
-// to the new list); set_items(titles, selected) changes both at once. Empty
-// lists select -1 and out-of-range selections clamp. Neither calls
-// on_changed. Hover and scroll positions clamp to the new layout, and a
-// selected tab that was visible before a resize or item change stays visible;
-// a selection scrolled out of view keeps its position. set_selected is
-// app-driven and does not call on_changed; mouse, keyboard and accessibility
-// selection changes report on_changed once, and only when the selection
-// changes. Any callback may replace the items, delete the strip or delete the
-// window.
+// set_items takes titles (unnamed tabs) and set_tabs takes items with optional
+// app ids; both keep or set the clamped selected index without calling
+// on_changed, and empty lists select -1.
 //
-// Tabs reserve bold title width, shrink from their preferred width down to a
-// minimum width to fit, and beyond that the strip scrolls horizontally with
-// the wheel and small buttons at the ends while the add button stays
-// reachable. Selection changes scroll the selected tab into view. Titles are
-// shortened with an ellipsis when they do not fit. Colors, focus outline and
-// scaling come from the theme and Canvas.
+// Matching across list replacements:
+// - A non-empty id matches the old tab with the same id, keeping its identity,
+//   mark, close button and hover/press state across inserts, closes, reorders
+//   and title changes; a changed title keeps the mark and reports a name
+//   change for the tab and close button.
+// - An empty id matches the first unmatched old tab with the exact same title
+//   in old order (clearing an app id), keeping identity, mark and close
+//   button; duplicate titles match by occurrence order.
+// - A titles-only call with equal counts treats each position where both the
+//   old tab and new item are unmatched as an in-place rename: identity stays,
+//   the mark clears, and a name change is reported. Different counts do not
+//   match this way, and an item with an id never takes part.
+// - A duplicate id belongs to its first occurrence; later ones are fresh
+//   unnamed tabs with no mark, not addressable by that id.
+// - Unmatched old tabs disappear, unmatched new items get fresh identities
+//   and no mark, and closed identities are never reused.
 //
-// Keyboard: a non-empty strip is one Tab stop; an empty strip is skipped by
-// Tab. Left/Right select the previous/next tab (wrapping), Home/End select
-// the first/last tab, and Delete asks to close the selected tab through
-// on_close. Accessibility exposes the strip as Role::TabGroup with Role::Tab
-// children carrying selected state and position, and close, add and scroll
-// buttons as separate Role::Button elements. The selected tab is reported
-// focused while the strip has focus; if the last tab goes away while the
-// strip is focused, the strip itself is reported focused.
+// Hover is recalculated from the last pointer position (Move, Down and Up) on
+// every geometry change (list, mark, scroll, resize) and forgotten on Leave;
+// the highlight belongs to the pointer, not the tab. A press follows its tab
+// and cancels if it disappears, so it never closes a different tab. Fixed add
+// and scroll buttons belong to the strip.
+//
+// Selection is an index and focus stays on the strip; scroll offset clamps and
+// a previously visible selected tab stays visible (a scrolled-out selection
+// stays put). set_selected is silent; mouse, keyboard and a11y selection
+// changes call on_changed once; callbacks may replace items or delete the
+// strip, window or themselves.
+//
+// Marks are optional leading drawings via set_mark(index or id, draw, text):
+// MarkDraw receives the 12 DIP box in strip-local coordinates and foreground
+// color, and a mark reserves 12 DIP plus a 5 DIP gap in width and title area.
+// An empty draw clears mark and text; invalid indices and empty/unknown ids
+// are ignored silently. set_mark does not replace items, select or focus, and
+// preserves visibility/scroll rules. Non-empty mark text appends ", text" to
+// the a11y name, emitting a name change only when it changes (even unfocused).
+//
+// Tabs shrink from preferred to minimum width before wheel/edge scrolling; the
+// add button stays reachable and titles ellipsize. A non-empty strip is one
+// Tab stop (empty is skipped); Left/Right wrap, Home/End jump, Delete closes
+// via on_close. Accessibility exposes Role::TabGroup, Role::Tab children with
+// position/selection and Role::Button close/add/scroll children; tab and close
+// a11y ids use a monotonic per-strip slot never reused (app ids are not a11y
+// ids), the strip reports its selected tab focused, and an empty focused strip
+// reports itself.
 class TabStrip : public View {
  public:
+  using MarkDraw = std::function<void(Canvas&, const Rect&, Color)>;
+
+  struct Item {
+    std::string id;  // app-chosen stable identity; empty means unnamed
+    std::string title;
+  };
+
   TabStrip();
 
   void set_items(std::vector<std::string> titles);
   void set_items(std::vector<std::string> titles, int selected);
-  int item_count() const { return static_cast<int>(items_.size()); }
+  void set_tabs(std::vector<Item> items);
+  void set_tabs(std::vector<Item> items, int selected);
+  int item_count() const { return static_cast<int>(tabs_.size()); }
   const std::string& title(int index) const;
+  // The app-chosen id of the tab at index, or empty when unnamed or invalid.
+  const std::string& item_id(int index) const;
+  // Position of the tab with the given non-empty app id, or -1.
+  int index_of(std::string_view id) const;
+
+  // Sets or replaces the optional mark in front of tab index. Does not
+  // replace the list, change selection or take focus. If the selected tab
+  // was visible before the call, mark geometry changes keep it visible;
+  // otherwise the scroll position stays. An empty draw clears the mark and
+  // its text. Invalid indices are ignored.
+  void set_mark(int index, MarkDraw draw, std::string text = {});
+  // Same as set_mark(index, ...) for the tab carrying `id`. Empty or unknown
+  // ids are ignored.
+  void set_mark(std::string_view id, MarkDraw draw, std::string text = {});
 
   int selected() const { return selected_; }
   // App-driven selection; invalid indices are ignored. Does not call
@@ -86,7 +128,7 @@ class TabStrip : public View {
   // Clamps to [0, max_scroll_offset()] without moving the selection.
   void set_scroll_offset(float offset);
 
-  bool can_focus() const override { return !items_.empty(); }
+  bool can_focus() const override { return !tabs_.empty(); }
   void layout() override;
   void on_paint(Canvas& canvas) override;
   bool on_mouse(const MouseEvent& e) override;
@@ -95,7 +137,7 @@ class TabStrip : public View {
   void on_blur() override;
 
   bool a11y_exposed() const override { return true; }
-  bool a11y_report_focused() const override { return items_.empty(); }
+  bool a11y_report_focused() const override { return tabs_.empty(); }
   a11y::Role a11y_role() const override { return a11y::Role::TabGroup; }
   std::string a11y_name() const override;
   std::string a11y_value() const override;
@@ -111,12 +153,22 @@ class TabStrip : public View {
   enum class HitKind { None, Tab, Close, Add, ScrollLeft, ScrollRight };
   struct HitTarget {
     HitKind kind = HitKind::None;
-    int index = -1;
+    uint64_t slot = ~uint64_t{0};
   };
   struct PressState {
     HitKind kind = HitKind::None;
-    int index = -1;
+    uint64_t slot = ~uint64_t{0};
     MouseButton button = MouseButton::None;
+  };
+  struct TabMark {
+    MarkDraw draw;
+    std::string text;
+  };
+  struct Tab {
+    uint64_t slot = ~uint64_t{0};
+    std::string id;
+    std::string title;
+    TabMark mark;
   };
 
   HitTarget hit_target(Point p) const;
@@ -124,12 +176,18 @@ class TabStrip : public View {
   void update_geometry();
   void ensure_selected_visible();
   void select_from_input(int index);
-  void notify_selection_change(int old_selected);
+  void notify_selection_change(uint64_t old_selected_slot);
   bool scroll_by(float delta);
-  uint64_t tab_virtual_id(int index) const;
-  uint64_t close_virtual_id(int index) const;
+  bool has_mark(int index) const;
+  bool has_slot(uint64_t slot) const;
+  int index_for_slot(uint64_t slot) const;
+  uint64_t allocate_tab_slot();
+  std::string tab_a11y_name(int index) const;
+  uint64_t tab_virtual_id(const Tab& tab) const;
+  uint64_t close_virtual_id(const Tab& tab) const;
 
-  std::vector<std::string> items_;
+  std::vector<Tab> tabs_;
+  uint64_t next_tab_slot_ = 0;
   int selected_ = -1;
   std::string accessible_name_;
   std::function<void(int)> on_changed_;
@@ -148,6 +206,8 @@ class TabStrip : public View {
   std::vector<Rect> close_rects_;
   HitTarget hover_;
   PressState pressed_;
+  Point pointer_{};
+  bool has_pointer_ = false;
 };
 
 }  // namespace kumiko

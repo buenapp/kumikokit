@@ -32,6 +32,7 @@ add_subdirectory(third_party/blend2d)
 add_library(kumikokit-core STATIC
   src/core/app_loop.cpp
   src/core/loop_core.cpp
+  src/core/url.cpp
   src/raster/blend2d_canvas.cpp
   src/raster/image.cpp
   src/raster/text_layout.cpp
@@ -80,10 +81,11 @@ if(WIN32)
     src/platform/win32/win32_theme.cpp
     src/platform/win32/win32_folder_icon.cpp
     src/platform/win32/win32_file_dialog.cpp
+    src/platform/win32/win32_open_url.cpp
     src/raster/d2d_canvas.cpp
   )
   target_link_libraries(kumikokit-core PUBLIC
-    uiautomationcore imm32 shell32 d2d1 dwrite comdlg32)
+    uiautomationcore imm32 shell32 ole32 d2d1 dwrite comdlg32)
   target_compile_definitions(kumikokit-core PRIVATE UNICODE _UNICODE
     KUMIKOKIT_WIN32_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_WIN32_NATIVE_CANVAS}>)
   set(KUMIKOKIT_HAVE_BACKEND ON)
@@ -97,6 +99,7 @@ elseif(APPLE)
     src/platform/macos/macos_theme.mm
     src/platform/macos/macos_folder_icon.mm
     src/platform/macos/macos_file_dialog.mm
+    src/platform/macos/macos_open_url.mm
     src/raster/cg_canvas.cpp
   )
   target_compile_options(kumikokit-core PRIVATE
@@ -119,6 +122,7 @@ elseif(UNIX AND NOT APPLE)
       src/platform/haiku/haiku_theme.cpp
       src/platform/haiku/haiku_folder_icon.cpp
       src/platform/haiku/haiku_file_dialog.cpp
+      src/platform/haiku/haiku_open_url.cpp
       src/raster/haiku_canvas.cpp
     )
     target_compile_definitions(kumikokit-core PRIVATE
@@ -182,6 +186,7 @@ elseif(UNIX AND NOT APPLE)
         src/platform/unix_common/theme_fallback.cpp
         src/platform/unix_common/freedesktop_folder_icon.cpp
         src/platform/unix_common/file_dialog_unix.cpp
+        src/platform/unix_common/open_url_unix.cpp
         ${_wl_gen_sources})
       target_include_directories(kumikokit-core PRIVATE "${KUMIKOKIT_WL_GEN}")
       target_link_libraries(kumikokit-core PUBLIC PkgConfig::WAYLAND)
@@ -190,6 +195,7 @@ elseif(UNIX AND NOT APPLE)
     else()
       pkg_check_modules(XCB REQUIRED IMPORTED_TARGET xcb xkbcommon
         xkbcommon-x11)
+      pkg_check_modules(XCB_XKB IMPORTED_TARGET xcb-xkb)
       pkg_check_modules(XCB_CURSOR IMPORTED_TARGET xcb-cursor)
       target_sources(kumikokit-core PRIVATE
         src/platform/unix_xcb/xcb_backend.cpp
@@ -197,8 +203,14 @@ elseif(UNIX AND NOT APPLE)
         src/platform/unix_common/notify_freedesktop.cpp
         src/platform/unix_common/theme_fallback.cpp
         src/platform/unix_common/freedesktop_folder_icon.cpp
-        src/platform/unix_common/file_dialog_unix.cpp)
+        src/platform/unix_common/file_dialog_unix.cpp
+        src/platform/unix_common/open_url_unix.cpp)
       target_link_libraries(kumikokit-core PUBLIC PkgConfig::XCB)
+      if(XCB_XKB_FOUND)
+        target_compile_definitions(kumikokit-core PRIVATE
+          KUMIKOKIT_HAVE_XCB_XKB=1)
+        target_link_libraries(kumikokit-core PUBLIC PkgConfig::XCB_XKB)
+      endif()
       if(XCB_CURSOR_FOUND)
         target_compile_definitions(kumikokit-core PRIVATE
           KUMIKOKIT_HAVE_XCB_CURSOR=1)
@@ -231,6 +243,43 @@ else()
 endif()
 
 # --- Installation -----------------------------------------------------------
+
+# Recreate exactly the public PkgConfig:: targets this build linked, decided
+# from the exported link interface rather than the consumer machine.
+get_target_property(_kumikokit_export_links kumikokit-core
+                    INTERFACE_LINK_LIBRARIES)
+set(_kumikokit_pkg_config_lines "")
+foreach(_dependency IN LISTS _kumikokit_export_links)
+  if(_dependency MATCHES "^PkgConfig::(.+)$")
+    set(_pkg_target "${CMAKE_MATCH_1}")
+    if(_pkg_target STREQUAL "DBUS")
+      list(APPEND _kumikokit_pkg_config_lines
+        "pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)")
+    elseif(_pkg_target STREQUAL "XCB")
+      list(APPEND _kumikokit_pkg_config_lines
+        "pkg_check_modules(XCB REQUIRED IMPORTED_TARGET xcb xkbcommon xkbcommon-x11)")
+    elseif(_pkg_target STREQUAL "XCB_XKB")
+      list(APPEND _kumikokit_pkg_config_lines
+        "pkg_check_modules(XCB_XKB REQUIRED IMPORTED_TARGET xcb-xkb)")
+    elseif(_pkg_target STREQUAL "XCB_CURSOR")
+      list(APPEND _kumikokit_pkg_config_lines
+        "pkg_check_modules(XCB_CURSOR REQUIRED IMPORTED_TARGET xcb-cursor)")
+    elseif(_pkg_target STREQUAL "WAYLAND")
+      list(APPEND _kumikokit_pkg_config_lines
+        "pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client xkbcommon)")
+    else()
+      message(FATAL_ERROR
+        "KumikoKitConfig.cmake.in has no modules for PkgConfig::${_pkg_target}")
+    endif()
+  endif()
+endforeach()
+set(KUMIKOKIT_PACKAGE_PKGCONFIG_CODE "")
+if(_kumikokit_pkg_config_lines)
+  set(KUMIKOKIT_PACKAGE_PKGCONFIG_CODE "find_dependency(PkgConfig)")
+  foreach(_line IN LISTS _kumikokit_pkg_config_lines)
+    string(APPEND KUMIKOKIT_PACKAGE_PKGCONFIG_CODE "\n${_line}")
+  endforeach()
+endif()
 
 # Consumers link the exported target: find_package(KumikoKit) then link
 # KumikoKit::kumikokit-core. The vendored blend2d installs its own package
@@ -289,10 +338,60 @@ if(KUMIKOKIT_BUILD_TESTS)
   add_executable(widgets_test tests/widgets_test.cpp)
   target_include_directories(widgets_test PRIVATE src)
   target_link_libraries(widgets_test PRIVATE kumikokit-core)
+  if(KUMIKOKIT_HAVE_BACKEND)
+    add_test(NAME package_install_test
+      COMMAND ${CMAKE_COMMAND}
+        "-DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/package_install_test"
+        "-DGENERATOR=${CMAKE_GENERATOR}"
+        "-DGENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+        "-DGENERATOR_TOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+        "-DCONFIG=$<CONFIG>"
+        "-DMULTI_CONFIG=$<BOOL:${CMAKE_CONFIGURATION_TYPES}>"
+        "-DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}"
+        "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"
+        "-DCXX_FLAGS=${CMAKE_CXX_FLAGS}"
+        "-DLINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_install_test.cmake)
+    set_tests_properties(package_install_test PROPERTIES
+      TIMEOUT 180 RUN_SERIAL TRUE)
+  endif()
   if(KUMIKOKIT_HAVE_BACKEND AND DBUS_FOUND AND UNIX AND NOT APPLE
      AND NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
     add_executable(atspi_runtime_test tests/atspi_runtime_test.cpp)
     target_link_libraries(atspi_runtime_test PRIVATE kumikokit-core)
+    if(KUMIKOKIT_PLATFORM_NAME STREQUAL "xcb")
+      target_compile_definitions(atspi_runtime_test PRIVATE
+        KUMIKOKIT_TEST_X11=1)
+      target_link_libraries(atspi_runtime_test PRIVATE PkgConfig::XCB)
+    elseif(KUMIKOKIT_PLATFORM_NAME STREQUAL "wayland")
+      pkg_check_modules(WAYLAND_SERVER IMPORTED_TARGET wayland-server)
+      if(WAYLAND_SERVER_FOUND)
+        target_compile_definitions(atspi_runtime_test PRIVATE
+          KUMIKOKIT_TEST_WAYLAND=1)
+        target_sources(atspi_runtime_test PRIVATE
+          tests/wayland_test_server.cpp)
+        set(_atspi_wl_gen "${CMAKE_CURRENT_BINARY_DIR}/atspi-wayland-gen")
+        file(MAKE_DIRECTORY "${_atspi_wl_gen}")
+        foreach(_proto stable/xdg-shell/xdg-shell.xml
+                       unstable/text-input/text-input-unstable-v3.xml)
+          get_filename_component(_name "${_proto}" NAME_WE)
+          set(_header "${_atspi_wl_gen}/${_name}-server.h")
+          add_custom_command(
+            OUTPUT "${_header}"
+            COMMAND "${WAYLAND_SCANNER}" server-header
+                    "${WAYLAND_PROTOCOLS_DIR}/${_proto}" "${_header}"
+            DEPENDS "${WAYLAND_PROTOCOLS_DIR}/${_proto}"
+            VERBATIM)
+          target_sources(atspi_runtime_test PRIVATE "${_header}")
+        endforeach()
+        target_include_directories(atspi_runtime_test PRIVATE
+          "${_atspi_wl_gen}")
+        target_link_libraries(atspi_runtime_test PRIVATE
+          PkgConfig::WAYLAND_SERVER)
+      endif()
+    endif()
     find_program(DBUS_RUN_SESSION dbus-run-session)
     find_program(AT_SPI_BUS_LAUNCHER at-spi-bus-launcher
       PATHS /usr/libexec /usr/local/libexec)
@@ -300,23 +399,59 @@ if(KUMIKOKIT_BUILD_TESTS)
       add_test(NAME atspi_runtime_test
         COMMAND ${DBUS_RUN_SESSION} -- /bin/sh
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_atspi_runtime.sh
-          ${AT_SPI_BUS_LAUNCHER} $<TARGET_FILE:atspi_runtime_test>)
+          ${AT_SPI_BUS_LAUNCHER} "$<TARGET_FILE:atspi_runtime_test>")
     else()
-      add_test(NAME atspi_runtime_test COMMAND atspi_runtime_test)
+      add_test(NAME atspi_runtime_test
+               COMMAND "$<TARGET_FILE:atspi_runtime_test>")
     endif()
     set_tests_properties(atspi_runtime_test PROPERTIES
       SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
   endif()
   if(KUMIKOKIT_HAVE_BACKEND)
     add_executable(file_dialog_api_test tests/file_dialog_api_test.cpp)
+    target_include_directories(file_dialog_api_test PRIVATE src)
     target_link_libraries(file_dialog_api_test PRIVATE kumikokit-core)
-    add_test(NAME file_dialog_api_test COMMAND file_dialog_api_test)
+    add_test(NAME file_dialog_api_test
+             COMMAND "$<TARGET_FILE:file_dialog_api_test>")
     if(UNIX AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
       add_executable(file_dialog_unix_test tests/file_dialog_unix_test.cpp)
       target_link_libraries(file_dialog_unix_test PRIVATE kumikokit-core)
-      add_test(NAME file_dialog_unix_test COMMAND file_dialog_unix_test)
+      add_test(NAME file_dialog_unix_test
+               COMMAND "$<TARGET_FILE:file_dialog_unix_test>")
       set_tests_properties(file_dialog_unix_test PROPERTIES TIMEOUT 60)
     endif()
+    add_executable(textarea_layout_test tests/textarea_layout_test.cpp)
+    target_link_libraries(textarea_layout_test PRIVATE kumikokit-core)
+    target_compile_definitions(textarea_layout_test PRIVATE
+      KUMIKOKIT_TEST_TEXTAREA_BASE_STYLE=1)
+    add_test(NAME textarea_layout_test
+             COMMAND "$<TARGET_FILE:textarea_layout_test>")
+    set_tests_properties(textarea_layout_test PROPERTIES TIMEOUT 60)
+
+    add_executable(textarea_lines_test tests/textarea_lines_test.cpp)
+    target_link_libraries(textarea_lines_test PRIVATE kumikokit-core)
+    add_test(NAME textarea_lines_test
+             COMMAND "$<TARGET_FILE:textarea_lines_test>")
+    set_tests_properties(textarea_lines_test PROPERTIES TIMEOUT 60)
+
+    add_executable(textarea_notify_test tests/textarea_notify_test.cpp)
+    target_link_libraries(textarea_notify_test PRIVATE kumikokit-core)
+    target_compile_definitions(textarea_notify_test PRIVATE
+      KUMIKOKIT_TEST_TEXTAREA_NOTIFY=1)
+    add_test(NAME textarea_notify_test
+             COMMAND "$<TARGET_FILE:textarea_notify_test>")
+    set_tests_properties(textarea_notify_test PROPERTIES TIMEOUT 60)
+
+    add_executable(open_url_test tests/open_url_test.cpp)
+    target_include_directories(open_url_test PRIVATE src)
+    target_link_libraries(open_url_test PRIVATE kumikokit-core)
+    if(UNIX AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+      target_compile_definitions(open_url_test PRIVATE
+        KUMIKOKIT_TEST_OPEN_URL_UNIX=1)
+    endif()
+    add_test(NAME open_url_test
+             COMMAND "$<TARGET_FILE:open_url_test>")
+    set_tests_properties(open_url_test PROPERTIES TIMEOUT 120)
   endif()
   if(KUMIKOKIT_HAVE_BACKEND)
     add_executable(window_lifetime_test tests/window_lifetime_test.cpp)
@@ -324,10 +459,57 @@ if(KUMIKOKIT_BUILD_TESTS)
     if(APPLE)
       set_source_files_properties(tests/window_lifetime_test.cpp PROPERTIES
         LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    elseif(KUMIKOKIT_PLATFORM_NAME STREQUAL "xcb")
+      target_compile_definitions(window_lifetime_test PRIVATE
+        KUMIKOKIT_TEST_XCB=1)
+      target_link_libraries(window_lifetime_test PRIVATE PkgConfig::XCB)
     endif()
-    add_test(NAME window_lifetime_test COMMAND window_lifetime_test)
+    add_test(NAME window_lifetime_test
+             COMMAND "$<TARGET_FILE:window_lifetime_test>")
     set_tests_properties(window_lifetime_test PROPERTIES
-      SKIP_RETURN_CODE 77 TIMEOUT 60)
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+
+    add_executable(window_title_test tests/window_title_test.cpp)
+    target_link_libraries(window_title_test PRIVATE kumikokit-core)
+    if(APPLE)
+      set_source_files_properties(tests/window_title_test.cpp PROPERTIES
+        LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    elseif(KUMIKOKIT_PLATFORM_NAME STREQUAL "xcb")
+      target_compile_definitions(window_title_test PRIVATE
+        KUMIKOKIT_TEST_XCB=1)
+      target_link_libraries(window_title_test PRIVATE PkgConfig::XCB)
+    elseif(KUMIKOKIT_PLATFORM_NAME STREQUAL "wayland")
+      pkg_check_modules(WAYLAND_TITLE_SERVER QUIET IMPORTED_TARGET
+        wayland-server)
+      if(WAYLAND_TITLE_SERVER_FOUND)
+        target_compile_definitions(window_title_test PRIVATE
+          KUMIKOKIT_TEST_WAYLAND=1)
+        target_sources(window_title_test PRIVATE
+          tests/wayland_test_server.cpp)
+        set(_title_wl_gen "${CMAKE_CURRENT_BINARY_DIR}/title-wayland-gen")
+        file(MAKE_DIRECTORY "${_title_wl_gen}")
+        foreach(_proto stable/xdg-shell/xdg-shell.xml
+                       unstable/text-input/text-input-unstable-v3.xml)
+          get_filename_component(_name "${_proto}" NAME_WE)
+          set(_header "${_title_wl_gen}/${_name}-server.h")
+          add_custom_command(
+            OUTPUT "${_header}"
+            COMMAND "${WAYLAND_SCANNER}" server-header
+                    "${WAYLAND_PROTOCOLS_DIR}/${_proto}" "${_header}"
+            DEPENDS "${WAYLAND_PROTOCOLS_DIR}/${_proto}"
+            VERBATIM)
+          target_sources(window_title_test PRIVATE "${_header}")
+        endforeach()
+        target_include_directories(window_title_test PRIVATE
+          "${_title_wl_gen}")
+        target_link_libraries(window_title_test PRIVATE
+          PkgConfig::WAYLAND_TITLE_SERVER)
+      endif()
+    endif()
+    add_test(NAME window_title_test
+             COMMAND "$<TARGET_FILE:window_title_test>")
+    set_tests_properties(window_title_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
   endif()
 
   # Needs a way to send input: window messages, AppKit calls or, on Wayland,
@@ -368,66 +550,121 @@ if(KUMIKOKIT_BUILD_TESTS)
       target_link_libraries(input_lifetime_test PRIVATE
         PkgConfig::WAYLAND_SERVER)
     endif()
-    add_test(NAME input_lifetime_test COMMAND input_lifetime_test)
+    add_test(NAME input_lifetime_test
+             COMMAND "$<TARGET_FILE:input_lifetime_test>")
     set_tests_properties(input_lifetime_test PROPERTIES
-      SKIP_RETURN_CODE 77 TIMEOUT 60)
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
   endif()
   if(WIN32)
     add_executable(smoke_d2d tests/smoke_d2d.cpp)
     target_include_directories(smoke_d2d PRIVATE src)
     target_link_libraries(smoke_d2d PRIVATE kumikokit-core)
+    add_test(NAME smoke_d2d
+             COMMAND "$<TARGET_FILE:smoke_d2d>"
+               "${CMAKE_CURRENT_BINARY_DIR}/smoke_d2d.png")
     add_executable(win32_a11y_test tests/win32_a11y_test.cpp)
     target_link_libraries(win32_a11y_test PRIVATE kumikokit-core
       uiautomationcore ole32 oleaut32)
-    add_test(NAME win32_a11y_test COMMAND win32_a11y_test)
+    add_test(NAME win32_a11y_test COMMAND "$<TARGET_FILE:win32_a11y_test>")
     set_tests_properties(win32_a11y_test PROPERTIES
-      SKIP_RETURN_CODE 77 TIMEOUT 60)
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    add_executable(native_metrics_test tests/native_metrics_test.cpp)
+    target_link_libraries(native_metrics_test PRIVATE kumikokit-core)
+    add_test(NAME native_metrics_test
+             COMMAND "$<TARGET_FILE:native_metrics_test>")
+    set_tests_properties(native_metrics_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
   endif()
   if(APPLE)
     add_executable(smoke_cg tests/smoke_cg.cpp)
     target_include_directories(smoke_cg PRIVATE src)
     target_link_libraries(smoke_cg PRIVATE kumikokit-core)
     add_test(NAME smoke_cg
-             COMMAND smoke_cg ${CMAKE_CURRENT_BINARY_DIR}/smoke_cg.png)
+             COMMAND "$<TARGET_FILE:smoke_cg>"
+               "${CMAKE_CURRENT_BINARY_DIR}/smoke_cg.png")
     add_executable(macos_a11y_test tests/macos_a11y_test.mm)
     set_source_files_properties(tests/macos_a11y_test.mm PROPERTIES
       LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
     target_link_libraries(macos_a11y_test PRIVATE kumikokit-core)
-    add_test(NAME macos_a11y_test COMMAND macos_a11y_test)
+    add_test(NAME macos_a11y_test
+             COMMAND "$<TARGET_FILE:macos_a11y_test>")
     set_tests_properties(macos_a11y_test PROPERTIES
-      SKIP_RETURN_CODE 77 TIMEOUT 60)
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    add_executable(macos_key_test tests/macos_key_test.mm)
+    set_source_files_properties(tests/macos_key_test.mm PROPERTIES
+      LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    target_link_libraries(macos_key_test PRIVATE kumikokit-core)
+    add_test(NAME macos_key_test COMMAND "$<TARGET_FILE:macos_key_test>")
+    set_tests_properties(macos_key_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    add_executable(macos_quit_test tests/macos_quit_test.mm)
+    set_source_files_properties(tests/macos_quit_test.mm PROPERTIES
+      LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    target_link_libraries(macos_quit_test PRIVATE kumikokit-core)
+    add_test(NAME macos_quit_test COMMAND "$<TARGET_FILE:macos_quit_test>")
+    set_tests_properties(macos_quit_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    add_executable(native_metrics_test tests/native_metrics_test.cpp)
+    set_source_files_properties(tests/native_metrics_test.cpp PROPERTIES
+      LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    target_link_libraries(native_metrics_test PRIVATE kumikokit-core)
+    add_test(NAME native_metrics_test
+             COMMAND "$<TARGET_FILE:native_metrics_test>")
+    set_tests_properties(native_metrics_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
   endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
     add_executable(smoke_haiku tests/smoke_haiku.cpp)
     target_include_directories(smoke_haiku PRIVATE src)
     target_link_libraries(smoke_haiku PRIVATE kumikokit-core)
     add_test(NAME smoke_haiku
-             COMMAND smoke_haiku ${CMAKE_CURRENT_BINARY_DIR}/smoke_haiku.png)
+             COMMAND "$<TARGET_FILE:smoke_haiku>"
+               "${CMAKE_CURRENT_BINARY_DIR}/smoke_haiku.png")
     add_executable(haiku_threads_test tests/haiku_threads_test.cpp)
     target_link_libraries(haiku_threads_test PRIVATE kumikokit-core)
-    add_test(NAME haiku_threads_test COMMAND haiku_threads_test)
+    add_test(NAME haiku_threads_test
+             COMMAND "$<TARGET_FILE:haiku_threads_test>")
+    set_tests_properties(haiku_threads_test PROPERTIES
+      RESOURCE_LOCK window_display)
+    add_executable(native_metrics_test tests/native_metrics_test.cpp)
+    target_link_libraries(native_metrics_test PRIVATE kumikokit-core)
+    add_test(NAME native_metrics_test
+             COMMAND "$<TARGET_FILE:native_metrics_test>")
+    set_tests_properties(native_metrics_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
   endif()
-  if(NOT WIN32)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
-      set(KUMIKOKIT_TEST_FONT
-          "/boot/system/data/fonts/ttfonts/NotoSans-Regular.ttf")
-    else()
-      # Distros install DejaVu under different roots; fall back to the
-      # FreeBSD path so a missing font is reported by the test itself.
-      find_file(KUMIKOKIT_TEST_FONT DejaVuSans.ttf
-        PATHS /usr/local/share/fonts/dejavu
-              /usr/share/fonts/truetype/dejavu
-              /usr/share/fonts/dejavu
-        NO_DEFAULT_PATH)
-      if(NOT KUMIKOKIT_TEST_FONT)
-        set(KUMIKOKIT_TEST_FONT
-            "/usr/local/share/fonts/dejavu/DejaVuSans.ttf")
-      endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    set(KUMIKOKIT_TEST_FONT
+        "/boot/system/data/fonts/ttfonts/NotoSans-Regular.ttf")
+  elseif(WIN32)
+    if(NOT DEFINED ENV{WINDIR} OR "$ENV{WINDIR}" STREQUAL "")
+      message(FATAL_ERROR
+        "smoke_raster needs Segoe UI from the Windows Fonts folder, but WINDIR is not set")
     endif()
-    add_test(NAME smoke_raster
-             COMMAND smoke_raster
-               ${KUMIKOKIT_TEST_FONT}
-               ${CMAKE_CURRENT_BINARY_DIR}/smoke_raster.png)
-    add_test(NAME widgets_test COMMAND widgets_test)
+    file(TO_CMAKE_PATH "$ENV{WINDIR}" _kumikokit_windir)
+    string(REGEX REPLACE "/+$" "" _kumikokit_windir "${_kumikokit_windir}")
+    set(KUMIKOKIT_TEST_FONT "${_kumikokit_windir}/Fonts/segoeui.ttf")
+    if(NOT EXISTS "${KUMIKOKIT_TEST_FONT}")
+      message(FATAL_ERROR
+        "smoke_raster needs Segoe UI at ${KUMIKOKIT_TEST_FONT}, but the font is missing; check WINDIR")
+    endif()
+  else()
+    # Distros install DejaVu under different roots; fall back to the
+    # FreeBSD path so a missing font is reported by the test itself.
+    find_file(KUMIKOKIT_TEST_FONT DejaVuSans.ttf
+      PATHS /usr/local/share/fonts/dejavu
+            /usr/share/fonts/truetype/dejavu
+            /usr/share/fonts/dejavu
+      NO_DEFAULT_PATH)
+    if(NOT KUMIKOKIT_TEST_FONT)
+      set(KUMIKOKIT_TEST_FONT
+          "/usr/local/share/fonts/dejavu/DejaVuSans.ttf")
+    endif()
   endif()
+  add_test(NAME smoke_raster
+           COMMAND "$<TARGET_FILE:smoke_raster>"
+             "${KUMIKOKIT_TEST_FONT}"
+             "${CMAKE_CURRENT_BINARY_DIR}/smoke_raster.png")
+  add_test(NAME widgets_test COMMAND "$<TARGET_FILE:widgets_test>")
+  set_tests_properties(widgets_test PROPERTIES RESOURCE_LOCK window_display)
 endif()

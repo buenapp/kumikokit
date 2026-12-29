@@ -1,4 +1,5 @@
-// Native open-file dialog on Haiku (BFilePanel with B_REFS_RECEIVED target).
+// Native open and save file dialogs on Haiku (BFilePanel). Open panels send
+// B_REFS_RECEIVED; save panels send B_SAVE_REQUESTED with directory and name.
 
 #include <Application.h>
 #include <Autolock.h>
@@ -8,6 +9,7 @@
 #include <Message.h>
 #include <Messenger.h>
 #include <Path.h>
+#include <String.h>
 #include <Window.h>
 
 #include <memory>
@@ -18,6 +20,7 @@
 
 #include "kumikokit/app.h"
 #include "kumikokit/file_dialog.h"
+#include "../file_dialog_common.h"
 
 namespace kumiko {
 namespace {
@@ -36,25 +39,45 @@ class FileDialogTarget final : public BHandler {
   std::function<void(FileDialogResult)> callback;
   uint64_t current_token = 0;
   bool busy = false;
+  bool current_save = false;
+  std::string current_default_extension;
 
   void MessageReceived(BMessage* message) override {
-    if (message->what != B_REFS_RECEIVED && message->what != B_CANCEL) return;
+    if (message->what != B_REFS_RECEIVED &&
+        message->what != B_SAVE_REQUESTED && message->what != B_CANCEL)
+      return;
 
     uint64_t token = 0;
     if (message->FindUInt64(kTokenField, &token) != B_OK) return;
 
-    FileDialogResult result;
+    std::string chosen;
     if (message->what == B_REFS_RECEIVED) {
       entry_ref ref;
       if (message->FindRef("refs", &ref) == B_OK) {
         BEntry entry(&ref);
         BPath path;
-        if (entry.GetPath(&path) == B_OK && path.Path()) result.path = path.Path();
+        if (entry.GetPath(&path) == B_OK && path.Path())
+          chosen = path.Path();
+      }
+    } else if (message->what == B_SAVE_REQUESTED) {
+      entry_ref dir_ref;
+      BString name;
+      if (message->FindRef("directory", &dir_ref) == B_OK &&
+          message->FindString("name", &name) == B_OK) {
+        BEntry dir_entry(&dir_ref);
+        BPath dir_path;
+        if (dir_entry.GetPath(&dir_path) == B_OK && dir_path.Path()) {
+          chosen = dir_path.Path();
+          if (!chosen.empty() && chosen.back() != '/') chosen += '/';
+          chosen += name.String();
+        }
       }
     }
 
     BFilePanel* p = nullptr;
     std::function<void(FileDialogResult)> cb;
+    bool save = false;
+    std::string default_extension;
     {
       std::lock_guard<std::mutex> lock(g_fd_mutex);
       // Match message to the exact dialog request: a trailing B_CANCEL from
@@ -64,10 +87,28 @@ class FileDialogTarget final : public BHandler {
       busy = false;
       p = current_panel;
       current_panel = nullptr;
+      save = current_save;
+      default_extension = current_default_extension;
+      current_save = false;
+      current_default_extension.clear();
       // Keep wrapper tracked in pending_panels so shutdown can still find and
       // delete it if native window teardown happens before the lambda runs.
       if (p) pending_panels.push_back(p);
       cb = std::move(callback);
+    }
+
+    FileDialogResult result;
+    if (save && !chosen.empty()) {
+      const std::string final_path = file_dialog_detail::apply_default_extension(
+          chosen, default_extension, false);
+      BEntry final_entry(final_path.c_str());
+      const bool exists = final_entry.InitCheck() == B_OK &&
+                          final_entry.Exists();
+      result.path = final_path;
+      result.overwrite_unprompted = file_dialog_detail::overwrite_unprompted(
+          chosen, final_path, true, exists);
+    } else {
+      result.path = chosen;
     }
 
     // `this` (BHandler) is never deleted: Kumiko's DispatchMessage runs
@@ -121,10 +162,11 @@ void post_result_now(std::function<void(FileDialogResult)> cb,
   });
 }
 
-}  // namespace
-
-void show_open_file_dialog(const OpenFileDialogOptions& options,
-                           std::function<void(FileDialogResult)> callback) {
+void show_dialog(bool save, const std::string& title,
+                 const std::string& initial_directory,
+                 const std::string& initial_file,
+                 const std::string& default_extension,
+                 std::function<void(FileDialogResult)> callback) {
   if (!be_app) {
     post_result_now(std::move(callback),
                     {{}, "File dialog requires a running BApplication"});
@@ -142,6 +184,8 @@ void show_open_file_dialog(const OpenFileDialogOptions& options,
       token = ++g_next_token;
       target->busy = true;
       target->current_token = token;
+      target->current_save = save;
+      target->current_default_extension = default_extension;
       target->callback = std::move(callback);
     }
   }
@@ -154,28 +198,32 @@ void show_open_file_dialog(const OpenFileDialogOptions& options,
     BAutolock lock(be_app);
     entry_ref dir_ref;
     const entry_ref* start_ref = nullptr;
-    if (!options.initial_directory.empty()) {
-      BEntry dir_entry(options.initial_directory.c_str(), true);
+    if (!initial_directory.empty()) {
+      BEntry dir_entry(initial_directory.c_str(), true);
       if (dir_entry.GetRef(&dir_ref) == B_OK) start_ref = &dir_ref;
     }
 
-    // TFilePanel copies its fMessage for BOTH B_REFS_RECEIVED and B_CANCEL,
-    // so a custom token field is present on both terminal messages.
-    BMessage custom_msg(B_REFS_RECEIVED);
+    // TFilePanel copies its fMessage for confirmations and B_CANCEL, so a
+    // custom token field is present on both terminal messages.
+    BMessage custom_msg(save ? B_SAVE_REQUESTED : B_REFS_RECEIVED);
     custom_msg.AddUInt64(kTokenField, token);
     BMessenger messenger(target, be_app);
 
-    // Guard solely owns wrapper through title setup and Show(); only after
-    // all throwing calls finish do we transfer ownership to target.
+    // Guard solely owns wrapper through setup and Show(); only after all
+    // throwing calls finish do we transfer ownership to target.
     std::unique_ptr<BFilePanel> guard(new BFilePanel(
-        B_OPEN_PANEL, &messenger, start_ref,
+        save ? B_SAVE_PANEL : B_OPEN_PANEL, &messenger, start_ref,
         /*nodeFlavors=*/0, /*allowMultipleSelection=*/false,
         /*message=*/&custom_msg, /*refFilter=*/nullptr, /*modal=*/false,
         /*hideWhenDone=*/true));
     if (guard->Window()) {
-      guard->Window()->SetTitle(options.title.empty()
-                                    ? "Open File"
-                                    : options.title.c_str());
+      guard->Window()->SetTitle(
+          title.empty() ? (save ? "Save File" : "Open File") : title.c_str());
+    }
+    if (save && !initial_file.empty()) {
+      const std::string hint =
+          file_dialog_detail::clean_suggested_file_name(initial_file, false);
+      if (!hint.empty()) guard->SetSaveText(hint.c_str());
     }
     guard->Show();
     BFilePanel* raw_panel = guard.release();
@@ -189,11 +237,28 @@ void show_open_file_dialog(const OpenFileDialogOptions& options,
       std::lock_guard<std::mutex> lock(g_fd_mutex);
       target->current_panel = nullptr;
       target->busy = false;
+      target->current_save = false;
+      target->current_default_extension.clear();
       cb = std::move(target->callback);
     }
     // Local unique_ptr guard already deleted any constructed wrapper on unwind.
     if (cb) post_result_now(std::move(cb), {{}, "Could not create Haiku file panel"});
   }
+}
+
+}  // namespace
+
+void show_open_file_dialog(const OpenFileDialogOptions& options,
+                           std::function<void(FileDialogResult)> callback) {
+  show_dialog(false, options.title, options.initial_directory,
+              options.initial_file, std::string(), std::move(callback));
+}
+
+void show_save_file_dialog(const SaveFileDialogOptions& options,
+                           std::function<void(FileDialogResult)> callback) {
+  show_dialog(true, options.title, options.initial_directory,
+              options.initial_file, options.default_extension,
+              std::move(callback));
 }
 
 namespace detail {
@@ -216,6 +281,8 @@ void shutdown_open_file_dialog() {
     for (BFilePanel* p : target->pending_panels) panels.push_back(p);
     target->pending_panels.clear();
     target->busy = false;
+    target->current_save = false;
+    target->current_default_extension.clear();
     target->callback = nullptr;
   }
   for (BFilePanel* p : panels) {

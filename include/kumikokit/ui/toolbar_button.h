@@ -68,6 +68,21 @@ class ToolbarButton : public View {
   bool enabled() const { return enabled_; }
   void set_on_click(std::function<void()> cb) { on_click_ = std::move(cb); }
 
+  // Natural size in logical units (the coordinate space of set_bounds()) at
+  // which the current icon and label fit with normal edge padding on every
+  // side. Width and height include the icon box when there is an icon, the
+  // icon/label gap, and the label's measured extent for the current label
+  // placement (beside or below the icon), plus padding. With neither icon
+  // nor label only the padding remains. Text is measured through
+  // measure_ui_text() and ui_line_height() with the same platform faces and
+  // rounding used for painting, so the result is stable before and after
+  // paint. Exception: on Haiku the native BFont metrics start with the
+  // BApplication object that Window::create makes, so a size asked before
+  // the first window uses the Blend2D fallback and can change when the
+  // first window is created. The result follows label, icon and placement
+  // changes; it excludes any outer spacing or minimum size.
+  Size preferred_size() const;
+
   // Performs the activation action; a checkable button flips first.
   void click();
 

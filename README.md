@@ -20,7 +20,8 @@ accessibility seams sit in per-platform backends.
   checkable and emphasized states), TextField (editing, selection, clipboard,
   password masking, IME), CheckBox, RadioButton, Switch, ComboBox, Tabs,
   document TabStrip (closable and addable tabs with overflow scrolling),
-  ProgressBar, Slider, GroupBox, Tooltip, Label, TextView, CodeView,
+  ProgressBar, Slider, GroupBox, Tooltip, Label, TextView (including
+  plain-click byte-offset callback), CodeView,
   ImageView, ScrollView, virtualized ListView, SplitView and styleable
   tree-row helpers (connectors, expanders, icons, labels and pluggable icon
   providers).
@@ -36,7 +37,10 @@ accessibility seams sit in per-platform backends.
   notifications and DPI/screen-scale handling. `show_open_file_dialog`
   presents the native file chooser (`GetOpenFileNameW`, `NSOpenPanel`,
   Haiku `BFilePanel`, or zenity/kdialog on Unix) with an async UI-thread
-  result callback (`kumikokit/file_dialog.h`). Native folder icons are
+  result callback (`kumikokit/file_dialog.h`). `open_url` validates and
+  percent-encodes http, https and mailto links once, opens them without a shell
+  through the platform browser API, and reports the result asynchronously on
+  the UI thread (`kumikokit/url.h`). Native folder icons are
   available through `NativeTreeIconProvider` (Win32 shell image, macOS
   NSWorkspace, freedesktop themes on Unix, Haiku Tracker icon) with vector
   fallback.
@@ -70,8 +74,9 @@ ctest --test-dir build --output-on-failure
 * **FreeBSD / Linux**: requires `pkg-config`, `xcb`, `libxkbcommon` and
   `xkbcommon-x11` (plus `wayland-client`, `xkbcommon` and
   `wayland-protocols` when configuring with `-DKUMIKOKIT_WAYLAND=ON`).
-  Optional `xcb-cursor` enables themed resize cursors on X11. A DejaVu Sans
-  font is used by the default UI text path.
+  Optional `xcb-cursor` enables themed resize cursors on X11; optional
+  `xcb-xkb` enables detectable auto-repeat for held keys. A DejaVu Sans font is
+  used by the default UI text path.
 * **macOS**: requires the Xcode command line tools (Cocoa and CoreGraphics are
   system frameworks).
 * **Haiku**: requires `cmake` and `ninja` from `pkgman`; the default UI font is
@@ -94,7 +99,9 @@ ctest --test-dir build --output-on-failure
 
 `cmake --install build --prefix <prefix>` installs `kumikokit-core`, public
 headers and the `KumikoKit` CMake package config. Consumers can then use
-`find_package(KumikoKit)` and link `KumikoKit::kumikokit-core`.
+`find_package(KumikoKit)` and link `KumikoKit::kumikokit-core`. The installed
+config looks up the pkg-config modules the build linked, including optional
+`xcb-cursor` and `xcb-xkb` when they were used.
 
 ## License
 

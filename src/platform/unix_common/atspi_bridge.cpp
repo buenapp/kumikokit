@@ -29,6 +29,7 @@
 
 #include "kumikokit/app.h"
 #include "kumikokit/window.h"
+#include "platform/window_title.h"
 
 namespace kumiko::platform::atspi {
 namespace {
@@ -71,6 +72,7 @@ constexpr uint32_t kRoleTree = 65;
 constexpr uint32_t kRoleWindow = 69;
 constexpr uint32_t kRoleApplication = 75;
 constexpr uint32_t kRoleEntry = 79;
+constexpr uint32_t kRolePasswordText = 40;
 constexpr uint32_t kRoleTreeItem = 91;
 constexpr uint32_t kRoleCheckBox = 7;
 constexpr uint32_t kRoleComboBox = 11;
@@ -113,6 +115,7 @@ struct Entry {
   int origin_y = 0;
   bool is_root = false;
   bool is_window = false;
+  bool active = false;
 };
 
 struct Snapshot {
@@ -151,6 +154,7 @@ a11y::Node copy_node_fields(const a11y::Node& n) {
   out.expanded = n.expanded;
   out.editable = n.editable;
   out.read_only = n.read_only;
+  out.password = n.password;
   out.modal = n.modal;
   out.default_action = n.default_action;
   out.actions = n.actions;
@@ -168,14 +172,15 @@ a11y::Node copy_node_fields(const a11y::Node& n) {
   return out;
 }
 
-uint32_t role_to_atspi(a11y::Role role) {
-  switch (role) {
+uint32_t role_to_atspi(const a11y::Node& node) {
+  switch (node.role) {
     case a11y::Role::Group: return kRolePanel;
     case a11y::Role::Button: return kRoleButton;
     case a11y::Role::CheckBox: return kRoleCheckBox;
     case a11y::Role::RadioButton: return kRoleRadioButton;
     case a11y::Role::Switch: return kRoleSwitch;
-    case a11y::Role::TextField: return kRoleEntry;
+    case a11y::Role::TextField:
+      return node.password ? kRolePasswordText : kRoleEntry;
     case a11y::Role::StaticText: return kRoleLabel;
     case a11y::Role::List: return kRoleList;
     case a11y::Role::ListItem: return kRoleListItem;
@@ -206,6 +211,7 @@ const char* role_name(uint32_t role) {
     case kRoleRadioButton: return "radio button";
     case kRoleSwitch: return "switch";
     case kRoleEntry: return "entry";
+    case kRolePasswordText: return "password text";
     case kRoleLabel: return "label";
     case kRoleList: return "list";
     case kRoleListItem: return "list item";
@@ -330,42 +336,10 @@ std::string cp_slice(const std::string& s, const std::vector<size_t>& bounds,
   return s.substr(a, b - a);
 }
 
-// Length of the valid UTF-8 sequence at `i`, or 0 when there is none
-// (stray bytes, truncation, overlong forms, surrogates, past U+10FFFF).
-size_t utf8_sequence_length(const std::string& s, size_t i) {
-  const auto byte = [&](size_t k) {
-    return k < s.size() ? static_cast<unsigned char>(s[k]) : 0u;
-  };
-  const unsigned lead = byte(i);
-  if (lead < 0x80) return 1;
-  const size_t len = lead >= 0xC2 && lead <= 0xDF   ? 2
-                     : lead >= 0xE0 && lead <= 0xEF ? 3
-                     : lead >= 0xF0 && lead <= 0xF4 ? 4
-                                                    : 0;
-  for (size_t k = 1; k < len; ++k)
-    if ((byte(i + k) & 0xC0) != 0x80) return 0;
-  const unsigned second = byte(i + 1);
-  if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) ||
-      (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F))
-    return 0;
-  return len;
-}
-
 // libdbus aborts the process when given invalid UTF-8, and view text can
 // come from anywhere, so invalid bytes are sent as U+FFFD.
 void append_string(DBusMessageIter* it, const std::string& s) {
-  std::string clean;
-  clean.reserve(s.size());
-  for (size_t i = 0; i < s.size();) {
-    const size_t len = utf8_sequence_length(s, i);
-    if (len) {
-      clean.append(s, i, len);
-      i += len;
-    } else {
-      clean += "\xEF\xBF\xBD";
-      ++i;
-    }
-  }
+  const std::string clean = sanitize_utf8(s);
   const char* p = clean.c_str();
   dbus_message_iter_append_basic(it, DBUS_TYPE_STRING, &p);
 }
@@ -423,6 +397,52 @@ void append_empty_dict(DBusMessageIter* it) {
   dbus_message_iter_close_container(it, &dict);
 }
 
+DBusMessage* state_changed_signal(const std::string& path, const char* state,
+                                  bool value) {
+  DBusMessage* msg =
+      dbus_message_new_signal(path.c_str(), "org.a11y.atspi.Event.Object",
+                              "StateChanged");
+  if (!msg) return nullptr;
+  DBusMessageIter it;
+  dbus_message_iter_init_append(msg, &it);
+  append_string(&it, state);
+  append_int32(&it, value ? 1 : 0);
+  append_int32(&it, 0);
+  DBusMessageIter var;
+  dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "i", &var);
+  append_int32(&var, 0);
+  dbus_message_iter_close_container(&it, &var);
+  append_empty_dict(&it);
+  return msg;
+}
+
+DBusMessage* window_event_signal(const std::string& path, const char* member) {
+  DBusMessage* msg =
+      dbus_message_new_signal(path.c_str(), "org.a11y.atspi.Event.Window",
+                              member);
+  if (!msg) return nullptr;
+  DBusMessageIter it;
+  dbus_message_iter_init_append(msg, &it);
+  append_string(&it, "");
+  append_int32(&it, 0);
+  append_int32(&it, 0);
+  DBusMessageIter var;
+  dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "s", &var);
+  append_string(&var, "0");
+  dbus_message_iter_close_container(&it, &var);
+  append_empty_dict(&it);
+  return msg;
+}
+
+void send_messages(DBusConnection* conn,
+                   std::vector<DBusMessage*>& messages) {
+  for (DBusMessage* msg : messages) {
+    if (conn) dbus_connection_send(conn, msg, nullptr);
+    dbus_message_unref(msg);
+  }
+  messages.clear();
+}
+
 std::pair<uint32_t, uint32_t> states_for(const Entry& e) {
   uint32_t lo = 0;
   uint32_t hi = 0;
@@ -432,7 +452,7 @@ std::pair<uint32_t, uint32_t> states_for(const Entry& e) {
   };
   set(kStateShowing);
   set(kStateVisible);
-  if (e.is_root) set(kStateActive);
+  if (e.is_window && e.active) set(kStateActive);
   if (e.node.enabled) {
     set(kStateEnabled);
     set(kStateSensitive);
@@ -917,6 +937,13 @@ bool rule_matches(const CollectionRule& rule, const Entry& e) {
   return rule.invert ? !result : result;
 }
 
+struct FocusAnnouncement {
+  bool pending = false;
+  uintptr_t key = 0;
+  uint64_t generation = 0;
+  uint64_t baseline = 0;
+};
+
 class Bridge {
  public:
   friend class AtspiChangeSink;
@@ -926,6 +953,9 @@ class Bridge {
                int origin_x, int origin_y, float scale, a11y::Node tree) {
     if (!failed_.load()) enable_atspi_sink();
     bool start_thread = false;
+    FocusAnnouncement announcement;
+    DBusConnection* send_conn = nullptr;
+    std::vector<DBusMessage*> messages;
     {
       std::lock_guard<std::mutex> lock(mu_);
       WindowState& w = windows_[key];
@@ -937,24 +967,155 @@ class Bridge {
       w.tree = std::move(tree);
       snapshot_ = rebuild_locked();
       if (!baseline_snapshot_) baseline_snapshot_ = snapshot_;
+      if (key == active_window_ && signaled_active_ != key) {
+        if (conn_ && events_loaded_) {
+          append_focus_signals_locked(key, true, conn_, messages);
+          signaled_active_ = key;
+          pending_activation_key_ = 0;
+          announcement = prepare_focus_announcement_locked(key);
+        } else {
+          pending_activation_key_ = key;
+        }
+      }
+      if (conn_ && !messages.empty()) {
+        send_conn = conn_;
+        dbus_connection_ref(send_conn);
+      }
       if (!thread_started_.exchange(true)) start_thread = true;
     }
+    send_messages(send_conn, messages);
+    if (send_conn) dbus_connection_unref(send_conn);
+    if (announcement.pending) schedule_focus_announcement(announcement);
     if (start_thread) {
       dbus_threads_init_default();
       thread_ = std::thread([this] { run_thread(); });
     }
   }
 
-  void remove(uintptr_t key) {
-    bool empty = false;
+  void set_title(uintptr_t key, const std::string& title) {
+    const std::string clean = sanitize_window_title(title);
+    DBusConnection* send_conn = nullptr;
+    DBusMessage* message = nullptr;
     {
       std::lock_guard<std::mutex> lock(mu_);
+      auto it = windows_.find(key);
+      if (it == windows_.end() || it->second.title == clean) return;
+      it->second.title = clean;
+      snapshot_ = rebuild_locked();
+      if (!conn_ || !watches_locked("property-change", "accessible-name"))
+        return;
+      const std::string path = window_path(key);
+      message = dbus_message_new_signal(
+          path.c_str(), "org.a11y.atspi.Event.Object", "PropertyChange");
+      if (!message) return;
+      DBusMessageIter args;
+      dbus_message_iter_init_append(message, &args);
+      append_string(&args, "accessible-name");
+      append_int32(&args, 0);
+      append_int32(&args, 0);
+      DBusMessageIter var;
+      dbus_message_iter_open_container(&args, DBUS_TYPE_VARIANT, "s", &var);
+      append_string(&var, clean);
+      dbus_message_iter_close_container(&args, &var);
+      append_empty_dict(&args);
+      send_conn = conn_;
+      dbus_connection_ref(send_conn);
+    }
+    if (message) {
+      dbus_connection_send(send_conn, message, nullptr);
+      dbus_message_unref(message);
+      dbus_connection_unref(send_conn);
+    }
+  }
+
+  void remove(uintptr_t key) {
+    bool empty = false;
+    DBusConnection* send_conn = nullptr;
+    std::vector<DBusMessage*> messages;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (signaled_active_ == key) {
+        append_focus_signals_locked(key, false, conn_, messages);
+        signaled_active_ = 0;
+      }
+      if (pending_activation_key_ == key) pending_activation_key_ = 0;
+      if (active_window_ == key) {
+        active_window_ = 0;
+        ++active_generation_;
+      }
+      focus_event_counts_.erase(key);
       windows_.erase(key);
       snapshot_ = rebuild_locked();
       baseline_snapshot_ = snapshot_;
       empty = windows_.empty();
+      if (conn_ && !messages.empty()) {
+        send_conn = conn_;
+        dbus_connection_ref(send_conn);
+      }
     }
+    send_messages(send_conn, messages);
+    if (send_conn) dbus_connection_unref(send_conn);
     if (empty) disable_atspi_sink();
+  }
+
+  void set_active(uintptr_t key) {
+    FocusAnnouncement announcement;
+    DBusConnection* send_conn = nullptr;
+    std::vector<DBusMessage*> messages;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (active_window_ == key) return;
+      const uintptr_t old_signaled = signaled_active_;
+      active_window_ = key;
+      ++active_generation_;
+      snapshot_ = rebuild_locked();
+      if (old_signaled != 0 && old_signaled != key &&
+          windows_.count(old_signaled) != 0) {
+        append_focus_signals_locked(old_signaled, false, conn_, messages);
+      }
+      signaled_active_ = 0;
+      pending_activation_key_ = 0;
+      if (key != 0 && windows_.count(key) != 0) {
+        if (conn_ && events_loaded_) {
+          append_focus_signals_locked(key, true, conn_, messages);
+          signaled_active_ = key;
+          announcement = prepare_focus_announcement_locked(key);
+        } else {
+          pending_activation_key_ = key;
+        }
+      }
+      if (conn_ && !messages.empty()) {
+        send_conn = conn_;
+        dbus_connection_ref(send_conn);
+      }
+    }
+    send_messages(send_conn, messages);
+    if (send_conn) dbus_connection_unref(send_conn);
+    if (announcement.pending) schedule_focus_announcement(announcement);
+  }
+
+  void clear_active(uintptr_t key) {
+    if (key == 0) return;
+    DBusConnection* send_conn = nullptr;
+    std::vector<DBusMessage*> messages;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (active_window_ != key) return;
+      active_window_ = 0;
+      ++active_generation_;
+      snapshot_ = rebuild_locked();
+      if (signaled_active_ == key) {
+        append_focus_signals_locked(key, false, conn_, messages);
+        signaled_active_ = 0;
+      }
+      if (pending_activation_key_ == key) pending_activation_key_ = 0;
+      if (conn_ && !messages.empty()) {
+        send_conn = conn_;
+        dbus_connection_ref(send_conn);
+      }
+    }
+    send_messages(send_conn, messages);
+    if (send_conn) dbus_connection_unref(send_conn);
   }
 
   ~Bridge() {
@@ -992,6 +1153,7 @@ class Bridge {
       win.path = window_path(key);
       win.role = kRoleFrame;
       win.is_window = true;
+      win.active = key == active_window_;
       win.window_key = key;
       win.scale = w.scale;
       win.origin_x = w.origin_x;
@@ -1021,7 +1183,7 @@ class Bridge {
     Entry e;
     e.path = node_path(node.id);
     e.node = copy_node_fields(node);
-    e.role = role_to_atspi(node.role);
+    e.role = role_to_atspi(node);
     e.parent = static_cast<int>(parent);
     e.index_in_parent = index;
     e.window_key = window_key;
@@ -1036,21 +1198,24 @@ class Bridge {
                window_key, scale, origin_x, origin_y);
   }
 
-  bool watches_locked(const char* major, const char* detail = nullptr) const {
-    const auto normalize = [](std::string_view value) {
-      std::string out;
-      out.reserve(value.size());
-      for (char ch : value) {
-        if (ch == '-') continue;
-        if (ch >= 'A' && ch <= 'Z')
-          ch = static_cast<char>(ch - 'A' + 'a');
-        out.push_back(ch);
-      }
-      return out;
-    };
-    const std::string wanted_major = normalize(major);
+  static std::string normalize_event_part(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (char ch : value) {
+      if (ch == '-') continue;
+      if (ch >= 'A' && ch <= 'Z')
+        ch = static_cast<char>(ch - 'A' + 'a');
+      out.push_back(ch);
+    }
+    return out;
+  }
+
+  bool event_registered_locked(const char* category, const char* major,
+                               const char* detail = nullptr) const {
+    const std::string wanted_category = normalize_event_part(category);
+    const std::string wanted_major = normalize_event_part(major);
     const std::string wanted_detail =
-        detail ? normalize(detail) : std::string();
+        detail ? normalize_event_part(detail) : std::string();
     for (const auto& [bus, events] : registered_events_) {
       (void)bus;
       for (const std::string& raw : events) {
@@ -1066,8 +1231,13 @@ class Bridge {
           parts.push_back(view.substr(start, colon - start));
           start = colon + 1;
         }
-        if (parts.size() < 2 || normalize(parts[0]) != "object" ||
-            normalize(parts[1]) != wanted_major)
+        if (parts.size() == 1) {
+          if (normalize_event_part(parts[0]) == wanted_category) return true;
+          continue;
+        }
+        if (parts.size() < 2 ||
+            normalize_event_part(parts[0]) != wanted_category ||
+            normalize_event_part(parts[1]) != wanted_major)
           continue;
         if (!detail) return true;
         const std::string_view minor =
@@ -1075,9 +1245,9 @@ class Bridge {
         const std::string_view extra =
             parts.size() > 3 ? parts[3] : std::string_view{};
         const bool minor_matches =
-            minor.empty() || normalize(minor) == wanted_detail;
+            minor.empty() || normalize_event_part(minor) == wanted_detail;
         const bool extra_matches =
-            extra.empty() || normalize(extra) == wanted_detail;
+            extra.empty() || normalize_event_part(extra) == wanted_detail;
         const bool have_specific_minor = !minor.empty() || !extra.empty();
         if (minor_matches && extra_matches && have_specific_minor)
           return true;
@@ -1085,6 +1255,116 @@ class Bridge {
       }
     }
     return false;
+  }
+
+  bool watches_locked(const char* major, const char* detail = nullptr) const {
+    return event_registered_locked("object", major, detail);
+  }
+
+  void append_focus_signals_locked(
+      uintptr_t key, bool active, DBusConnection* conn,
+      std::vector<DBusMessage*>& messages) const {
+    if (!conn || key == 0) return;
+    const std::string path = window_path(key);
+    if (event_registered_locked("object", "state-changed", "active")) {
+      if (DBusMessage* msg = state_changed_signal(path, "active", active))
+        messages.push_back(msg);
+    }
+    const char* member = active ? "Activate" : "Deactivate";
+    if (event_registered_locked("window", active ? "activate" : "deactivate")) {
+      if (DBusMessage* msg = window_event_signal(path, member))
+        messages.push_back(msg);
+    }
+  }
+
+  uint64_t focus_event_count_locked(uintptr_t key) const {
+    const auto it = focus_event_counts_.find(key);
+    return it == focus_event_counts_.end() ? 0 : it->second;
+  }
+
+  FocusAnnouncement prepare_focus_announcement_locked(uintptr_t key) {
+    FocusAnnouncement announcement;
+    if (key == 0 ||
+        !event_registered_locked("object", "state-changed", "focused"))
+      return announcement;
+    announcement.pending = true;
+    announcement.key = key;
+    announcement.generation = active_generation_;
+    announcement.baseline = focus_event_count_locked(key);
+    return announcement;
+  }
+
+  void schedule_focus_announcement(const FocusAnnouncement& announcement) {
+    if (!announcement.pending) return;
+    post_to_ui([this, announcement] { announce_focus(announcement); });
+  }
+
+  bool request_pending_focus_flush_locked() {
+    if (!events_loaded_ || pending_activation_key_ == 0 ||
+        pending_flush_scheduled_)
+      return false;
+    pending_flush_scheduled_ = true;
+    return true;
+  }
+
+  void flush_pending_focus() {
+    FocusAnnouncement announcement;
+    DBusConnection* send_conn = nullptr;
+    std::vector<DBusMessage*> messages;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      pending_flush_scheduled_ = false;
+      const uintptr_t key = pending_activation_key_;
+      if (key == 0 || active_window_ != key || windows_.count(key) == 0 ||
+          signaled_active_ == key || !events_loaded_ || !conn_)
+        return;
+      append_focus_signals_locked(key, true, conn_, messages);
+      signaled_active_ = key;
+      pending_activation_key_ = 0;
+      announcement = prepare_focus_announcement_locked(key);
+      if (!messages.empty()) {
+        send_conn = conn_;
+        dbus_connection_ref(send_conn);
+      }
+    }
+    send_messages(send_conn, messages);
+    if (send_conn) dbus_connection_unref(send_conn);
+    if (announcement.pending) schedule_focus_announcement(announcement);
+  }
+
+  void announce_focus(const FocusAnnouncement& announcement) {
+    a11y::flush_changes();
+    DBusConnection* send_conn = nullptr;
+    DBusMessage* message = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (active_window_ != announcement.key ||
+          active_generation_ != announcement.generation ||
+          windows_.count(announcement.key) == 0)
+        return;
+      if (!event_registered_locked("object", "state-changed", "focused"))
+        return;
+      if (focus_event_count_locked(announcement.key) !=
+          announcement.baseline)
+        return;
+      if (!conn_ || !snapshot_) return;
+      const Entry* focused = nullptr;
+      for (const Entry& entry : snapshot_->entries) {
+        if (entry.window_key == announcement.key && !entry.is_window &&
+            !entry.is_root && entry.node.focused) {
+          focused = &entry;
+          break;
+        }
+      }
+      if (!focused) return;
+      message = state_changed_signal(focused->path, "focused", true);
+      if (!message) return;
+      send_conn = conn_;
+      dbus_connection_ref(send_conn);
+    }
+    dbus_connection_send(send_conn, message, nullptr);
+    dbus_message_unref(message);
+    dbus_connection_unref(send_conn);
   }
 
   void emit_changes(const std::vector<a11y::ChangeEvent>& events) {
@@ -1167,27 +1447,46 @@ class Bridge {
         using a11y::Change;
         const Change changes = event.changes;
 
-        if (node && (a11y::has_change(changes, Change::Name) ||
-                     a11y::has_change(changes, Change::Description))) {
-          const bool name = a11y::has_change(changes, Change::Name);
-          const char* prop =
-              name ? "accessible-name" : "accessible-description";
-          if (watches_locked("property-change", prop)) {
-            DBusMessage* msg = signal(path, "PropertyChange");
-            if (msg) {
+        const auto emit_property_change =
+            [&](const char* property, const std::string& value) {
+              if (!watches_locked("property-change", property)) return;
+              DBusMessage* msg = signal(path, "PropertyChange");
+              if (!msg) return;
               DBusMessageIter it;
               dbus_message_iter_init_append(msg, &it);
-              append_string(&it, prop);
+              append_string(&it, property);
               append_int32(&it, 0);
               append_int32(&it, 0);
               DBusMessageIter var;
               dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "s",
                                                &var);
-              append_string(&var, name ? node->name : node->description);
+              append_string(&var, value);
               dbus_message_iter_close_container(&it, &var);
               append_empty_dict(&it);
               messages.push_back(msg);
-            }
+            };
+        if (node && a11y::has_change(changes, Change::Name))
+          emit_property_change("accessible-name", node->name);
+        if (node && a11y::has_change(changes, Change::Description))
+          emit_property_change("accessible-description", node->description);
+        if (node && old_entry && new_entry &&
+            a11y::has_change(changes, Change::Password) &&
+            old_entry->role != new_entry->role &&
+            watches_locked("property-change", "accessible-role")) {
+          DBusMessage* msg = signal(path, "PropertyChange");
+          if (msg) {
+            DBusMessageIter it;
+            dbus_message_iter_init_append(msg, &it);
+            append_string(&it, "accessible-role");
+            append_int32(&it, 0);
+            append_int32(&it, 0);
+            DBusMessageIter var;
+            dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "u",
+                                             &var);
+            append_uint32(&var, new_entry->role);
+            dbus_message_iter_close_container(&it, &var);
+            append_empty_dict(&it);
+            messages.push_back(msg);
           }
         }
         if (node && a11y::has_change(changes, Change::Value) &&
@@ -1275,8 +1574,10 @@ class Bridge {
             if (old_mid > 0) {
               const size_t a = ob[prefix];
               const size_t b = ob[prefix + old_mid];
-              emit_text_changed("delete", prefix, old_mid,
-                                old_text.substr(a, b - a));
+              emit_text_changed(
+                  "delete", prefix, old_mid,
+                  node->password ? std::string()
+                                 : old_text.substr(a, b - a));
             }
             if (new_mid > 0) {
               const size_t a = nb[prefix];
@@ -1338,24 +1639,19 @@ class Bridge {
           }
         }
 
-        const auto state_changed = [&](const char* state, bool value) {
-          if (!watches_locked("state-changed", state)) return;
-          DBusMessage* msg = signal(path, "StateChanged");
-          if (!msg) return;
-          DBusMessageIter it;
-          dbus_message_iter_init_append(msg, &it);
-          append_string(&it, state);
-          append_int32(&it, value ? 1 : 0);
-          append_int32(&it, 0);
-          DBusMessageIter var;
-          dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "i", &var);
-          append_int32(&var, 0);
-          dbus_message_iter_close_container(&it, &var);
-          append_empty_dict(&it);
+        const auto state_changed = [&](const char* state, bool value) -> bool {
+          if (!watches_locked("state-changed", state)) return false;
+          DBusMessage* msg = state_changed_signal(path, state, value);
+          if (!msg) return false;
           messages.push_back(msg);
+          return true;
         };
-        if (node && a11y::has_change(changes, Change::Focused))
-          state_changed("focused", node->focused);
+        if (node && a11y::has_change(changes, Change::Focused) &&
+            new_entry && new_entry->window_key != 0 &&
+            new_entry->window_key == active_window_) {
+          if (state_changed("focused", node->focused))
+            ++focus_event_counts_[new_entry->window_key];
+        }
         if (node && a11y::has_change(changes, Change::Enabled))
           state_changed("enabled", node->enabled);
         if (node && a11y::has_change(changes, Change::Checked)) {
@@ -1458,24 +1754,30 @@ class Bridge {
       return;
     DBusMessageIter arr;
     dbus_message_iter_recurse(&it, &arr);
-    std::lock_guard<std::mutex> lock(mu_);
-    while (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_STRUCT) {
-      DBusMessageIter entry;
-      dbus_message_iter_recurse(&arr, &entry);
-      const int type = dbus_message_iter_get_arg_type(&entry);
-      if (type == DBUS_TYPE_STRING) {
-        const char* bus = nullptr;
-        dbus_message_iter_get_basic(&entry, &bus);
-        if (dbus_message_iter_next(&entry) &&
-            dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
-          const char* event = nullptr;
-          dbus_message_iter_get_basic(&entry, &event);
-          if (event && *event)
-            registered_events_[bus ? bus : ""].insert(event);
+    bool post_flush = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      while (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_STRUCT) {
+        DBusMessageIter entry;
+        dbus_message_iter_recurse(&arr, &entry);
+        const int type = dbus_message_iter_get_arg_type(&entry);
+        if (type == DBUS_TYPE_STRING) {
+          const char* bus = nullptr;
+          dbus_message_iter_get_basic(&entry, &bus);
+          if (dbus_message_iter_next(&entry) &&
+              dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
+            const char* event = nullptr;
+            dbus_message_iter_get_basic(&entry, &event);
+            if (event && *event)
+              registered_events_[bus ? bus : ""].insert(event);
+          }
         }
+        if (!dbus_message_iter_next(&arr)) break;
       }
-      if (!dbus_message_iter_next(&arr)) break;
+      events_loaded_ = true;
+      post_flush = request_pending_focus_flush_locked();
     }
+    if (post_flush) post_to_ui([this] { flush_pending_focus(); });
   }
 
   static void on_registered_reply(DBusPendingCall* pending, void* data) {
@@ -1519,24 +1821,31 @@ class Bridge {
     if (!read_two_strings(msg, &bus, &event))
       return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
     Bridge* self = static_cast<Bridge*>(data);
+    bool post_flush = false;
     if (std::strcmp(member, "EventListenerRegistered") == 0) {
-      if (!event.empty()) {
+      {
         std::lock_guard<std::mutex> lock(self->mu_);
-        self->registered_events_[bus].insert(event);
+        if (!event.empty()) self->registered_events_[bus].insert(event);
+        post_flush = self->request_pending_focus_flush_locked();
       }
+      if (post_flush) post_to_ui([self] { self->flush_pending_focus(); });
       return DBUS_HANDLER_RESULT_HANDLED;
     }
     if (std::strcmp(member, "EventListenerDeregistered") == 0) {
-      std::lock_guard<std::mutex> lock(self->mu_);
-      if (event.empty()) {
-        self->registered_events_.erase(bus);
-      } else {
-        auto it = self->registered_events_.find(bus);
-        if (it != self->registered_events_.end()) {
-          it->second.erase(event);
-          if (it->second.empty()) self->registered_events_.erase(it);
+      {
+        std::lock_guard<std::mutex> lock(self->mu_);
+        if (event.empty()) {
+          self->registered_events_.erase(bus);
+        } else {
+          auto it = self->registered_events_.find(bus);
+          if (it != self->registered_events_.end()) {
+            it->second.erase(event);
+            if (it->second.empty()) self->registered_events_.erase(it);
+          }
         }
+        post_flush = self->request_pending_focus_flush_locked();
       }
+      if (post_flush) post_to_ui([self] { self->flush_pending_focus(); });
       return DBUS_HANDLER_RESULT_HANDLED;
     }
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
@@ -1544,7 +1853,9 @@ class Bridge {
 
   bool queue_action(const Entry& e, a11y::Action action,
                     std::string value = {}, double number = 0.0) {
-    if (!e.node.enabled || e.node.id == 0) return false;
+    if (!e.node.enabled || e.node.id == 0 ||
+        !a11y::has_action(e.node.actions, action))
+      return false;
     const ActionRequest req{e.window_key, e.node.id, action,
                             std::move(value), number};
     post_to_ui([this, req] { perform_on_main(req); });
@@ -2648,6 +2959,13 @@ class Bridge {
 
   std::mutex mu_;
   std::map<uintptr_t, WindowState> windows_;
+  uintptr_t active_window_ = 0;
+  uintptr_t signaled_active_ = 0;
+  uintptr_t pending_activation_key_ = 0;
+  uint64_t active_generation_ = 0;
+  std::map<uintptr_t, uint64_t> focus_event_counts_;
+  bool events_loaded_ = false;
+  bool pending_flush_scheduled_ = false;
   std::unordered_map<std::string, std::unordered_set<std::string>>
       registered_events_;
   std::shared_ptr<const Snapshot> snapshot_;
@@ -2693,7 +3011,15 @@ void publish_window(uintptr_t key, WindowDelegate* delegate, std::string title,
                      scale, std::move(tree));
 }
 
+void set_window_title(uintptr_t key, std::string title) {
+  instance().set_title(key, title);
+}
+
 void remove_window(uintptr_t key) { instance().remove(key); }
+
+void set_active_window(uintptr_t key) { instance().set_active(key); }
+
+void clear_active_window(uintptr_t key) { instance().clear_active(key); }
 
 }  // namespace kumiko::platform::atspi
 

@@ -16,8 +16,10 @@
 
 #import <Cocoa/Cocoa.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -32,9 +34,19 @@
 #else
 #include "../../raster/blend2d_canvas.h"
 #endif
+#include "../../raster/platform_text.h"
 #include "kumikokit/app.h"
+#include "kumikokit/measure.h"
 #include "kumikokit/ui/tree_row.h"
 #include "kumikokit/window.h"
+#include "../window_title.h"
+
+namespace {
+
+bool g_quit_skip_close_requests = false;
+bool g_quit_closing_windows = false;
+
+}  // namespace
 
 namespace kumiko {
 namespace {
@@ -98,8 +110,8 @@ uint32_t vk_from_keycode(unsigned short key_code, NSString* unmodified) {
 // Stops when `still_open()` is false: each event may delete the window and
 // the delegate with it.
 template <typename StillOpen>
-void decode_utf8_chars(NSString* str, bool shift, WindowDelegate& delegate,
-                       StillOpen still_open) {
+void decode_utf8_chars(NSString* str, bool shift, bool filter_function_keys,
+                       WindowDelegate& delegate, StillOpen still_open) {
   const char* p = [str UTF8String];
   if (!p) return;
   const char* end = p + strlen(p);
@@ -114,7 +126,9 @@ void decode_utf8_chars(NSString* str, bool shift, WindowDelegate& delegate,
         b0 & (len == 1 ? 0x7F : len == 2 ? 0x1F : len == 3 ? 0x0F : 0x07);
     for (int i = 1; i < len; ++i) cp = (cp << 6) | (p[i] & 0x3F);
     p += len;
-    if (cp >= 0x20 && cp != 0x7F)
+    const bool function_key =
+        filter_function_keys && cp >= 0xF700 && cp <= 0xF8FF;
+    if (cp >= 0x20 && cp != 0x7F && !function_key)
       delegate.on_key({KeyKind::Char, cp, 0, false, false, shift});
   }
 }
@@ -122,6 +136,10 @@ void decode_utf8_chars(NSString* str, bool shift, WindowDelegate& delegate,
 }  // namespace
 
 class MacWindow;
+void mac_window_created(MacWindow* window);
+void mac_window_closed(MacWindow* window);
+void mac_window_activated(MacWindow* window);
+void mac_window_scale_changed(MacWindow* window);
 
 }  // namespace kumiko
 
@@ -129,10 +147,81 @@ class MacWindow;
 
 @class KumikoAXElement;
 
+namespace {
+
+// One keyDown in progress. Local to keyDown: nested key events save and
+// restore the outer note, and the note never outlives the event.
+struct KumikoKeyDownNote {
+  bool command = false;
+  bool text_delivered = false;
+  bool ime_touched = false;
+  bool drop_space_repeat = false;
+  KumikoKeyDownNote* previous = nullptr;
+};
+
+}  // namespace
+
 // kAXMenuItemMarkCharAttribute from HIServices; VoiceOver reads this legacy
 // attribute to announce checked menu items.
 static NSString* const kKumikoAXMenuItemMarkCharAttribute =
     @"AXMenuItemMarkChar";
+
+using KumikoMacA11yPostHook = void (*)(void* context, void* element,
+                                       void* notification, void* user_info);
+
+namespace {
+
+KumikoMacA11yPostHook g_mac_a11y_post_hook = nullptr;
+void* g_mac_a11y_post_hook_context = nullptr;
+
+void post_ns_a11y_notification_with_user_info(
+    id element, NSString* notification, NSDictionary* user_info) {
+  if (g_mac_a11y_post_hook) {
+    g_mac_a11y_post_hook(g_mac_a11y_post_hook_context,
+                         (__bridge void*)element,
+                         (__bridge void*)notification,
+                         (__bridge void*)user_info);
+  }
+  NSAccessibilityPostNotificationWithUserInfo(element, notification,
+                                              user_info);
+}
+
+void post_ns_a11y_notification(id element, NSString* notification) {
+  if (g_mac_a11y_post_hook) {
+    g_mac_a11y_post_hook(g_mac_a11y_post_hook_context,
+                         (__bridge void*)element,
+                         (__bridge void*)notification, nullptr);
+  }
+  NSAccessibilityPostNotification(element, notification);
+}
+
+const kumiko::a11y::Node* find_focused_node(const kumiko::a11y::Node& node) {
+  if (node.focused) return &node;
+  for (const auto& child : node.children) {
+    if (const auto* found = find_focused_node(child)) return found;
+  }
+  return nullptr;
+}
+
+const kumiko::a11y::Node* find_dialog_for_node(
+    const kumiko::a11y::Node& node, uint64_t target,
+    const kumiko::a11y::Node* dialog) {
+  if (node.role == kumiko::a11y::Role::Dialog) dialog = &node;
+  if (node.id == target) return dialog;
+  for (const auto& child : node.children) {
+    if (const auto* found = find_dialog_for_node(child, target, dialog))
+      return found;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+extern "C" void kumiko_mac_a11y_set_post_hook_for_test(
+    KumikoMacA11yPostHook hook, void* context) {
+  g_mac_a11y_post_hook = hook;
+  g_mac_a11y_post_hook_context = context;
+}
 
 @interface KumikoView : NSView <NSTextInputClient>
 - (instancetype)initWithOwner:(kumiko::MacWindow*)owner;
@@ -144,6 +233,9 @@ static NSString* const kKumikoAXMenuItemMarkCharAttribute =
                     value:(NSString*)value
                    number:(double)number;
 - (void)postA11yChanges:(const std::vector<kumiko::a11y::ChangeEvent>*)events;
+- (void)scheduleDialogAnnouncementForNode:(uint64_t)nodeId
+                                     tree:(const kumiko::a11y::Node&)tree;
+- (BOOL)a11yDialogHoldsFocus:(uint64_t)dialogId;
 - (void)refreshA11yElements;
 - (void)ensureA11yElementsFresh;
 - (void)refreshA11yElementsFromTree:(const kumiko::a11y::Node&)tree;
@@ -166,6 +258,9 @@ static NSString* const kKumikoAXMenuItemMarkCharAttribute =
 - (void)invalidateA11y;
 - (KumikoView*)a11yView;
 - (uint64_t)a11yNodeId;
+- (BOOL)a11yIsTab;
+- (BOOL)a11yIsPassword;
+- (size_t)a11yIndexInSet;
 @end
 
 @interface KumikoWindowDelegate : NSObject <NSWindowDelegate>
@@ -174,6 +269,8 @@ static NSString* const kKumikoAXMenuItemMarkCharAttribute =
 @end
 
 @interface KumikoAppDelegate : NSObject <NSApplicationDelegate>
+- (NSApplicationTerminateReply)applicationShouldTerminate:
+    (NSApplication*)sender;
 - (void)refreshNativeIcons:(NSNotification*)note;
 @end
 
@@ -242,7 +339,7 @@ class MacWindow final : public Window {
     // release the window a second time when it closes, freeing it while the
     // close animation still references it.
     [win_ setReleasedWhenClosed:NO];
-    [win_ setTitle:[NSString stringWithUTF8String:desc.title.c_str()]];
+    apply_title(platform::sanitize_window_title(desc.title));
     [win_ setColorSpace:[NSColorSpace sRGBColorSpace]];
 
     view_ = [[KumikoView alloc] initWithOwner:this];
@@ -251,10 +348,12 @@ class MacWindow final : public Window {
     [win_ setDelegate:delegate_obj_];
     [win_ center];
     ++g.window_count;
+    mac_window_created(this);
   }
 
   ~MacWindow() override {
     close();
+    mac_window_closed(this);
     // The delegate may delete this window from any callback, with AppKit
     // still inside a method of these objects. Release them after the event.
     NSWindow* const win = win_;
@@ -270,6 +369,7 @@ class MacWindow final : public Window {
   void show() override {
     if (!win_) return;
     shown_ = true;
+    mac_window_activated(this);
     [win_ makeKeyAndOrderFront:nil];
     [g.app activateIgnoringOtherApps:YES];
     [win_ makeFirstResponder:view_];  // key events without a first click
@@ -280,6 +380,16 @@ class MacWindow final : public Window {
     force_close_ = true;
     [win_ close];  // AppKit answers with windowWillClose: -> window_closed()
   }
+
+  void set_title(std::string_view title) override {
+    if (!win_ || closed_) return;
+    const std::string clean = platform::sanitize_window_title(title);
+    if (clean == title_) return;
+    apply_title(clean);
+  }
+
+  bool is_open() const { return win_ && !closed_; }
+  NSWindow* native_window() const { return win_; }
 
   void invalidate() override { [view_ setNeedsDisplay:YES]; }
 
@@ -404,6 +514,7 @@ class MacWindow final : public Window {
   }
 
   void on_backing_change() {
+    mac_window_scale_changed(this);
     if (!shown_) return;
     // Points stay the same; physical pixel size changed. Re-layout at the
     // same logical size so the next paint reallocates the image. The delegate
@@ -412,7 +523,17 @@ class MacWindow final : public Window {
     delegate_.on_resize(client_size());
   }
 
+  void became_key() { mac_window_activated(this); }
+
   void on_mouse(const MouseEvent& e) { delegate_.on_mouse(e); }
+
+  void on_mouse_button(MouseKind kind, Point pos, MouseButton button,
+                       int native_click_count) {
+    int click_count = 0;
+    if (kind == MouseKind::Down)
+      click_count = normalized_click_count(native_click_count, button);
+    delegate_.on_mouse({kind, pos, button, 0, click_count});
+  }
 
   a11y::Node a11y_snapshot() { return delegate_.on_a11y_snapshot(); }
 
@@ -423,23 +544,34 @@ class MacWindow final : public Window {
 
   IMETarget* ime_target() { return delegate_.ime_target(); }
 
-  void on_key_event(NSEvent* event, bool down) {
+  KeyEvent key_event_from(NSEvent* event, bool down) {
     bool ctrl = ([event modifierFlags] & NSEventModifierFlagControl) != 0;
     bool alt = ([event modifierFlags] & NSEventModifierFlagOption) != 0;
     bool shift = ([event modifierFlags] & NSEventModifierFlagShift) != 0;
     bool accel = ([event modifierFlags] & NSEventModifierFlagCommand) != 0;
     uint32_t vk =
         vk_from_keycode([event keyCode], [event charactersIgnoringModifiers]);
+    const bool repeat = down && [event isARepeat];
+    return {down ? KeyKind::Down : KeyKind::Up, 0, vk, ctrl, alt, shift,
+            accel, repeat};
+  }
+
+  bool note_ime_key(NSEvent* event) {
+    return delegate_.note_ime_key(key_event_from(event, true));
+  }
+
+  void on_key_event(NSEvent* event, bool down,
+                    bool filter_function_keys = false) {
+    const KeyEvent key = key_event_from(event, down);
     KumikoView* const view = view_;
-    delegate_.on_key(
-        {down ? KeyKind::Down : KeyKind::Up, 0, vk, ctrl, alt, shift, accel});
+    delegate_.on_key(key);
     // The key-down handler may have closed and deleted this window.
     if (![view attached]) return;
     // Option-modified characters (é, ç, …) pass through; Command chords
     // and Ctrl chords never produce text.
-    if (down && !ctrl && !accel)
-      decode_utf8_chars([event characters], shift, delegate_,
-                        [view] { return [view attached] == YES; });
+    if (down && !key.ctrl && !key.accel)
+      decode_utf8_chars([event characters], key.shift, filter_function_keys,
+                        delegate_, [view] { return [view attached] == YES; });
   }
 
   bool close_requested() {
@@ -453,12 +585,41 @@ class MacWindow final : public Window {
   void window_closed() {
     if (closed_) return;
     closed_ = true;
+    mac_window_closed(this);
     [delegate_obj_ detach];
     [view_ detach];
-    if (--g.window_count == 0) [g.app terminate:nil];
+    if (--g.window_count == 0 && !g_quit_closing_windows) {
+      g_quit_skip_close_requests = true;
+      [g.app terminate:nil];
+      g_quit_skip_close_requests = false;
+    }
   }
 
  private:
+  void apply_title(const std::string& clean) {
+    title_ = clean;
+    NSString* value = clean.empty()
+                          ? @""
+                          : [NSString stringWithUTF8String:clean.c_str()];
+    if (!value) value = @"";
+    [win_ setTitle:value];
+  }
+
+  // AppKit shares left and right click counts and does not reset across
+  // buttons; keep one sequence per button and rebase native count changes.
+  int normalized_click_count(int native_count, MouseButton button) {
+    const int raw = native_count > 0 ? native_count : 1;
+    int count = 1;
+    if (has_click_ && button == last_click_button_ && raw > 1 &&
+        raw == last_native_click_count_ + 1)
+      count = last_click_count_ + 1;
+    has_click_ = true;
+    last_click_button_ = button;
+    last_native_click_count_ = raw;
+    last_click_count_ = count;
+    return count;
+  }
+
   WindowDelegate& delegate_;
 #if KUMIKOKIT_MACOS_NATIVE_CANVAS
   const std::shared_ptr<CGCanvas> canvas_ = std::make_shared<CGCanvas>();
@@ -472,9 +633,95 @@ class MacWindow final : public Window {
   bool force_close_ = false;
   bool closed_ = false;
   bool shown_ = false;
+  bool has_click_ = false;
+  MouseButton last_click_button_ = MouseButton::None;
+  int last_native_click_count_ = 0;
+  int last_click_count_ = 0;
+  std::string title_;
   int w_ = 0;
   int h_ = 0;
 };
+
+namespace {
+
+// Windows in most-recently-activated order. The global ui_scale follows
+// the back; closing it falls back to the next live window or main display.
+std::vector<MacWindow*> g_active_mac_windows;
+
+}  // namespace
+
+void mac_window_activated(MacWindow* window) {
+  if (!window) return;
+  auto it = std::find(g_active_mac_windows.begin(),
+                      g_active_mac_windows.end(), window);
+  if (it != g_active_mac_windows.end()) g_active_mac_windows.erase(it);
+  g_active_mac_windows.push_back(window);
+  const float scale = window->scale_factor();
+  if (scale > 0.0f) set_ui_scale(scale);
+}
+
+void mac_window_created(MacWindow* window) {
+  mac_window_activated(window);
+}
+
+void mac_window_closed(MacWindow* window) {
+  auto it = std::find(g_active_mac_windows.begin(),
+                      g_active_mac_windows.end(), window);
+  if (it == g_active_mac_windows.end()) return;
+  g_active_mac_windows.erase(it);
+  if (!g_active_mac_windows.empty()) {
+    const float scale = g_active_mac_windows.back()->scale_factor();
+    if (scale > 0.0f) {
+      set_ui_scale(scale);
+      return;
+    }
+  }
+  set_ui_scale(platform::main_display_scale());
+}
+
+void mac_window_scale_changed(MacWindow* window) {
+  if (g_active_mac_windows.empty() || g_active_mac_windows.back() != window)
+    return;
+  const float scale = window->scale_factor();
+  if (scale > 0.0f) set_ui_scale(scale);
+}
+
+bool request_close_all_windows_for_quit() {
+  if (g_quit_closing_windows) return false;
+  g_quit_closing_windows = true;
+  bool all_closed = true;
+  for (;;) {
+    MacWindow* next = nullptr;
+    for (MacWindow* window : g_active_mac_windows) {
+      if (window->is_open()) {
+        next = window;
+        break;
+      }
+    }
+    if (!next) break;
+    NSWindow* ns_window = next->native_window();
+    if (!ns_window) {
+      all_closed = false;
+      break;
+    }
+    const bool allowed = next->close_requested();
+    MacWindow* live = nullptr;
+    for (MacWindow* window : g_active_mac_windows) {
+      if (window->native_window() == ns_window && window->is_open()) {
+        live = window;
+        break;
+      }
+    }
+    if (!live) continue;
+    if (!allowed) {
+      all_closed = false;
+      break;
+    }
+    live->close();
+  }
+  g_quit_closing_windows = false;
+  return all_closed;
+}
 
 class MacA11ySink final : public a11y::ChangeSink {
  public:
@@ -538,12 +785,15 @@ MacA11ySink& mac_a11y_sink() {
   if (!valid_) return;
   valid_ = NO;
   self.accessibilityParent = nil;
-  NSAccessibilityPostNotification(
+  post_ns_a11y_notification(
       self, NSAccessibilityUIElementDestroyedNotification);
 }
 
 - (KumikoView*)a11yView { return view_; }
 - (uint64_t)a11yNodeId { return node_.id; }
+- (BOOL)a11yIsTab { return node_.role == kumiko::a11y::Role::Tab; }
+- (BOOL)a11yIsPassword { return node_.password; }
+- (size_t)a11yIndexInSet { return node_.index_in_set; }
 
 - (BOOL)refreshForRequest {
   if (!valid_) return NO;
@@ -596,6 +846,21 @@ MacA11ySink& mac_a11y_sink() {
   }
 }
 
+- (NSString*)accessibilitySubrole {
+  if (![self refreshForRequest]) return nil;
+  if (node_.role == kumiko::a11y::Role::TextField && node_.password)
+    return NSAccessibilitySecureTextFieldSubrole;
+  if (node_.role == kumiko::a11y::Role::Dialog)
+    return NSAccessibilityDialogSubrole;
+  return [super accessibilitySubrole];
+}
+
+- (BOOL)isAccessibilityModal {
+  if (![self refreshForRequest]) return NO;
+  if (node_.role == kumiko::a11y::Role::Dialog) return node_.modal ? YES : NO;
+  return [super isAccessibilityModal];
+}
+
 - (NSString*)accessibilityLabel {
   if (![self refreshForRequest] || node_.name.empty()) return nil;
   return [NSString stringWithUTF8String:node_.name.c_str()];
@@ -608,31 +873,51 @@ MacA11ySink& mac_a11y_sink() {
 
 - (NSArray*)accessibilityAttributeNames {
   if (valid_) [self refreshForRequest];
-  NSArray* names = [super accessibilityAttributeNames];
-  if (!valid_ || node_.role != kumiko::a11y::Role::MenuItem)
-    return names ?: @[];
-  if (names && [names containsObject:kKumikoAXMenuItemMarkCharAttribute])
+  NSArray* super_names = [super accessibilityAttributeNames];
+  if (!valid_) return super_names ?: @[];
+  NSMutableArray* names =
+      [NSMutableArray arrayWithArray:super_names ?: @[]];
+  [names removeObject:NSAccessibilityExpandedAttribute];
+  if (node_.expandable) [names addObject:NSAccessibilityExpandedAttribute];
+  if (node_.role == kumiko::a11y::Role::TabGroup) {
+    if (![names containsObject:NSAccessibilityTabsAttribute])
+      [names addObject:NSAccessibilityTabsAttribute];
     return names;
-  return names
-             ? [names arrayByAddingObject:kKumikoAXMenuItemMarkCharAttribute]
-             : @[ kKumikoAXMenuItemMarkCharAttribute ];
+  }
+  if (node_.role == kumiko::a11y::Role::MenuItem &&
+      ![names containsObject:kKumikoAXMenuItemMarkCharAttribute]) {
+    [names addObject:kKumikoAXMenuItemMarkCharAttribute];
+  }
+  return names;
 }
 
 - (id)accessibilityAttributeValue:(NSString*)attribute {
   [self refreshForRequest];
+  if ([attribute isEqualToString:NSAccessibilityTabsAttribute]) {
+    if (!valid_ || node_.role != kumiko::a11y::Role::TabGroup)
+      return nil;
+    return [self accessibilityTabs];
+  }
   if ([attribute isEqualToString:kKumikoAXMenuItemMarkCharAttribute]) {
     if (!valid_ || node_.role != kumiko::a11y::Role::MenuItem ||
         !node_.checked)
       return nil;
     return @"✓";
   }
+  if ([attribute isEqualToString:NSAccessibilityExpandedAttribute]) {
+    if (!valid_ || !node_.expandable) return nil;
+    return @(node_.expanded);
+  }
   return [super accessibilityAttributeValue:attribute];
 }
 
 - (id)accessibilityValue {
   if (![self refreshForRequest]) return nil;
-  if (node_.role == kumiko::a11y::Role::CheckBox ||
-      node_.role == kumiko::a11y::Role::Switch ||
+  if (node_.role == kumiko::a11y::Role::Tab)
+    return @(node_.selected ? 1 : 0);
+  if (node_.role == kumiko::a11y::Role::CheckBox)
+    return @(node_.mixed ? 2 : (node_.checked ? 1 : 0));
+  if (node_.role == kumiko::a11y::Role::Switch ||
       node_.role == kumiko::a11y::Role::RadioButton) {
     return @(node_.checked ? 1 : 0);
   }
@@ -673,7 +958,7 @@ MacA11ySink& mac_a11y_sink() {
   return [self refreshForRequest] && (node_.selected || node_.checked);
 }
 - (BOOL)isAccessibilityExpanded {
-  return [self refreshForRequest] && node_.expanded;
+  return [self refreshForRequest] && node_.expandable && node_.expanded;
 }
 - (id)accessibilityMinValue {
   return [self refreshForRequest] && node_.has_range ? @(node_.min_value)
@@ -763,6 +1048,20 @@ MacA11ySink& mac_a11y_sink() {
   return rows;
 }
 
+- (NSArray*)accessibilityTabs {
+  if (![self refreshForRequest]) return nil;
+  if (node_.role != kumiko::a11y::Role::TabGroup) return nil;
+  KumikoView* view = view_;
+  if (!view) return nil;
+  NSMutableArray* tabs = [NSMutableArray array];
+  for (const auto& child : node_.children) {
+    if (child.role != kumiko::a11y::Role::Tab) continue;
+    if (KumikoAXElement* tab = [view a11yElementWithId:child.id])
+      [tabs addObject:tab];
+  }
+  return tabs;
+}
+
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
   if (![self refreshForRequest]) return NO;
   using kumiko::a11y::Action;
@@ -780,8 +1079,16 @@ MacA11ySink& mac_a11y_sink() {
   if (selector == @selector(setAccessibilityValue:)) {
     return kumiko::a11y::has_action(node_.actions, Action::SetValue);
   }
+  if (selector == @selector(isAccessibilityExpanded)) {
+    return node_.expandable;
+  }
+  if (selector == @selector(setAccessibilityExpanded:)) return NO;
   if (selector == @selector(accessibilityAttributeValue:)) {
-    return node_.role == kumiko::a11y::Role::MenuItem;
+    return node_.role == kumiko::a11y::Role::MenuItem ||
+           node_.role == kumiko::a11y::Role::TabGroup;
+  }
+  if (selector == @selector(accessibilityTabs)) {
+    return node_.role == kumiko::a11y::Role::TabGroup;
   }
   if (selector == @selector(accessibilityIndex)) {
     return node_.item_count > 0;
@@ -827,10 +1134,14 @@ MacA11ySink& mac_a11y_sink() {
   NSMutableArray<KumikoAXElement*>* a11y_retired_recent_;
   NSMutableArray<KumikoAXElement*>* a11y_retired_previous_;
   NSArray<KumikoAXElement*>* a11y_top_level_;
+  NSMutableSet<NSNumber*>* a11y_announced_dialogs_;
   KumikoAXElement* a11y_focused_;
+  uint64_t a11y_reported_focus_id_;
+  size_t a11y_reported_focus_index_;
   BOOL a11y_elements_ready_;
   BOOL a11y_elements_stale_;
   BOOL a11y_elements_refreshing_;
+  KumikoKeyDownNote* active_key_down_;
 }
 
 - (instancetype)initWithOwner:(kumiko::MacWindow*)owner {
@@ -841,10 +1152,14 @@ MacA11ySink& mac_a11y_sink() {
     a11y_retired_recent_ = [NSMutableArray array];
     a11y_retired_previous_ = [NSMutableArray array];
     a11y_top_level_ = @[];
+    a11y_announced_dialogs_ = [NSMutableSet set];
     a11y_focused_ = nil;
+    a11y_reported_focus_id_ = 0;
+    a11y_reported_focus_index_ = 0;
     a11y_elements_ready_ = NO;
     a11y_elements_stale_ = NO;
     a11y_elements_refreshing_ = NO;
+    active_key_down_ = nullptr;
   }
   return self;
 }
@@ -881,7 +1196,10 @@ MacA11ySink& mac_a11y_sink() {
     [self retireA11yElement:element];
   [a11y_elements_ removeAllObjects];
   a11y_top_level_ = @[];
+  [a11y_announced_dialogs_ removeAllObjects];
   a11y_focused_ = nil;
+  a11y_reported_focus_id_ = 0;
+  a11y_reported_focus_index_ = 0;
   a11y_elements_ready_ = NO;
   a11y_elements_stale_ = NO;
 }
@@ -935,6 +1253,10 @@ MacA11ySink& mac_a11y_sink() {
     if (element) [self retireA11yElement:element];
     [a11y_elements_ removeObjectForKey:key];
   }
+  for (NSNumber* key in [a11y_announced_dialogs_ allObjects]) {
+    if (seen.find([key unsignedLongLongValue]) == seen.end())
+      [a11y_announced_dialogs_ removeObject:key];
+  }
   NSArray* unignored = NSAccessibilityUnignoredChildren(tops);
   a11y_top_level_ =
       unignored ? (NSArray<KumikoAXElement*>*)unignored : @[];
@@ -962,6 +1284,63 @@ MacA11ySink& mac_a11y_sink() {
   return a11y_elements_[[NSNumber numberWithUnsignedLongLong:nodeId]];
 }
 
+- (void)scheduleDialogAnnouncementForNode:(uint64_t)nodeId
+                                     tree:(const kumiko::a11y::Node&)tree {
+  const kumiko::a11y::Node* dialog =
+      find_dialog_for_node(tree, nodeId, nullptr);
+  if (!dialog) return;
+  NSNumber* key = [NSNumber numberWithUnsignedLongLong:dialog->id];
+  if ([a11y_announced_dialogs_ containsObject:key]) return;
+  [a11y_announced_dialogs_ addObject:key];
+  if (dialog->name.empty() && dialog->description.empty()) return;
+  NSMutableArray<NSString*>* parts = [NSMutableArray array];
+  if (!dialog->name.empty()) {
+    NSString* name = [NSString stringWithUTF8String:dialog->name.c_str()];
+    if (name.length > 0) [parts addObject:name];
+  }
+  NSString* role = NSAccessibilityRoleDescription(
+      NSAccessibilityWindowRole, NSAccessibilityDialogSubrole);
+  if (role.length > 0) [parts addObject:role];
+  if (!dialog->description.empty()) {
+    NSString* description =
+        [NSString stringWithUTF8String:dialog->description.c_str()];
+    if (description.length > 0) [parts addObject:description];
+  }
+  if (parts.count == 0) return;
+  NSString* announcement = [parts componentsJoinedByString:@", "];
+  const uint64_t dialog_id = dialog->id;
+  __weak KumikoView* weak_view = self;
+  // VoiceOver drops announcements posted before its async focus update.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                               static_cast<int64_t>(300) *
+                                   static_cast<int64_t>(NSEC_PER_MSEC)),
+                 dispatch_get_main_queue(), ^{
+                   KumikoView* view = weak_view;
+                   if (!view || ![view attached]) return;
+                   if (![view a11yDialogHoldsFocus:dialog_id]) return;
+                   NSWindow* window = view.window;
+                   if (!window) return;
+                   NSDictionary* info = @{
+                     NSAccessibilityAnnouncementKey : announcement,
+                     NSAccessibilityPriorityKey :
+                         @(NSAccessibilityPriorityMedium)
+                   };
+                   post_ns_a11y_notification_with_user_info(
+                       window, NSAccessibilityAnnouncementRequestedNotification,
+                       info);
+                 });
+}
+
+- (BOOL)a11yDialogHoldsFocus:(uint64_t)dialogId {
+  if (!owner_) return NO;
+  const kumiko::a11y::Node tree = owner_->a11y_snapshot();
+  const kumiko::a11y::Node* focused = find_focused_node(tree);
+  if (!focused) return NO;
+  const kumiko::a11y::Node* dialog =
+      find_dialog_for_node(tree, focused->id, nullptr);
+  return dialog && dialog->id == dialogId ? YES : NO;
+}
+
 - (void)postA11yChanges:
     (const std::vector<kumiko::a11y::ChangeEvent>*)events {
   if (!owner_ || !events || events->empty()) return;
@@ -974,51 +1353,75 @@ MacA11ySink& mac_a11y_sink() {
     KumikoAXElement* element = [self a11yElementWithId:event.node_id];
     if (!element) {
       if (kumiko::a11y::has_change(changes, Change::Structure))
-        NSAccessibilityPostNotification(
+        post_ns_a11y_notification(
             top_parent, NSAccessibilityLayoutChangedNotification);
       continue;
     }
     if (kumiko::a11y::has_change(changes, Change::Focused) &&
         [element isAccessibilityFocused]) {
-      NSAccessibilityPostNotification(
+      post_ns_a11y_notification(
           element, NSAccessibilityFocusedUIElementChangedNotification);
+      [self scheduleDialogAnnouncementForNode:event.node_id tree:tree];
     }
     if (kumiko::a11y::has_change(changes, Change::Name) ||
         kumiko::a11y::has_change(changes, Change::Description)) {
-      NSAccessibilityPostNotification(
+      post_ns_a11y_notification(
           element, NSAccessibilityTitleChangedNotification);
     }
     if (kumiko::a11y::has_change(changes, Change::Value)) {
-      NSAccessibilityPostNotification(
+      post_ns_a11y_notification(
           element, NSAccessibilityValueChangedNotification);
     }
     if (kumiko::a11y::has_change(changes, Change::Text)) {
-      NSAccessibilityPostNotification(
-          element, NSAccessibilitySelectedTextChangedNotification);
-      NSAccessibilityPostNotification(
+      if (![element a11yIsPassword]) {
+        post_ns_a11y_notification(
+            element, NSAccessibilitySelectedTextChangedNotification);
+      }
+      post_ns_a11y_notification(
           element, NSAccessibilityValueChangedNotification);
+    }
+    if (kumiko::a11y::has_change(changes, Change::Password)) {
+      NSDictionary* info = @{NSAccessibilityUIElementsKey : @[ element ]};
+      post_ns_a11y_notification_with_user_info(
+          element, NSAccessibilityLayoutChangedNotification, info);
     }
     if (kumiko::a11y::has_change(changes, Change::Enabled) ||
         kumiko::a11y::has_change(changes, Change::Checked) ||
         kumiko::a11y::has_change(changes, Change::Expanded)) {
-      NSAccessibilityPostNotification(
+      post_ns_a11y_notification(
           element, NSAccessibilityValueChangedNotification);
     }
     if (kumiko::a11y::has_change(changes, Change::Selection)) {
-      NSAccessibilityPostNotification(
+      post_ns_a11y_notification(
           element, NSAccessibilitySelectedChildrenChangedNotification);
     }
     if (kumiko::a11y::has_change(changes, Change::Selected)) {
       // Selected-children changes belong on the list/tab group parent.
       id parent = [element accessibilityParent];
       if (!parent) parent = top_parent;
-      NSAccessibilityPostNotification(
+      post_ns_a11y_notification(
           parent, NSAccessibilitySelectedChildrenChangedNotification);
     }
     if (kumiko::a11y::has_change(changes, Change::Structure)) {
-      NSAccessibilityPostNotification(
+      post_ns_a11y_notification(
           element, NSAccessibilityLayoutChangedNotification);
     }
+  }
+  KumikoAXElement* focused = a11y_focused_;
+  if (focused) {
+    const uint64_t focused_id = [focused a11yNodeId];
+    const size_t focused_index = [focused a11yIndexInSet];
+    if (focused_id == a11y_reported_focus_id_ && [focused a11yIsTab] &&
+        focused_index != a11y_reported_focus_index_) {
+      NSDictionary* info = @{NSAccessibilityUIElementsKey : @[ focused ]};
+      post_ns_a11y_notification_with_user_info(
+          focused, NSAccessibilityLayoutChangedNotification, info);
+    }
+    a11y_reported_focus_id_ = focused_id;
+    a11y_reported_focus_index_ = focused_index;
+  } else {
+    a11y_reported_focus_id_ = 0;
+    a11y_reported_focus_index_ = 0;
   }
 }
 
@@ -1093,51 +1496,51 @@ MacA11ySink& mac_a11y_sink() {
 }
 
 - (void)mouseDown:(NSEvent*)event {
-  if (owner_)
-    owner_->on_mouse({kumiko::MouseKind::Down,
-                      {(float)[self local_pos:event].x,
-                       (float)[self local_pos:event].y},
-                      kumiko::MouseButton::Left, 0});
+  if (!owner_) return;
+  const NSPoint p = [self local_pos:event];
+  owner_->on_mouse_button(kumiko::MouseKind::Down,
+                          {(float)p.x, (float)p.y},
+                          kumiko::MouseButton::Left, (int)[event clickCount]);
 }
 
 - (void)mouseUp:(NSEvent*)event {
-  if (owner_)
-    owner_->on_mouse({kumiko::MouseKind::Up,
-                      {(float)[self local_pos:event].x,
-                       (float)[self local_pos:event].y},
-                      kumiko::MouseButton::Left, 0});
+  if (!owner_) return;
+  const NSPoint p = [self local_pos:event];
+  owner_->on_mouse_button(kumiko::MouseKind::Up,
+                          {(float)p.x, (float)p.y},
+                          kumiko::MouseButton::Left, 0);
 }
 
 - (void)rightMouseDown:(NSEvent*)event {
-  if (owner_)
-    owner_->on_mouse({kumiko::MouseKind::Down,
-                      {(float)[self local_pos:event].x,
-                       (float)[self local_pos:event].y},
-                      kumiko::MouseButton::Right, 0});
+  if (!owner_) return;
+  const NSPoint p = [self local_pos:event];
+  owner_->on_mouse_button(kumiko::MouseKind::Down,
+                          {(float)p.x, (float)p.y},
+                          kumiko::MouseButton::Right, (int)[event clickCount]);
 }
 
 - (void)rightMouseUp:(NSEvent*)event {
-  if (owner_)
-    owner_->on_mouse({kumiko::MouseKind::Up,
-                      {(float)[self local_pos:event].x,
-                       (float)[self local_pos:event].y},
-                      kumiko::MouseButton::Right, 0});
+  if (!owner_) return;
+  const NSPoint p = [self local_pos:event];
+  owner_->on_mouse_button(kumiko::MouseKind::Up,
+                          {(float)p.x, (float)p.y},
+                          kumiko::MouseButton::Right, 0);
 }
 
 - (void)otherMouseDown:(NSEvent*)event {
-  if (owner_)
-    owner_->on_mouse({kumiko::MouseKind::Down,
-                      {(float)[self local_pos:event].x,
-                       (float)[self local_pos:event].y},
-                      kumiko::MouseButton::Middle, 0});
+  if (!owner_) return;
+  const NSPoint p = [self local_pos:event];
+  owner_->on_mouse_button(kumiko::MouseKind::Down,
+                          {(float)p.x, (float)p.y},
+                          kumiko::MouseButton::Middle, (int)[event clickCount]);
 }
 
 - (void)otherMouseUp:(NSEvent*)event {
-  if (owner_)
-    owner_->on_mouse({kumiko::MouseKind::Up,
-                      {(float)[self local_pos:event].x,
-                       (float)[self local_pos:event].y},
-                      kumiko::MouseButton::Middle, 0});
+  if (!owner_) return;
+  const NSPoint p = [self local_pos:event];
+  owner_->on_mouse_button(kumiko::MouseKind::Up,
+                          {(float)p.x, (float)p.y},
+                          kumiko::MouseButton::Middle, 0);
 }
 
 - (void)mouseMoved:(NSEvent*)event {
@@ -1172,11 +1575,40 @@ MacA11ySink& mac_a11y_sink() {
 
 - (void)keyDown:(NSEvent*)event {
   if (!owner_) return;
-  // While a text input is focused, let the input method see the key
-  // first; it only consumes events during an active composition.
-  if (owner_->ime_target() && [self.inputContext handleEvent:event]) return;
-  // The input method may have sent text that made the app close the window.
-  if (owner_) owner_->on_key_event(event, true);
+  kumiko::IMETarget* ime = owner_->ime_target();
+  if (!ime) {
+    owner_->on_key_event(event, true);
+    return;
+  }
+  const bool space_repeat = owner_->note_ime_key(event);
+  const bool composing_before = ime->ime_composing();
+  // Command chords are shortcuts, not text or a new composition. While no
+  // composition is active they go straight to the widget, as when no text
+  // input is focused. During a composition the input method owns the key.
+  if (!composing_before &&
+      ([event modifierFlags] & NSEventModifierFlagCommand) != 0) {
+    owner_->on_key_event(event, true, true);
+    return;
+  }
+
+  KumikoKeyDownNote note;
+  note.previous = active_key_down_;
+  note.drop_space_repeat = space_repeat && !composing_before;
+  active_key_down_ = &note;
+  const BOOL handled = [self.inputContext handleEvent:event];
+  active_key_down_ = note.previous;
+  // The input context may have closed the window from a callback.
+  if (!owner_) return;
+  kumiko::IMETarget* target = owner_->ime_target();
+  const bool composing_after = target && target->ime_composing();
+  if (composing_before || composing_after || note.text_delivered ||
+      note.ime_touched)
+    return;
+  // A key the input context turned into a command reaches the widget once.
+  // An unhandled key keeps the original fallthrough. Function-key Char
+  // values (U+F700-U+F8FF) are dropped for these forwarded keys; typed text
+  // through insertText stays unfiltered.
+  if (note.command || !handled) owner_->on_key_event(event, true, true);
 }
 
 - (void)keyUp:(NSEvent*)event {
@@ -1186,17 +1618,25 @@ MacA11ySink& mac_a11y_sink() {
 #pragma mark - NSTextInputClient
 
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+  if (active_key_down_) active_key_down_->text_delivered = true;
   kumiko::IMETarget* ime = owner_ ? owner_->ime_target() : nullptr;
   if (!ime) return;
   NSString* s = [string isKindOfClass:[NSAttributedString class]]
                     ? [string string]
                     : string;
+  if (active_key_down_) {
+    const bool drop_space = active_key_down_->drop_space_repeat &&
+                            !active_key_down_->ime_touched;
+    active_key_down_->drop_space_repeat = false;
+    if (drop_space && [s isEqualToString:@" "]) return;
+  }
   ime->ime_composition_commit([s UTF8String]);
 }
 
 - (void)setMarkedText:(id)string
         selectedRange:(NSRange)selectedRange
      replacementRange:(NSRange)replacementRange {
+  if (active_key_down_) active_key_down_->ime_touched = true;
   kumiko::IMETarget* ime = owner_ ? owner_->ime_target() : nullptr;
   if (!ime) return;
   NSString* s = [string isKindOfClass:[NSAttributedString class]]
@@ -1217,6 +1657,7 @@ MacA11ySink& mac_a11y_sink() {
 }
 
 - (void)unmarkText {
+  if (active_key_down_) active_key_down_->ime_touched = true;
   kumiko::IMETarget* ime = owner_ ? owner_->ime_target() : nullptr;
   if (ime) ime->ime_composition_cancel();
 }
@@ -1258,7 +1699,10 @@ MacA11ySink& mac_a11y_sink() {
 
 - (NSUInteger)characterIndexForPoint:(NSPoint)point { return 0; }
 
-- (void)doCommandBySelector:(SEL)selector {}
+- (void)doCommandBySelector:(SEL)selector {
+  (void)selector;
+  if (active_key_down_) active_key_down_->command = true;
+}
 
 @end
 
@@ -1278,6 +1722,11 @@ MacA11ySink& mac_a11y_sink() {
   return owner_ ? owner_->close_requested() : YES;
 }
 
+- (void)windowDidBecomeKey:(NSNotification*)notification {
+  (void)notification;
+  if (owner_) owner_->became_key();
+}
+
 - (void)windowWillClose:(NSNotification*)notification {
   if (owner_) owner_->window_closed();
 }
@@ -1288,6 +1737,15 @@ MacA11ySink& mac_a11y_sink() {
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:
     (NSApplication*)sender {
   return YES;
+}
+- (NSApplicationTerminateReply)applicationShouldTerminate:
+    (NSApplication*)sender {
+  (void)sender;
+  if (g_quit_skip_close_requests) return NSTerminateNow;
+  if (g_quit_closing_windows) return NSTerminateCancel;
+  return kumiko::request_close_all_windows_for_quit()
+             ? NSTerminateNow
+             : NSTerminateCancel;
 }
 - (void)refreshNativeIcons:(NSNotification*)note {
   (void)note;
@@ -1363,7 +1821,23 @@ int run() {
 }
 
 void quit() {
-  if (g.app) [g.app terminate:nil];
+  if (!g.app) return;
+  g_quit_skip_close_requests = true;
+  [g.app terminate:nil];
+  g_quit_skip_close_requests = false;
+}
+
+float platform::main_display_scale() {
+  const CGDirectDisplayID display = CGMainDisplayID();
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+  if (!mode) return 1.0f;
+  const size_t width = CGDisplayModeGetWidth(mode);
+  const size_t pixel_width = CGDisplayModeGetPixelWidth(mode);
+  CGDisplayModeRelease(mode);
+  if (width == 0 || pixel_width == 0) return 1.0f;
+  const float scale =
+      static_cast<float>(pixel_width) / static_cast<float>(width);
+  return std::isfinite(scale) && scale > 0.0f ? scale : 1.0f;
 }
 
 std::string platform::default_ui_font_path() {

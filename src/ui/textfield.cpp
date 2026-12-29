@@ -41,10 +41,17 @@ void TextField::set_text(std::string text) {
 }
 
 void TextField::set_placeholder(std::string text) {
-  const bool changed = placeholder_ != text;
+  const std::string old_name = a11y_name();
   placeholder_ = std::move(text);
-  if (changed) a11y::notify(*this, a11y::Change::Name);
+  if (a11y_name() != old_name) a11y::notify(*this, a11y::Change::Name);
   if (edit_.text().empty()) invalidate();
+}
+
+void TextField::set_accessible_name(std::string name) {
+  if (accessible_name_ == name) return;
+  const std::string old_name = a11y_name();
+  accessible_name_ = std::move(name);
+  if (a11y_name() != old_name) a11y::notify(*this, a11y::Change::Name);
 }
 
 void TextField::set_enabled(bool enabled) {
@@ -62,7 +69,8 @@ void TextField::set_password(bool password) {
   if (password_ == password) return;
   password_ = password;
   scroll_to_caret();
-  a11y::notify(*this, a11y::Change::Value | a11y::Change::Text);
+  a11y::notify(*this, a11y::Change::Password | a11y::Change::Value |
+                         a11y::Change::Text);
   invalidate();
 }
 
@@ -155,7 +163,7 @@ bool TextField::a11y_perform(a11y::Action action, std::string_view value,
 }
 
 bool TextField::a11y_text_selection(size_t* start, size_t* end) const {
-  if (!start || !end) return false;
+  if (!start || !end || password_) return false;
   const Range r = selection();
   *start = r.begin;
   *end = r.end;

@@ -13,7 +13,10 @@ headless test suite.
   pointer grab, hover tracking, wheel bubbling.
 * **Widgets**: Button, IconButton, ToolbarButton, TextField (selection,
   clipboard, password masking, IME), TextArea (multi-line wrapping,
-  scrolling, undo/redo, IME), CheckBox, RadioButton, Switch, ComboBox, Tabs,
+  scrolling, undo/redo, IME, custom base font and text color, visible
+  logical line positions, scroll to line, caret/scroll and line layout
+  notifications with resize delivery through the event loop), CheckBox,
+  RadioButton, Switch, ComboBox, Tabs,
   document TabStrip (closable and addable tabs with overflow scrolling),
   ProgressBar, Slider, GroupBox, Tooltip, Label, TextView, ImageView,
   ScrollView, virtualized ListView, SplitView, and styleable tree-row
@@ -21,10 +24,13 @@ headless test suite.
   Haiku Tracker) and an optional icon provider.
 * **Chrome**: owner-drawn and native menus, submenus, context menus, overlay
   layers, modal dialogs, confirm dialogs and native confirm windows.
-* **File dialogs**: `show_open_file_dialog` (`kumikokit/file_dialog.h`) with
-  async UI-thread callbacks across Win32 (`GetOpenFileNameW`), macOS
-  (`NSOpenPanel`), Haiku (`BFilePanel`) and Unix (zenity or kdialog spawned
-  via fork/exec with a worker thread and `post_to_ui` result delivery).
+* **File dialogs**: `show_open_file_dialog` and `show_save_file_dialog`
+  (`kumikokit/file_dialog.h`) with async UI-thread callbacks, a shared
+  single-dialog slot, advisory filters, Kit-applied default extensions and
+  unprompted-overwrite reporting across Win32 (`GetOpenFileNameW`,
+  `GetSaveFileNameW`), macOS (`NSOpenPanel`, `NSSavePanel`), Haiku
+  (`BFilePanel`) and Unix (zenity or kdialog spawned via fork/exec with a
+  worker thread and `post_to_ui` result delivery).
 * **Theming**: native palettes plus the deterministic `classic_modern_theme()`
   token set and widget styling.
 * **Platform integration**: accessibility snapshot and Win32 UIA / macOS

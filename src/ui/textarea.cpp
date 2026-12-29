@@ -1,6 +1,7 @@
 #include "kumikokit/ui/textarea.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <utility>
@@ -10,6 +11,7 @@
 #include "kumikokit/measure.h"
 #include "kumikokit/text_layout.h"
 #include "kumikokit/theme.h"
+#include "kumikokit/ui/root_view.h"
 #include "raster/text_clusters.h"
 #include "widget_style.h"
 
@@ -22,10 +24,11 @@ constexpr float kPadX = 10;
 constexpr float kPadY = 6;
 constexpr float kWheelLinePx = 24;
 constexpr int kBlinkMs = 500;
-constexpr int kDoubleClickMs = 500;
-constexpr float kClickSlop = 4.0f;
 
-FontSpec area_font() { return FontSpec{kFontSize}; }
+bool font_equal(const FontSpec& a, const FontSpec& b) {
+  return a.size == b.size && a.bold == b.bold && a.monospace == b.monospace &&
+         a.italic == b.italic;
+}
 
 uint32_t glyph_for_byte(std::string_view content, size_t byte) {
   size_t offset = 0;
@@ -157,8 +160,7 @@ void draw_layout_underline(Canvas& canvas, const text::Layout& layout,
 }
 
 void build_plain_layout(text::Layout& layout, std::string_view content,
-                        float width) {
-  const FontSpec font = area_font();
+                        float width, const FontSpec& font) {
   layout.set_base_style(font, Color{0, 0, 0, 255});
   layout.set_runs({{std::string(content), {font, Color{0, 0, 0, 255}, false,
                                             {}}}});
@@ -211,6 +213,15 @@ struct TextArea::Impl {
     float height = 0;
   };
 
+  struct ViewState {
+    size_t caret = 0;
+    size_t anchor = 0;
+    int caret_side = 0;
+    float scroll = 0;
+  };
+
+  FontSpec base_font{kFontSize};
+  std::optional<Color> base_color;
   float layout_width = -1;
   float view_height = 0;
   float content_height = 0;
@@ -220,11 +231,23 @@ struct TextArea::Impl {
   size_t line_layouts = 0;
   size_t layout_bytes = 0;
   bool lines_dirty = true;
+  bool all_layouts_valid = false;
+  uint64_t text_revision = 0;
+  mutable uint64_t line_layout_value = 0;
+  mutable bool line_layout_valid = false;
+
+  bool has_last_view = false;
+  ViewState last_view;
+  bool has_last_line = false;
+  uint64_t last_line_value = 0;
+  bool dispatching = false;
+  bool dispatch_requested = false;
+  int operation_depth = 0;
+  int frame_depth = 0;
+  bool notification_posted = false;
+  uint64_t notification_serial = 0;
 
   bool dragging = false;
-  int click_count = 0;
-  Point last_click_pos;
-  std::chrono::steady_clock::time_point last_click_time;
   bool has_desired_x = false;
   float desired_x = 0;
   int caret_side = 0;
@@ -250,13 +273,23 @@ struct TextArea::Impl {
       offset += len;
       p.cluster_offsets.push_back(offset);
     }
-    build_plain_layout(p.layout, content, layout_width);
+    build_plain_layout(p.layout, content, layout_width, base_font);
     if (count) {
       ++line_layouts;
       layout_bytes += content.size() + p.break_len;
     }
     p.layout_valid = true;
     return p.layout.lines().size();
+  }
+
+  void invalidate_all_layouts() {
+    for (Paragraph& p : paragraphs) {
+      p.layout = text::Layout{};
+      p.layout_valid = false;
+    }
+    lines_dirty = true;
+    all_layouts_valid = false;
+    line_layout_valid = false;
   }
 
   void parse_region(std::string_view region, size_t global_start,
@@ -295,11 +328,16 @@ struct TextArea::Impl {
     paragraphs.clear();
     parse_region(text, 0, true, paragraphs);
     for (Paragraph& p : paragraphs) layout_paragraph(p);
+    all_layouts_valid = true;
     rebuild_lines();
   }
 
   void ensure_width(const std::string& text, float width) {
     width = std::max(1.0f, width);
+    if (layout_width == width && all_layouts_valid) {
+      if (lines_dirty) rebuild_lines();
+      return;
+    }
     if (layout_width != width || paragraphs.empty()) {
       const bool had_paragraphs = !paragraphs.empty();
       layout_width = width;
@@ -308,6 +346,7 @@ struct TextArea::Impl {
         return;
       }
       for (Paragraph& p : paragraphs) p.layout_valid = false;
+      all_layouts_valid = false;
     }
     bool relaid = false;
     for (Paragraph& p : paragraphs) {
@@ -316,6 +355,7 @@ struct TextArea::Impl {
         relaid = true;
       }
     }
+    all_layouts_valid = true;
     if (relaid || lines_dirty) rebuild_lines();
   }
 
@@ -374,6 +414,7 @@ struct TextArea::Impl {
             static_cast<ptrdiff_t>(paragraphs[i].byte_start) + delta);
       }
     }
+    all_layouts_valid = true;
     rebuild_lines();
   }
 
@@ -438,6 +479,7 @@ struct TextArea::Impl {
     }
     content_height = y;
     lines_dirty = false;
+    line_layout_valid = false;
   }
 
   size_t line_at_y(float content_y) const {
@@ -501,7 +543,7 @@ struct TextArea::Impl {
   CaretGeometry caret_geometry(size_t pos, int side = 0) const {
     CaretGeometry out;
     if (paragraphs.empty() || lines.empty()) {
-      out.height = ui_line_height(area_font());
+      out.height = ui_line_height(base_font);
       return out;
     }
     const size_t pi = paragraph_for_position(pos);
@@ -520,7 +562,7 @@ struct TextArea::Impl {
     const float line_y = li < layout_lines.size() ? layout_lines[li].y : 0;
     const float line_h =
         li < layout_lines.size() ? layout_lines[li].height
-                                 : ui_line_height(area_font());
+                                 : ui_line_height(base_font);
     out.paragraph = pi;
     out.local_line = li;
     out.x = x_for_glyph_on_line(p.layout, li, glyph);
@@ -534,7 +576,7 @@ struct TextArea::Impl {
     CaretGeometry out;
     if (!composition_active || composition_paragraph >= paragraphs.size() ||
         lines.empty()) {
-      out.height = ui_line_height(area_font());
+      out.height = ui_line_height(base_font);
       return out;
     }
     const Paragraph& p = paragraphs[composition_paragraph];
@@ -548,7 +590,7 @@ struct TextArea::Impl {
     const float line_y = li < layout_lines.size() ? layout_lines[li].y : 0;
     const float line_h =
         li < layout_lines.size() ? layout_lines[li].height
-                                 : ui_line_height(area_font());
+                                 : ui_line_height(base_font);
     out.paragraph = composition_paragraph;
     out.local_line = li;
     out.x = x_for_glyph_on_line(p.layout, li, glyph);
@@ -608,7 +650,7 @@ struct TextArea::Impl {
     rebuild_lines();
   }
 
-  float line_height() const { return ui_line_height(area_font()); }
+  float line_height() const { return ui_line_height(base_font); }
 
   float max_scroll() const {
     const float viewport = std::max(0.0f, view_height - 2.0f * kPadY);
@@ -621,7 +663,244 @@ struct TextArea::Impl {
     scroll_offset = clamped;
     return true;
   }
+
+  ViewState view_state(const TextEditModel& edit) const {
+    return {edit.caret(), edit.anchor(), caret_side, scroll_offset};
+  }
+
+  bool view_state_equal(const ViewState& a, const ViewState& b) const {
+    return a.caret == b.caret && a.anchor == b.anchor &&
+           a.caret_side == b.caret_side && a.scroll == b.scroll;
+  }
+
+  static void mix_hash(uint64_t& h, uint64_t value) {
+    h ^= value;
+    h *= 1099511628211ull;
+  }
+
+  static void mix_float(uint64_t& h, float value) {
+    mix_hash(h, std::bit_cast<uint32_t>(value));
+  }
+
+  uint64_t compute_line_layout_value(float width) const {
+    uint64_t h = 1469598103934665603ull;
+    mix_float(h, width);
+    mix_float(h, base_font.size);
+    mix_hash(h, base_font.bold ? 1u : 0u);
+    mix_hash(h, base_font.monospace ? 1u : 0u);
+    mix_hash(h, base_font.italic ? 1u : 0u);
+    mix_hash(h, text_revision);
+    if (paragraphs.empty()) {
+      const float lh = ui_line_height(base_font);
+      mix_hash(h, 1);
+      mix_hash(h, 1);
+      mix_float(h, lh);
+      mix_hash(h, 0);
+      mix_hash(h, 0);
+      mix_hash(h, 0);
+      mix_float(h, 0.0f);
+      mix_float(h, lh);
+      mix_float(h, lh);
+      mix_hash(h, 1);
+      mix_float(h, 0.0f);
+      mix_float(h, lh);
+      return h;
+    }
+    mix_hash(h, static_cast<uint64_t>(paragraphs.size()));
+    mix_hash(h, static_cast<uint64_t>(lines.size()));
+    mix_float(h, content_height);
+    for (const Paragraph& p : paragraphs) {
+      mix_hash(h, static_cast<uint64_t>(p.byte_start));
+      mix_hash(h, static_cast<uint64_t>(p.byte_len));
+      mix_hash(h, static_cast<uint64_t>(p.break_len));
+      const auto& layout_lines = p.layout.lines();
+      const float full = p.layout.height();
+      const float first =
+          layout_lines.empty() ? ui_line_height(base_font)
+                               : layout_lines[0].height;
+      mix_float(h, p.layout_top);
+      mix_float(h, full);
+      mix_float(h, first);
+      mix_hash(h, static_cast<uint64_t>(layout_lines.size()));
+    }
+    for (const VisualLine& line : lines) {
+      mix_float(h, line.y);
+      mix_float(h, line.height);
+    }
+    return h;
+  }
+
+  uint64_t current_line_layout_value(float fallback_width) const {
+    if (line_layout_valid) return line_layout_value;
+    const float width =
+        layout_width > 0.0f ? layout_width : std::max(1.0f, fallback_width);
+    line_layout_value = compute_line_layout_value(width);
+    line_layout_valid = true;
+    return line_layout_value;
+  }
 };
+
+// Coalesces nested public/event calls so callbacks run once at the end of the
+// outermost operation; callbacks that remove the field stop the operation.
+struct TextArea::Operation {
+  explicit Operation(TextArea& a) : area(a), alive(a.impl_->alive) {
+    ++a.impl_->operation_depth;
+  }
+
+  ~Operation() {
+    if (!*alive) return;
+    Impl& impl = *area.impl_;
+    --impl.operation_depth;
+    if (impl.operation_depth == 0) area.finish_operation();
+  }
+
+  Operation(const Operation&) = delete;
+  Operation& operator=(const Operation&) = delete;
+
+  TextArea& area;
+  std::shared_ptr<bool> alive;
+};
+
+bool TextArea::has_pending_notifications() const {
+  const Impl& impl = *impl_;
+  const float actual_w = std::max(1.0f, size().w - 2.0f * kPadX);
+  if (on_line_layout_changed_) {
+    if (!impl.has_last_line) return true;
+    const float layout_w =
+        impl.layout_width > 0.0f ? impl.layout_width : actual_w;
+    if (layout_w == actual_w &&
+        impl.current_line_layout_value(actual_w) != impl.last_line_value) {
+      return true;
+    }
+  }
+  if (on_caret_scroll_changed_) {
+    if (!impl.has_last_view ||
+        !impl.view_state_equal(impl.view_state(edit_), impl.last_view)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void TextArea::schedule_pending_dispatch() {
+  Impl& impl = *impl_;
+  if (!has_pending_notifications()) return;
+  ++impl.notification_serial;
+  if (impl.notification_posted) return;
+  impl.notification_posted = true;
+  const auto alive = impl.alive;
+  TextArea* self = this;
+  post_to_ui([self, alive] {
+    if (!*alive) return;
+    Impl& impl = *self->impl_;
+    impl.notification_posted = false;
+    if (impl.frame_depth > 0) {
+      self->schedule_pending_dispatch();
+      return;
+    }
+    self->dispatch_notifications();
+  });
+}
+
+void TextArea::after_frame() {
+  Impl& impl = *impl_;
+  if (impl.operation_depth > 0) return;
+  if (!on_line_layout_changed_ && !on_caret_scroll_changed_) return;
+  const float actual_w = std::max(1.0f, size().w - 2.0f * kPadX);
+  const float layout_w =
+      impl.layout_width > 0.0f ? impl.layout_width : actual_w;
+  if (layout_w != actual_w) return;
+  if (has_pending_notifications()) schedule_pending_dispatch();
+}
+
+void TextArea::finish_operation() {
+  Impl& impl = *impl_;
+  if (impl.frame_depth > 0) {
+    if (has_pending_notifications()) schedule_pending_dispatch();
+    return;
+  }
+  dispatch_notifications();
+}
+
+void TextArea::dispatch_notifications() {
+  Impl& impl = *impl_;
+  if (impl.frame_depth > 0) {
+    schedule_pending_dispatch();
+    return;
+  }
+  if (impl.dispatching) {
+    impl.dispatch_requested = true;
+    return;
+  }
+  if (!on_line_layout_changed_ && !on_caret_scroll_changed_) return;
+  const auto alive = impl.alive;
+  impl.dispatching = true;
+  for (;;) {
+    if (!*alive) return;
+    Impl& cur = *impl_;
+    cur.dispatch_requested = false;
+    const float actual_w = std::max(1.0f, size().w - 2.0f * kPadX);
+    bool restart = false;
+    bool defer = false;
+
+    if (on_line_layout_changed_) {
+      const float layout_w =
+          cur.layout_width > 0.0f ? cur.layout_width : actual_w;
+      // Height probes at another width are not settled layout changes.
+      if (layout_w == actual_w) {
+        const uint64_t now = cur.current_line_layout_value(actual_w);
+        if (!cur.has_last_line) {
+          cur.last_line_value = now;
+          cur.has_last_line = true;
+        } else if (now != cur.last_line_value) {
+          cur.last_line_value = now;
+          const uint64_t serial = cur.notification_serial;
+          const auto cb = on_line_layout_changed_;
+          cb();
+          if (!*alive) return;
+          if (cur.notification_serial != serial)
+            defer = true;
+          else if (cur.dispatch_requested)
+            restart = true;
+        }
+      }
+    } else {
+      cur.has_last_line = false;
+    }
+    if (defer) break;
+    if (restart) continue;
+    if (!*alive) return;
+
+    if (on_caret_scroll_changed_) {
+      const Impl::ViewState now = cur.view_state(edit_);
+      if (!cur.has_last_view) {
+        cur.last_view = now;
+        cur.has_last_view = true;
+      } else if (!cur.view_state_equal(now, cur.last_view)) {
+        cur.last_view = now;
+        const uint64_t serial = cur.notification_serial;
+        const auto cb = on_caret_scroll_changed_;
+        cb();
+        if (!*alive) return;
+        if (cur.notification_serial != serial)
+          defer = true;
+        else if (cur.dispatch_requested)
+          restart = true;
+      }
+    } else {
+      cur.has_last_view = false;
+    }
+    if (defer) break;
+    if (restart) continue;
+    if (cur.dispatch_requested) continue;
+    break;
+  }
+  if (!*alive) return;
+  Impl& cur = *impl_;
+  if (!on_line_layout_changed_) cur.has_last_line = false;
+  if (!on_caret_scroll_changed_) cur.has_last_view = false;
+  cur.dispatching = false;
+}
 
 TextArea::TextArea() : clipboard_(&Clipboard::instance()), impl_(new Impl) {}
 
@@ -629,12 +908,128 @@ TextArea::~TextArea() {
   if (blink_timer_) cancel_timer(blink_timer_);
 }
 
+FontSpec TextArea::base_font() const { return impl_->base_font; }
+
+std::optional<Color> TextArea::base_color() const {
+  return impl_->base_color;
+}
+
+void TextArea::set_base_style(FontSpec font, std::optional<Color> color) {
+  if (!std::isfinite(font.size) || font.size <= 0.0f) return;
+  Impl& impl = *impl_;
+  const bool font_changed = !font_equal(font, impl.base_font);
+  if (!font_changed && color == impl.base_color) return;
+  if (!font_changed) {
+    impl.base_color = color;
+    invalidate();
+    return;
+  }
+  Operation op(*this);
+
+  const Size s = size();
+  const float content_w = std::max(1.0f, s.w - 2.0f * kPadX);
+  impl.view_height = s.h;
+  impl.last_view_width = s.w;
+  impl.last_view_height = s.h;
+  impl.ensure_width(edit_.text(), content_w);
+  if (impl.lines_dirty) impl.rebuild_lines();
+
+  const float viewport = std::max(0.0f, s.h - 2.0f * kPadY);
+  bool caret_was_visible = false;
+  if (!impl.paragraphs.empty() && !impl.lines.empty()) {
+    const Impl::CaretGeometry caret =
+        impl.composition_active
+            ? impl.composition_caret_geometry(composition_.caret)
+            : impl.caret_geometry(edit_.caret(), impl.caret_side);
+    caret_was_visible = caret.content_y >= impl.scroll_offset &&
+                        caret.content_y + caret.height <=
+                            impl.scroll_offset + viewport;
+  }
+
+  struct ScrollAnchor {
+    bool valid = false;
+    size_t paragraph = 0;
+    size_t byte = 0;
+    float offset = 0;
+  };
+  ScrollAnchor anchor;
+  if (!caret_was_visible && !impl.lines.empty()) {
+    const float visible_top = impl.scroll_offset - kPadY;
+    size_t line_index = 0;
+    if (visible_top > 0.0f) {
+      size_t lo = 0;
+      size_t hi = impl.lines.size();
+      while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (impl.lines[mid].y + impl.lines[mid].height <= visible_top)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      line_index = std::min(lo, impl.lines.size() - 1);
+    }
+    const Impl::VisualLine& line = impl.lines[line_index];
+    anchor.valid = true;
+    anchor.paragraph = line.paragraph;
+    anchor.byte = line.byte_start;
+    anchor.offset = visible_top - line.y;
+  }
+
+  const auto height_now = [&] {
+    const size_t visual = std::max<size_t>(1, impl.lines.size());
+    const int lines = static_cast<int>(std::clamp<size_t>(
+        visual, static_cast<size_t>(min_lines_),
+        static_cast<size_t>(max_lines_)));
+    return static_cast<float>(lines) * impl.line_height() + 2.0f * kPadY;
+  };
+  View* pv = parent();
+  const float old_height = pv ? height_now() : 0.0f;
+
+  impl.base_font = font;
+  impl.base_color = color;
+  impl.invalidate_all_layouts();
+  impl.ensure_width(edit_.text(), content_w);
+  impl.has_desired_x = false;
+  impl.caret_side = 0;
+  impl.follow_caret_pending = false;
+  const float new_height = pv ? height_now() : 0.0f;
+
+  const auto anchor_scroll = [&]() -> float {
+    if (!anchor.valid || anchor.paragraph >= impl.paragraphs.size())
+      return impl.scroll_offset;
+    const Impl::Paragraph& p = impl.paragraphs[anchor.paragraph];
+    const size_t local_byte =
+        anchor.byte > p.byte_start
+            ? std::min(anchor.byte - p.byte_start, p.byte_len)
+            : 0;
+    const uint32_t glyph = impl.glyph_for_local_byte(p, local_byte);
+    const size_t local_line = line_for_glyph(p.layout, glyph);
+    const float line_y = p.layout_top + p.layout.lines()[local_line].y;
+    const float line_h = p.layout.lines()[local_line].height;
+    float offset = anchor.offset;
+    if (offset > line_h) offset = std::max(0.0f, line_h - 1.0f);
+    return line_y + offset + kPadY;
+  };
+
+  if (caret_was_visible)
+    scroll_to_caret();
+  else if (anchor.valid)
+    impl.set_scroll(anchor_scroll());
+  else
+    impl.set_scroll(impl.scroll_offset);
+
+  if (pv && std::fabs(new_height - old_height) > 0.01f) pv->layout();
+  invalidate();
+}
+
 void TextArea::set_text(std::string text) {
+  Operation op(*this);
   const std::string normalized = normalize_newlines(text);
   const bool changed = edit_.text() != normalized;
   edit_.set_text(normalized);
+  if (changed) ++impl_->text_revision;
   impl_->scroll_offset = 0;
-  impl_->click_count = 0;
+  if (RootView* r = root()) r->reset_click_count(this);
   impl_->has_desired_x = false;
   impl_->caret_side = 0;
   layout_changed();
@@ -646,14 +1041,22 @@ void TextArea::set_text(std::string text) {
 const std::string& TextArea::text() const { return edit_.text(); }
 
 void TextArea::set_placeholder(std::string text) {
-  const bool changed = placeholder_ != text;
+  const std::string old_name = a11y_name();
   placeholder_ = std::move(text);
-  if (changed) a11y::notify(*this, a11y::Change::Name);
+  if (a11y_name() != old_name) a11y::notify(*this, a11y::Change::Name);
   if (edit_.text().empty()) invalidate();
+}
+
+void TextArea::set_accessible_name(std::string name) {
+  if (accessible_name_ == name) return;
+  const std::string old_name = a11y_name();
+  accessible_name_ = std::move(name);
+  if (a11y_name() != old_name) a11y::notify(*this, a11y::Change::Name);
 }
 
 void TextArea::set_enabled(bool enabled) {
   if (enabled_ == enabled) return;
+  Operation op(*this);
   enabled_ = enabled;
   if (!enabled_) {
     impl_->dragging = false;
@@ -664,6 +1067,7 @@ void TextArea::set_enabled(bool enabled) {
 }
 
 void TextArea::set_min_lines(int lines) {
+  Operation op(*this);
   const float before = preferred_height_for_width(size().w);
   min_lines_ = std::max(1, lines);
   if (max_lines_ < min_lines_) max_lines_ = min_lines_;
@@ -673,6 +1077,7 @@ void TextArea::set_min_lines(int lines) {
 }
 
 void TextArea::set_max_lines(int lines) {
+  Operation op(*this);
   const float before = preferred_height_for_width(size().w);
   max_lines_ = std::max(1, lines);
   if (min_lines_ > max_lines_) min_lines_ = max_lines_;
@@ -683,6 +1088,29 @@ void TextArea::set_max_lines(int lines) {
 
 void TextArea::set_on_changed(std::function<void(const std::string&)> cb) {
   on_changed_ = std::move(cb);
+}
+
+void TextArea::set_on_caret_scroll_changed(std::function<void()> cb) {
+  const bool had = static_cast<bool>(on_caret_scroll_changed_);
+  on_caret_scroll_changed_ = std::move(cb);
+  if (on_caret_scroll_changed_ && !had) {
+    impl_->last_view = impl_->view_state(edit_);
+    impl_->has_last_view = true;
+  } else if (!on_caret_scroll_changed_) {
+    impl_->has_last_view = false;
+  }
+}
+
+void TextArea::set_on_line_layout_changed(std::function<void()> cb) {
+  const bool had = static_cast<bool>(on_line_layout_changed_);
+  on_line_layout_changed_ = std::move(cb);
+  if (on_line_layout_changed_ && !had) {
+    const float actual_w = std::max(1.0f, size().w - 2.0f * kPadX);
+    impl_->last_line_value = impl_->current_line_layout_value(actual_w);
+    impl_->has_last_line = true;
+  } else if (!on_line_layout_changed_) {
+    impl_->has_last_line = false;
+  }
 }
 
 void TextArea::set_on_submit(std::function<void(const std::string&)> cb) {
@@ -697,6 +1125,7 @@ TextArea::Range TextArea::selection() const {
 size_t TextArea::caret() const { return edit_.caret(); }
 
 void TextArea::select_all() {
+  Operation op(*this);
   edit_.select_all();
   impl_->caret_side = 0;
   impl_->follow_caret_pending = true;
@@ -709,7 +1138,9 @@ bool TextArea::can_undo() const { return edit_.can_undo(); }
 bool TextArea::can_redo() const { return edit_.can_redo(); }
 
 void TextArea::undo() {
+  Operation op(*this);
   if (!edit_.undo()) return;
+  ++impl_->text_revision;
   impl_->has_desired_x = false;
   impl_->caret_side = 0;
   layout_changed();
@@ -718,7 +1149,9 @@ void TextArea::undo() {
 }
 
 void TextArea::redo() {
+  Operation op(*this);
   if (!edit_.redo()) return;
+  ++impl_->text_revision;
   impl_->has_desired_x = false;
   impl_->caret_side = 0;
   layout_changed();
@@ -727,6 +1160,90 @@ void TextArea::redo() {
 }
 
 float TextArea::scroll_offset() const { return impl_->scroll_offset; }
+
+std::vector<TextArea::LogicalLine> TextArea::visible_lines() const {
+  auto* self = const_cast<TextArea*>(this);
+  const Impl& impl = *self->impl_;
+  if (impl.paragraphs.empty() && self->edit_.text().empty()) {
+    const float field_h = size().h;
+    if (field_h <= 0.0f) return {};
+    const float lh = ui_line_height(impl.base_font);
+    const float top = kPadY - impl.scroll_offset;
+    if (top + lh <= 0.0f || top >= field_h) return {};
+    return {{0, 0, top, lh, lh}};
+  }
+  const float actual_w = std::max(1.0f, size().w - 2.0f * kPadX);
+  self->impl_->ensure_width(self->edit_.text(), actual_w);
+  const Impl& current = *self->impl_;
+  if (current.paragraphs.empty()) return {};
+  const float field_h = size().h;
+  if (field_h <= 0.0f) return {};
+  const float visible_top = current.scroll_offset - kPadY;
+  const float visible_bottom = visible_top + field_h;
+  // Binary search the first logical line ending below the viewport top.
+  size_t lo = 0;
+  size_t hi = current.paragraphs.size();
+  while (lo < hi) {
+    const size_t mid = (lo + hi) / 2;
+    const Impl::Paragraph& p = current.paragraphs[mid];
+    if (p.layout_top + p.layout.height() <= visible_top)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  std::vector<LogicalLine> out;
+  for (size_t i = lo; i < current.paragraphs.size(); ++i) {
+    const Impl::Paragraph& p = current.paragraphs[i];
+    if (p.layout_top >= visible_bottom) break;
+    const auto& rows = p.layout.lines();
+    LogicalLine line;
+    line.index = i;
+    line.byte_offset = p.byte_start;
+    line.top = kPadY + p.layout_top - current.scroll_offset;
+    line.height = p.layout.height();
+    line.first_row_height =
+        rows.empty() ? ui_line_height(current.base_font) : rows[0].height;
+    out.push_back(line);
+  }
+  return out;
+}
+
+size_t TextArea::logical_line_count() const {
+  const Impl& impl = *impl_;
+  if (impl.paragraphs.empty()) return 1;
+  return impl.paragraphs.size();
+}
+
+size_t TextArea::logical_line_at(size_t byte_offset) const {
+  const Impl& impl = *impl_;
+  if (impl.paragraphs.empty()) return 0;
+  size_t lo = 0;
+  size_t hi = impl.paragraphs.size();
+  while (lo < hi) {
+    const size_t mid = (lo + hi) / 2;
+    if (impl.paragraphs[mid].byte_start <= byte_offset)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo == 0) return 0;
+  return std::min(lo - 1, impl.paragraphs.size() - 1);
+}
+
+void TextArea::scroll_to_line(size_t index) {
+  Operation op(*this);
+  Impl& impl = *impl_;
+  impl.view_height = size().h;
+  const float content_w = std::max(1.0f, size().w - 2.0f * kPadX);
+  impl.ensure_width(edit_.text(), content_w);
+  if (impl.paragraphs.empty()) return;
+  const size_t target =
+      std::min(index, impl.paragraphs.size() - 1);
+  const float offset = impl.paragraphs[target].layout_top;
+  impl.follow_caret_pending = false;
+  if (impl.set_scroll(offset)) invalidate();
+}
+
 size_t TextArea::line_layouts() const { return impl_->line_layouts; }
 size_t TextArea::layout_bytes() const { return impl_->layout_bytes; }
 void TextArea::reset_layout_counters() {
@@ -738,17 +1255,21 @@ void TextArea::reset_scan_steps() { edit_.reset_scan_steps(); }
 
 float TextArea::preferred_height_for_width(float width) const {
   auto* self = const_cast<TextArea*>(this);
+  ++self->impl_->frame_depth;
   const float content_w = std::max(1.0f, width - 2.0f * kPadX);
   self->impl_->ensure_width(self->edit_.text(), content_w);
   const size_t visual_lines = std::max<size_t>(1, self->impl_->lines.size());
   const int lines = static_cast<int>(
       std::clamp<size_t>(visual_lines, static_cast<size_t>(self->min_lines_),
                          static_cast<size_t>(self->max_lines_)));
-  return static_cast<float>(lines) * self->impl_->line_height() +
-         2.0f * kPadY;
+  const float result = static_cast<float>(lines) * self->impl_->line_height() +
+                       2.0f * kPadY;
+  if (--self->impl_->frame_depth == 0) self->after_frame();
+  return result;
 }
 
 void TextArea::layout() {
+  ++impl_->frame_depth;
   const Size s = size();
   const bool size_changed =
       s.w != impl_->last_view_width || s.h != impl_->last_view_height;
@@ -760,6 +1281,7 @@ void TextArea::layout() {
   impl_->set_scroll(impl_->scroll_offset);
   if (size_changed || impl_->follow_caret_pending) scroll_to_caret();
   View::layout();
+  if (--impl_->frame_depth == 0) after_frame();
 }
 
 void TextArea::on_focus() {
@@ -779,7 +1301,7 @@ void TextArea::on_focus() {
 void TextArea::on_blur() {
   focused_ = false;
   impl_->dragging = false;
-  impl_->click_count = 0;
+  if (RootView* r = root()) r->reset_click_count(this);
   impl_->has_desired_x = false;
   if (blink_timer_) {
     cancel_timer(blink_timer_);
@@ -797,6 +1319,7 @@ void TextArea::reset_blink() {
 }
 
 void TextArea::ime_composition_begin() {
+  Operation op(*this);
   composing_ = true;
   composition_ = {};
   const float content_w = std::max(1.0f, size().w - 2.0f * kPadX);
@@ -811,6 +1334,7 @@ void TextArea::ime_composition_begin() {
 }
 
 void TextArea::ime_composition_update(const IMEComposition& comp) {
+  Operation op(*this);
   const auto height_now = [&] {
     const size_t visual_lines = std::max<size_t>(1, impl_->lines.size());
     const int lines = static_cast<int>(std::clamp<size_t>(
@@ -836,6 +1360,7 @@ void TextArea::ime_composition_update(const IMEComposition& comp) {
 }
 
 void TextArea::ime_composition_commit(std::string_view utf8) {
+  Operation op(*this);
   composing_ = false;
   composition_ = {};
   impl_->clear_composition();
@@ -846,6 +1371,7 @@ void TextArea::ime_composition_commit(std::string_view utf8) {
 
 void TextArea::ime_composition_cancel() {
   if (!composing_ && !impl_->composition_active) return;
+  Operation op(*this);
   composing_ = false;
   composition_ = {};
   impl_->clear_composition();
@@ -967,6 +1493,7 @@ size_t TextArea::index_at(const Point& pos) {
 
 bool TextArea::on_mouse(const MouseEvent& e) {
   if (!enabled_) return false;
+  Operation op(*this);
   impl_->view_height = size().h;
   if (e.kind == MouseKind::Wheel) {
     const float before = impl_->scroll_offset;
@@ -982,26 +1509,12 @@ bool TextArea::on_mouse(const MouseEvent& e) {
   if (e.kind == MouseKind::Down && e.button == MouseButton::Left) {
     if (impl_->composition_active) ime_composition_cancel();
     reset_blink();
-    const auto now = std::chrono::steady_clock::now();
-    const auto elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - impl_->last_click_time)
-            .count();
-    const bool near =
-        std::fabs(e.pos.x - impl_->last_click_pos.x) < kClickSlop &&
-        std::fabs(e.pos.y - impl_->last_click_pos.y) < kClickSlop;
-    if (elapsed <= kDoubleClickMs && near) {
-      impl_->click_count = std::min(3, impl_->click_count + 1);
-    } else {
-      impl_->click_count = 1;
-    }
-    impl_->last_click_pos = e.pos;
-    impl_->last_click_time = now;
+    const int click_count = std::max(1, e.click_count);
     impl_->has_desired_x = false;
     impl_->ensure_width(edit_.text(),
                         std::max(1.0f, size().w - 2.0f * kPadX));
     const Impl::CaretPosition hit = impl_->byte_at(e.pos.x, e.pos.y);
-    if (impl_->click_count == 2) {
+    if (click_count == 2) {
       const TextEditModel::Range word = edit_.word_range(hit.byte);
       edit_.set_selection(word.begin, word.end);
       impl_->caret_side = 0;
@@ -1011,7 +1524,7 @@ bool TextArea::on_mouse(const MouseEvent& e) {
       invalidate();
       return true;
     }
-    if (impl_->click_count >= 3) {
+    if (click_count >= 3) {
       const size_t li = impl_->line_at_y(e.pos.y - kPadY + impl_->scroll_offset);
       if (!impl_->lines.empty()) {
         const Impl::VisualLine& vl = impl_->lines[li];
@@ -1082,6 +1595,18 @@ bool TextArea::on_key(const KeyEvent& e) {
     if (!*alive) return true;
   }
   reset_blink();
+  if (e.kind == KeyKind::Down && e.vk == kKeyEnter) {
+    const bool submit = submit_on_enter_ ? !e.shift : e.shift;
+    if (submit) {
+      if (on_submit_) {
+        const auto cb = on_submit_;
+        const std::string submitted = edit_.text();
+        cb(submitted);
+      }
+      return true;
+    }
+  }
+  Operation op(*this);
   if (e.kind == KeyKind::Char) {
     if (e.ch >= 0x20 && e.ch != 0x7F && !e.ctrl && !e.accel) {
       std::string tmp;
@@ -1112,6 +1637,7 @@ bool TextArea::on_key(const KeyEvent& e) {
   switch (e.vk) {
     case kKeyBackspace:
       if (edit_.backspace()) {
+        ++impl_->text_revision;
         impl_->has_desired_x = false;
         layout_changed();
         scroll_to_caret();
@@ -1120,6 +1646,7 @@ bool TextArea::on_key(const KeyEvent& e) {
       return true;
     case kKeyDelete:
       if (edit_.delete_forward()) {
+        ++impl_->text_revision;
         impl_->has_desired_x = false;
         layout_changed();
         scroll_to_caret();
@@ -1211,17 +1738,9 @@ bool TextArea::on_key(const KeyEvent& e) {
     case kKeyPageDown:
       return handle_page(1, e.shift);
     case kKeyEnter: {
-      const bool submit = submit_on_enter_ ? !e.shift : e.shift;
-      if (submit) {
-        if (on_submit_) {
-          const auto cb = on_submit_;
-          const std::string submitted = edit_.text();
-          cb(submitted);
-        }
-        return true;
-      }
       impl_->has_desired_x = false;
       if (edit_.insert_text("\n", false)) {
+        ++impl_->text_revision;
         layout_changed();
         scroll_to_caret();
         changed();
@@ -1237,12 +1756,17 @@ bool TextArea::on_key(const KeyEvent& e) {
 }
 
 void TextArea::on_paint(Canvas& canvas) {
+  ++impl_->frame_depth;
   const ThemeColors& theme = Theme::colors();
   const Size s = size();
   impl_->view_height = s.h;
   widget_style::paint_sunken_field(canvas, {0, 0, s.w, s.h}, focused_,
                                    enabled_);
-  const Color text_color = enabled_ ? theme.text : theme.text_disabled;
+  const Color text_color =
+      enabled_ ? (impl_->base_color ? *impl_->base_color : theme.text)
+               : theme.text_disabled;
+  const Color placeholder_color =
+      enabled_ ? theme.text_dim : theme.text_disabled;
   const float content_w = std::max(1.0f, s.w - 2.0f * kPadX);
   impl_->ensure_width(edit_.text(), content_w);
 
@@ -1252,8 +1776,8 @@ void TextArea::on_paint(Canvas& canvas) {
   if (edit_.text().empty() && !composing_) {
     if (!placeholder_.empty()) {
       const float baseline = kPadY + impl_->line_height() * 0.8f;
-      canvas.draw_text(placeholder_, {kPadX, baseline}, kFontSize,
-                       enabled_ ? theme.text_dim : theme.text_disabled);
+      canvas.draw_text(placeholder_, {kPadX, baseline}, impl_->base_font,
+                       placeholder_color);
     }
   } else {
     const Range sel = selection();
@@ -1322,16 +1846,18 @@ void TextArea::on_paint(Canvas& canvas) {
     const Rect root_caret = caret_rect_at(composition_.caret, false);
     const Point local = point_from_root({root_caret.x, root_caret.y});
     canvas.stroke_line({local.x, local.y + 2},
-                       {local.x, local.y + root_caret.h - 2}, theme.text,
+                       {local.x, local.y + root_caret.h - 2}, text_color,
                        1.0f);
   }
   canvas.pop_clip();
+  if (--impl_->frame_depth == 0) after_frame();
 }
 
 bool TextArea::a11y_perform(a11y::Action action, std::string_view value,
                             double number) {
   if (action == a11y::Action::SetValue) {
     if (!enabled_) return false;
+    Operation op(*this);
     set_text(std::string(value));
     changed();
     return true;
@@ -1415,6 +1941,7 @@ void TextArea::cut_selection() {
   copy_selection();
   if (impl_->composition_active) impl_->clear_composition();
   if (edit_.erase_selection()) {
+    ++impl_->text_revision;
     impl_->has_desired_x = false;
     layout_changed();
     scroll_to_caret();
@@ -1439,6 +1966,7 @@ void TextArea::insert_typed(std::string_view utf8, bool coalesce) {
   }
   if (impl_->composition_active) impl_->clear_composition();
   if (!edit_.insert_text(inserted, coalesce)) return;
+  ++impl_->text_revision;
   impl_->has_desired_x = false;
   layout_changed();
   scroll_to_caret();
@@ -1446,6 +1974,7 @@ void TextArea::insert_typed(std::string_view utf8, bool coalesce) {
 }
 
 bool TextArea::replace(Range range, std::string_view utf8) {
+  Operation op(*this);
   std::string normalized;
   std::string_view inserted = utf8;
   if (utf8.find('\r') != std::string_view::npos) {
@@ -1454,6 +1983,7 @@ bool TextArea::replace(Range range, std::string_view utf8) {
   }
   if (composing_ || impl_->composition_active) ime_composition_cancel();
   if (!edit_.replace_range(range.begin, range.end, inserted)) return false;
+  ++impl_->text_revision;
   impl_->has_desired_x = false;
   layout_changed();
   scroll_to_caret();
@@ -1462,6 +1992,7 @@ bool TextArea::replace(Range range, std::string_view utf8) {
 }
 
 void TextArea::set_caret(size_t pos, bool selecting) {
+  Operation op(*this);
   edit_.set_caret(pos, selecting);
   impl_->has_desired_x = false;
   impl_->caret_side = 0;

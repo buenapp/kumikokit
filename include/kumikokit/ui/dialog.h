@@ -18,6 +18,8 @@ class DialogLayer : public OverlayLayer {
   struct Options {
     Size panel_size{360, 140};
     bool cancellable = true;  // Escape closes
+    std::string name;
+    std::string description;
   };
 
   DialogLayer(std::unique_ptr<View> panel, Options opts);
@@ -30,10 +32,25 @@ class DialogLayer : public OverlayLayer {
 
   View* panel() const { return panel_; }
 
+  void set_accessible_name(std::string name);
+  const std::string& accessible_name() const { return opts_.name; }
+  void set_accessible_description(std::string description);
+  const std::string& accessible_description() const {
+    return opts_.description;
+  }
+
   // Recenters the panel when the root changes size.
   void on_root_resized(Size root_size) override;
 
   bool on_key(const KeyEvent& e) override;
+
+  bool a11y_exposed() const override { return true; }
+  a11y::Role a11y_role() const override { return a11y::Role::Dialog; }
+  std::string a11y_name() const override { return opts_.name; }
+  std::string a11y_description() const override {
+    return opts_.description;
+  }
+  bool a11y_modal() const override { return true; }
 
  protected:
   View* hit_content(Point p) override;

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kumikokit/a11y.h"
@@ -41,6 +42,10 @@ class WindowDelegate {
   virtual void on_resize(Size /*logical_size*/) {}
   virtual void on_mouse(const MouseEvent& /*e*/) {}
   virtual void on_key(const KeyEvent& /*e*/) {}
+  // Called before a focused input method consumes a key event. Updates the
+  // held-Space state and returns true when the Space text inserted for this
+  // repeated key belongs to a Space press that moved focus and must drop.
+  virtual bool note_ime_key(const KeyEvent& /*e*/) { return false; }
   // Called when the OS accessibility system queries the owner-drawn
   // content; the backend wraps the result in its native window element.
   virtual a11y::Node on_a11y_snapshot() { return {}; }
@@ -70,6 +75,9 @@ class Window {
 
   virtual void show() = 0;
   virtual void close() = 0;
+  // Changes the window title. Invalid UTF-8 and embedded NUL bytes become
+  // U+FFFD. Safe before show() and after the window has closed.
+  virtual void set_title(std::string_view /*title*/) {}
   // Schedules one repaint of the whole client area; calls made before it
   // happens coalesce.
   virtual void invalidate() = 0;

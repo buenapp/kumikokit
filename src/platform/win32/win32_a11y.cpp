@@ -16,7 +16,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "kumikokit/app.h"
 #include "kumikokit/window.h"
+
+#ifndef UIA_IsDialogPropertyId
+#define UIA_IsDialogPropertyId 30174
+#endif
 
 namespace kumiko {
 namespace {
@@ -81,6 +86,14 @@ RECT node_screen_rect(HWND hwnd, const a11y::Node& node) {
   return RECT{tl.x, tl.y, br.x, br.y};
 }
 
+const a11y::Node* find_focused_node(const a11y::Node& node) {
+  if (node.focused) return &node;
+  for (const a11y::Node& child : node.children) {
+    if (const a11y::Node* hit = find_focused_node(child)) return hit;
+  }
+  return nullptr;
+}
+
 class NodeProvider;
 class RootProvider;
 
@@ -127,6 +140,11 @@ class RootProvider final : public IRawElementProviderSimple,
  public:
   RootProvider(HWND hwnd, WindowDelegate& delegate)
       : hwnd_(hwnd), delegate_(&delegate) {
+    // Embedded child windows are always considered focused; top-level
+    // windows follow WM_SETFOCUS and WM_KILLFOCUS.
+    track_window_focus_ =
+        (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) == 0;
+    window_focused_ = !track_window_focus_ || ::GetFocus() == hwnd;
     live_roots().push_back(this);
   }
 
@@ -134,6 +152,8 @@ class RootProvider final : public IRawElementProviderSimple,
   void disconnect() {
     available_ = false;
     delegate_ = nullptr;
+    window_focus_pending_ = false;
+    window_focused_ = false;
     release_tree();
   }
 
@@ -192,6 +212,23 @@ class RootProvider final : public IRawElementProviderSimple,
         out->vt = VT_I4;
         out->lVal = UIA_PaneControlTypeId;
         return S_OK;
+      case UIA_NamePropertyId: {
+        const int len = GetWindowTextLengthW(hwnd_);
+        std::wstring title;
+        if (len > 0) {
+          title.resize(static_cast<size_t>(len) + 1);
+          const int got = GetWindowTextW(hwnd_, title.data(), len + 1);
+          if (got > 0) title.resize(static_cast<size_t>(got));
+          else title.clear();
+        }
+        out->vt = VT_BSTR;
+        out->bstrVal = title.empty()
+                           ? SysAllocString(L"")
+                           : SysAllocStringLen(
+                                 title.data(),
+                                 static_cast<UINT>(title.size()));
+        return S_OK;
+      }
       case UIA_IsContentElementPropertyId:
       case UIA_IsControlElementPropertyId:
         out->vt = VT_BOOL;
@@ -274,7 +311,29 @@ class RootProvider final : public IRawElementProviderSimple,
   void dispatch_batch(const a11y::Node& fresh,
                       const std::vector<a11y::ChangeEvent>& events,
                       const NodeSnapshotMap& old_nodes);
+  void record_current_focus();
+  void record_focus_from_tree(const a11y::Node& tree);
+  void mark_focus_unknown();
+  bool focus_known() const { return reported_focus_known_; }
   bool active() const { return available_ && delegate_ != nullptr; }
+  bool window_has_focus() const {
+    return active() && (!track_window_focus_ || window_focused_);
+  }
+  void set_window_focused(bool focused) {
+    if (track_window_focus_) window_focused_ = focused;
+  }
+  void request_window_focus(uint64_t request_id) {
+    if (!track_window_focus_ || !active()) return;
+    window_focused_ = true;
+    window_focus_pending_ = true;
+    window_focus_request_id_ = request_id;
+  }
+  void cancel_window_focus() {
+    window_focus_pending_ = false;
+    window_focus_request_id_ = 0;
+  }
+  void flush_window_focus(uint64_t request_id);
+  void announce_window_focus();
 
  private:
   ~RootProvider();
@@ -291,6 +350,13 @@ class RootProvider final : public IRawElementProviderSimple,
   bool registry_owned_ = true;
   bool built_ = false;
   bool stale_ = false;
+  bool reported_focus_known_ = false;
+  uint64_t reported_focus_id_ = 0;
+  size_t reported_focus_index_ = 0;
+  bool track_window_focus_ = true;
+  bool window_focused_ = false;
+  bool window_focus_pending_ = false;
+  uint64_t window_focus_request_id_ = 0;
   std::vector<NodeProvider*> kids_;
 };
 
@@ -423,6 +489,17 @@ class NodeProvider final : public IRawElementProviderSimple,
       case UIA_IsEnabledPropertyId:
         out->vt = VT_BOOL;
         out->boolVal = node_.enabled ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+      case UIA_IsPasswordPropertyId:
+        if (node_.role == a11y::Role::TextField) {
+          out->vt = VT_BOOL;
+          out->boolVal = node_.password ? VARIANT_TRUE : VARIANT_FALSE;
+        }
+        return S_OK;
+      case UIA_IsDialogPropertyId:
+        out->vt = VT_BOOL;
+        out->boolVal =
+            node_.role == a11y::Role::Dialog ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
       case UIA_HasKeyboardFocusPropertyId:
         out->vt = VT_BOOL;
@@ -576,16 +653,18 @@ class NodeProvider final : public IRawElementProviderSimple,
   HRESULT STDMETHODCALLTYPE GetRuntimeId(SAFEARRAY** out) override {
     *out = nullptr;
     if (!usable()) return UIA_E_ELEMENTNOTAVAILABLE;
-    *out = SafeArrayCreateVector(VT_I4, 0, 3);
+    *out = SafeArrayCreateVector(VT_I4, 0, 4);
     if (!*out) return E_OUTOFMEMORY;
-    LONG i0 = 0, i1 = 1, i2 = 2;
+    LONG i0 = 0, i1 = 1, i2 = 2, i3 = 3;
     LONG tag = UiaAppendRuntimeId;
     LONG lo = static_cast<LONG>(static_cast<uint32_t>(node_.id & 0xffffffffu));
     LONG hi =
         static_cast<LONG>(static_cast<uint32_t>((node_.id >> 32) & 0xffffffffu));
+    LONG revision = runtime_revision_;
     SafeArrayPutElement(*out, &i0, &tag);
     SafeArrayPutElement(*out, &i1, &lo);
     SafeArrayPutElement(*out, &i2, &hi);
+    SafeArrayPutElement(*out, &i3, &revision);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE
@@ -783,6 +862,7 @@ class NodeProvider final : public IRawElementProviderSimple,
     }
     return true;
   }
+  void bump_runtime_revision() { ++runtime_revision_; }
   void make_unavailable() {
     available_ = false;
     parent_ = nullptr;
@@ -810,6 +890,7 @@ class NodeProvider final : public IRawElementProviderSimple,
   size_t index_;           // within parent's child list
   bool available_ = true;
   LONG refs_ = 1;          // owned by parent/root until tree removal
+  LONG runtime_revision_ = 0;
   a11y::Node node_;
   std::vector<NodeProvider*> kids_;
 
@@ -830,6 +911,79 @@ void RootProvider::release_tree() {
   }
   built_ = true;
   stale_ = false;
+  window_focus_pending_ = false;
+  window_focus_request_id_ = 0;
+  mark_focus_unknown();
+}
+
+void RootProvider::record_focus_from_tree(const a11y::Node& tree) {
+  if (!active()) {
+    mark_focus_unknown();
+    return;
+  }
+  const a11y::Node* focused = find_focused_node(tree);
+  reported_focus_known_ = true;
+  reported_focus_id_ = focused ? focused->id : 0;
+  reported_focus_index_ = focused ? focused->index_in_set : 0;
+}
+
+void RootProvider::record_current_focus() {
+  record_focus_from_tree(snapshot_tree());
+}
+
+void RootProvider::mark_focus_unknown() {
+  reported_focus_known_ = false;
+  reported_focus_id_ = 0;
+  reported_focus_index_ = 0;
+}
+
+void RootProvider::flush_window_focus(uint64_t request_id) {
+  if (!active() || !window_focus_pending_ ||
+      window_focus_request_id_ != request_id)
+    return;
+  if (!window_has_focus()) {
+    cancel_window_focus();
+    return;
+  }
+  announce_window_focus();
+}
+
+void RootProvider::announce_window_focus() {
+  if (!window_has_focus() || ::GetFocus() != hwnd_) {
+    cancel_window_focus();
+    return;
+  }
+  if (!built_ || stale_) {
+    a11y::Node tree = snapshot_tree();
+    if (!active()) {
+      cancel_window_focus();
+      return;
+    }
+    reconcile_from(tree);
+  }
+  if (!window_has_focus() || ::GetFocus() != hwnd_) {
+    cancel_window_focus();
+    return;
+  }
+  NodeProvider* focused = focused_child();
+  const uint64_t focused_id = focused ? focused->node().id : 0;
+  const size_t focused_index =
+      focused ? focused->node().index_in_set : 0;
+  window_focus_pending_ = false;
+  window_focus_request_id_ = 0;
+  reported_focus_known_ = true;
+  reported_focus_id_ = focused_id;
+  reported_focus_index_ = focused_index;
+  IRawElementProviderSimple* provider = nullptr;
+  if (focused) {
+    focused->AddRef();
+    provider = static_cast<IRawElementProviderSimple*>(focused);
+  } else {
+    AddRef();
+    provider = static_cast<IRawElementProviderSimple*>(this);
+  }
+  UiaRaiseAutomationEvent(provider, UIA_AutomationFocusChangedEventId);
+  provider->Release();
 }
 
 const std::vector<NodeProvider*>& RootProvider::children() {
@@ -994,6 +1148,20 @@ void RootProvider::dispatch_batch(
     const a11y::Node& fresh, const std::vector<a11y::ChangeEvent>& events,
     const NodeSnapshotMap& old_nodes) {
   if (!available_ || !delegate_) return;
+  const a11y::Node* focused_node = find_focused_node(fresh);
+  const uint64_t focused_id = focused_node ? focused_node->id : 0;
+  const size_t focused_index =
+      focused_node ? focused_node->index_in_set : 0;
+  const bool focused_tab_moved =
+      reported_focus_known_ && focused_node &&
+      focused_node->role == a11y::Role::Tab &&
+      focused_id == reported_focus_id_ &&
+      focused_index != reported_focus_index_;
+  if (focused_tab_moved) {
+    if (NodeProvider* focused = find_node(focused_id))
+      focused->bump_runtime_revision();
+  }
+  bool focused_change = false;
   for (const a11y::ChangeEvent& event : events) {
     if (!available_) break;
     const a11y::Change changes = event.changes;
@@ -1010,9 +1178,8 @@ void RootProvider::dispatch_batch(
     }
     if (target && fresh_node) {
       if (a11y::has_change(changes, a11y::Change::Focused) &&
-          fresh_node->focused) {
-        UiaRaiseAutomationEvent(provider, UIA_AutomationFocusChangedEventId);
-      }
+          fresh_node->focused)
+        focused_change = true;
       const auto old_it = old_nodes.find(event.node_id);
       if (old_it != old_nodes.end()) {
         const a11y::Node& old = old_it->second;
@@ -1036,10 +1203,19 @@ void RootProvider::dispatch_batch(
                            variant_double(fresh_node->range_value));
           } else if (fresh_node->role == a11y::Role::TextField &&
                      old.value != fresh_node->value) {
+            const std::string old_value =
+                fresh_node->password ? std::string() : old.value;
             raise_property(provider, UIA_ValueValuePropertyId,
-                           variant_bstr(old.value),
+                           variant_bstr(old_value),
                            variant_bstr(fresh_node->value));
           }
+        }
+        if (a11y::has_change(changes, a11y::Change::Password) &&
+            old.password != fresh_node->password &&
+            fresh_node->role == a11y::Role::TextField) {
+          raise_property(provider, UIA_IsPasswordPropertyId,
+                         variant_bool(old.password),
+                         variant_bool(fresh_node->password));
         }
         if (a11y::has_change(changes, a11y::Change::Enabled) &&
             old.enabled != fresh_node->enabled) {
@@ -1083,6 +1259,27 @@ void RootProvider::dispatch_batch(
     }
     if (target) target->Release();
   }
+  if (focused_node) {
+    const bool same_reported_focus =
+        reported_focus_known_ && focused_id == reported_focus_id_;
+    const bool focus_event_wanted =
+        focused_tab_moved ||
+        (focused_change &&
+         (window_focus_pending_ || !same_reported_focus));
+    // Raise focus last: screen readers name a control twice when it is
+    // selected after it got the focus.
+    if (focus_event_wanted && available_ && window_has_focus()) {
+      if (NodeProvider* focused = find_node(focused_id)) {
+        focused->AddRef();
+        window_focus_pending_ = false;
+        UiaRaiseAutomationEvent(
+            static_cast<IRawElementProviderSimple*>(focused),
+            UIA_AutomationFocusChangedEventId);
+        focused->Release();
+      }
+    }
+  }
+  record_focus_from_tree(fresh);
 }
 
 HRESULT RootProvider::Navigate(NavigateDirection dir,
@@ -1122,6 +1319,7 @@ HRESULT RootProvider::GetFocus(IRawElementProviderFragment** out) {
   *out = nullptr;
   if (!available_) return UIA_E_ELEMENTNOTAVAILABLE;
   refresh_if_stale();
+  if (!window_has_focus()) return S_OK;
   NodeProvider* focused = focused_child();
   if (!focused) {
     *out = nullptr;
@@ -1134,8 +1332,29 @@ HRESULT RootProvider::GetFocus(IRawElementProviderFragment** out) {
 
 class Win32A11ySink final : public a11y::ChangeSink {
  public:
+  bool attached() const { return attached_; }
+
+  void attach() {
+    if (attached_) return;
+    attached_ = true;
+    a11y::set_change_sink(this);
+  }
+
+  void detach() {
+    attached_ = false;
+    a11y::set_change_sink(nullptr);
+  }
+
   void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
-    if (events.empty() || !UiaClientsAreListening()) return;
+    if (events.empty()) return;
+    if (!UiaClientsAreListening()) {
+      for (RootProvider* root : live_roots()) {
+        root->cancel_window_focus();
+        root->mark_focus_unknown();
+        root->mark_stale();
+      }
+      return;
+    }
     std::vector<RootProvider*> roots = live_roots();
     for (RootProvider* root : roots) root->AddRef();
     std::vector<a11y::Node> fresh(roots.size());
@@ -1167,11 +1386,44 @@ class Win32A11ySink final : public a11y::ChangeSink {
       }
     }
     for (size_t i = 0; i < roots.size(); ++i) {
-      if (per_root[i].empty() || !roots[i]->active()) continue;
-      roots[i]->dispatch_batch(fresh[i], per_root[i], old_nodes[i]);
+      if (!roots[i]->active()) continue;
+      if (per_root[i].empty())
+        roots[i]->record_focus_from_tree(fresh[i]);
+      else
+        roots[i]->dispatch_batch(fresh[i], per_root[i], old_nodes[i]);
     }
     for (RootProvider* root : roots) root->Release();
   }
+
+  void flush_window_focus(HWND hwnd, uint64_t request_id) {
+    if (!UiaClientsAreListening()) {
+      for (RootProvider* root : live_roots()) {
+        if (root->hwnd() != hwnd || !root->active()) continue;
+        root->cancel_window_focus();
+        root->mark_focus_unknown();
+        root->mark_stale();
+      }
+      return;
+    }
+    // Let control focus changes from the same UI step run first, while the
+    // window already counts as focused, so only the final control is
+    // announced.
+    a11y::flush_changes();
+    RootProvider* root = nullptr;
+    for (RootProvider* candidate : live_roots()) {
+      if (candidate->hwnd() == hwnd && candidate->active()) {
+        root = candidate;
+        break;
+      }
+    }
+    if (!root) return;
+    root->AddRef();
+    root->flush_window_focus(request_id);
+    root->Release();
+  }
+
+ private:
+  bool attached_ = false;
 };
 
 Win32A11ySink& win32_sink() {
@@ -1193,12 +1445,62 @@ LRESULT a11y_wm_getobject(HWND hwnd, WindowDelegate& delegate, WPARAM wp,
     }
   }
   if (!root) root = new RootProvider(hwnd, delegate);
-  a11y::set_change_sink(&win32_sink());
+  Win32A11ySink& sink = win32_sink();
+  if (!sink.attached()) sink.attach();
+  if (!root->focus_known()) root->record_current_focus();
   root->AddRef();
   LRESULT result = UiaReturnRawElementProvider(
       hwnd, wp, lp, static_cast<IRawElementProviderSimple*>(root));
   root->Release();
   return result;
+}
+
+void a11y_window_focus_gained(HWND hwnd, WindowDelegate& delegate) {
+  if (!UiaClientsAreListening()) {
+    for (RootProvider* root : live_roots()) {
+      if (root->hwnd() != hwnd || !root->active()) continue;
+      root->set_window_focused(true);
+      root->cancel_window_focus();
+      root->mark_focus_unknown();
+      root->mark_stale();
+    }
+    return;
+  }
+  if (!enter_ui_apartment()) return;
+  RootProvider* root = nullptr;
+  for (RootProvider* candidate : live_roots()) {
+    if (candidate->hwnd() == hwnd && candidate->active()) {
+      root = candidate;
+      break;
+    }
+  }
+  if (!root) root = new RootProvider(hwnd, delegate);
+  Win32A11ySink& sink = win32_sink();
+  if (!sink.attached()) sink.attach();
+  root->set_window_focused(true);
+  root->cancel_window_focus();
+  static uint64_t next_request = 0;
+  const uint64_t request_id = ++next_request;
+  root->request_window_focus(request_id);
+  // Announce after the current UI step so same-step focus changes, such as
+  // opening or closing a dialog, collapse into one event for the final
+  // element.
+  post_to_ui([hwnd, request_id] {
+    win32_sink().flush_window_focus(hwnd, request_id);
+  });
+}
+
+void a11y_window_focus_lost(HWND hwnd) {
+  const bool listening = UiaClientsAreListening();
+  for (RootProvider* root : live_roots()) {
+    if (root->hwnd() != hwnd || !root->active()) continue;
+    root->set_window_focused(false);
+    root->cancel_window_focus();
+    if (!listening) {
+      root->mark_focus_unknown();
+      root->mark_stale();
+    }
+  }
 }
 
 void a11y_window_stale(HWND hwnd) {
@@ -1223,7 +1525,7 @@ void a11y_window_destroyed(HWND hwnd) {
   bool any_active = false;
   for (RootProvider* root : live_roots())
     if (root->active()) any_active = true;
-  if (!any_active) a11y::set_change_sink(nullptr);
+  if (!any_active) win32_sink().detach();
 }
 
 }  // namespace kumiko

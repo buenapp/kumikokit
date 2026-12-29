@@ -1,4 +1,5 @@
-// Native open-file dialog on Win32 (GetOpenFileNameW).
+// Native open and save file dialogs on Win32 (GetOpenFileNameW and
+// GetSaveFileNameW).
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -16,6 +17,7 @@
 
 #include "kumikokit/app.h"
 #include "kumikokit/file_dialog.h"
+#include "../file_dialog_common.h"
 
 namespace kumiko {
 namespace {
@@ -52,10 +54,12 @@ void deliver_async(std::function<void(FileDialogResult)> cb,
   });
 }
 
-}  // namespace
-
-void show_open_file_dialog(const OpenFileDialogOptions& options,
-                           std::function<void(FileDialogResult)> callback) {
+void show_dialog(bool save, const std::string& title,
+                 const std::string& initial_directory,
+                 const std::string& initial_file,
+                 const std::vector<FileDialogFilter>& filters,
+                 const std::string& default_extension,
+                 std::function<void(FileDialogResult)> callback) {
   {
     std::lock_guard<std::mutex> lock(g_fd_mutex);
     if (g_fd_open) {
@@ -67,16 +71,19 @@ void show_open_file_dialog(const OpenFileDialogOptions& options,
   }
 
   // Copy caller strings before invoking modal dialog or posting callbacks.
-  const std::wstring title_w = wide_of(options.title.empty() ? "Open File"
-                                                             : options.title);
-  const std::wstring dir_w = wide_of(options.initial_directory);
-  const std::wstring init_w = wide_of(options.initial_file);
+  const std::wstring title_w =
+      wide_of(title.empty() ? (save ? "Save File" : "Open File") : title);
+  const std::wstring dir_w = wide_of(initial_directory);
+  const std::wstring init_w =
+      wide_of(save ? file_dialog_detail::clean_suggested_file_name(initial_file,
+                                                                   true)
+                   : initial_file);
   std::vector<wchar_t> filter;
   auto append_piece = [&filter](const std::wstring& s) {
     filter.insert(filter.end(), s.begin(), s.end());
     filter.push_back(L'\0');
   };
-  for (const auto& f : options.filters) {
+  for (const auto& f : filters) {
     std::wstring patterns;
     for (size_t i = 0; i < f.patterns.size(); ++i) {
       // Win32 lpstrFilter separates wildcard patterns with semicolons.
@@ -106,13 +113,36 @@ void show_open_file_dialog(const OpenFileDialogOptions& options,
   ofn.nMaxFile = static_cast<DWORD>(file_buf.size());
   ofn.lpstrTitle = title_w.c_str();
   ofn.lpstrInitialDir = dir_w.empty() ? nullptr : dir_w.c_str();
-  ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
-              OFN_HIDEREADONLY | OFN_EXPLORER;
+  ofn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY |
+              OFN_EXPLORER;
+  if (save)
+    ofn.Flags |= OFN_OVERWRITEPROMPT;
+  else
+    ofn.Flags |= OFN_FILEMUSTEXIST;
 
-  const BOOL accepted = GetOpenFileNameW(&ofn);
+  const BOOL accepted =
+      save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
   FileDialogResult result;
   if (accepted) {
-    result.path = utf8_of(file_buf.data());
+    const std::string chosen = utf8_of(file_buf.data());
+    if (!chosen.empty() &&
+        file_dialog_detail::windows_path_is_absolute(chosen)) {
+      if (save) {
+        const std::string final_path =
+            file_dialog_detail::apply_default_extension(chosen,
+                                                        default_extension,
+                                                        true);
+        const std::wstring final_w = wide_of(final_path);
+        const bool exists =
+            !final_w.empty() &&
+            GetFileAttributesW(final_w.c_str()) != INVALID_FILE_ATTRIBUTES;
+        result.path = final_path;
+        result.overwrite_unprompted = file_dialog_detail::overwrite_unprompted(
+            chosen, final_path, true, exists);
+      } else {
+        result.path = chosen;
+      }
+    }
   } else {
     const DWORD err = CommDlgExtendedError();
     if (err != 0) {
@@ -126,6 +156,22 @@ void show_open_file_dialog(const OpenFileDialogOptions& options,
     g_fd_open = false;
   }
   deliver_async(std::move(callback), std::move(result));
+}
+
+}  // namespace
+
+void show_open_file_dialog(const OpenFileDialogOptions& options,
+                           std::function<void(FileDialogResult)> callback) {
+  show_dialog(false, options.title, options.initial_directory,
+              options.initial_file, options.filters, std::string(),
+              std::move(callback));
+}
+
+void show_save_file_dialog(const SaveFileDialogOptions& options,
+                           std::function<void(FileDialogResult)> callback) {
+  show_dialog(true, options.title, options.initial_directory,
+              options.initial_file, options.filters,
+              options.default_extension, std::move(callback));
 }
 
 }  // namespace kumiko

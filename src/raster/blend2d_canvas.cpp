@@ -1,12 +1,15 @@
 #include "blend2d_canvas.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <mutex>
 
 #include "device_space.h"
 #include "image_impl.h"
 #include "kumikokit/app.h"
 #include "kumikokit/measure.h"
+#include "platform_text.h"
 
 namespace kumiko {
 
@@ -36,8 +39,11 @@ void in_device_space(BLContext& ctx, Fn&& fn) {
   ctx.restore();
 }
 
-float g_ui_scale = 1.0f;
-TextMeasurer* g_ui_measurer = nullptr;
+// 0 means not published yet; ui_scale() then reads the main display scale.
+std::atomic<float> g_ui_scale{0.0f};
+std::mutex g_ui_scale_mutex;
+std::atomic<TextMeasurer*> g_ui_measurer{nullptr};
+std::mutex g_measure_fallback_mutex;
 
 // Synthetic oblique shear applied to the upright face when no italic face
 // is installed. Device y grows downward, so a negative x-per-y shear leans
@@ -156,10 +162,20 @@ bool create_face_for_style(BLFontFace& face, const BLFontData& data,
 }  // namespace raster
 
 void set_ui_scale(float scale) {
-  g_ui_scale = scale > 0 ? scale : 1.0f;
+  g_ui_scale.store(scale > 0 ? scale : 1.0f, std::memory_order_release);
 }
 
-float ui_scale() { return g_ui_scale; }
+float ui_scale() {
+  float scale = g_ui_scale.load(std::memory_order_acquire);
+  if (scale > 0.0f) return scale;
+  std::lock_guard<std::mutex> lock(g_ui_scale_mutex);
+  scale = g_ui_scale.load(std::memory_order_relaxed);
+  if (scale > 0.0f) return scale;
+  scale = platform::main_display_scale();
+  if (!(scale > 0.0f)) scale = 1.0f;
+  g_ui_scale.store(scale, std::memory_order_release);
+  return scale;
+}
 
 Blend2DCanvas::Blend2DCanvas() = default;
 Blend2DCanvas::~Blend2DCanvas() { end_frame(); }
@@ -474,11 +490,21 @@ BLFont measure_font(const FontSpec& font, float scale) {
 
 }  // namespace
 
-void set_ui_text_measurer(TextMeasurer* measurer) { g_ui_measurer = measurer; }
+void set_ui_text_measurer(TextMeasurer* measurer) {
+  g_ui_measurer.store(measurer, std::memory_order_release);
+}
 
 float measure_ui_text(std::string_view utf8, const FontSpec& font) {
-  if (g_ui_measurer) return g_ui_measurer->measure(utf8, font);
+  if (TextMeasurer* measurer =
+          g_ui_measurer.load(std::memory_order_acquire))
+    return measurer->measure(utf8, font);
   const float scale = ui_scale();
+#if defined(_WIN32) || defined(__APPLE__) || defined(__HAIKU__)
+  float native_width = 0.0f;
+  if (raster::native_measure_text(utf8, font, scale, &native_width))
+    return native_width;
+#endif
+  std::lock_guard<std::mutex> lock(g_measure_fallback_mutex);
   BLFont blfont = measure_font(font, scale);
   if (!blfont.is_valid()) return 0;
   BLGlyphBuffer gb;
@@ -491,8 +517,16 @@ float measure_ui_text(std::string_view utf8, const FontSpec& font) {
 }
 
 float ui_line_height(const FontSpec& font) {
-  if (g_ui_measurer) return g_ui_measurer->line_height(font);
+  if (TextMeasurer* measurer =
+          g_ui_measurer.load(std::memory_order_acquire))
+    return measurer->line_height(font);
   const float scale = ui_scale();
+#if defined(_WIN32) || defined(__APPLE__) || defined(__HAIKU__)
+  float native_height = 0.0f;
+  if (raster::native_line_height(font, scale, &native_height))
+    return native_height;
+#endif
+  std::lock_guard<std::mutex> lock(g_measure_fallback_mutex);
   BLFont blfont = measure_font(font, scale);
   if (!blfont.is_valid()) return font.size * 1.2f;
   BLFontMetrics fm = blfont.metrics();

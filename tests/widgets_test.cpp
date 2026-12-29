@@ -17,6 +17,7 @@
 #include <new>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -61,6 +62,7 @@
 #include "kumikokit/ui/tooltip.h"
 #include "kumikokit/ui/tree_row.h"
 #include "kumikokit/ui/widget.h"
+#include "platform/click_counter.h"
 #include "platform/folder_icon.h"
 #include "platform/unix_common/xsettings_parse.h"
 #include "raster/blend2d_canvas.h"
@@ -134,10 +136,12 @@ class NullCanvas final : public Canvas {
   }
   std::vector<std::string> texts;
   std::vector<Point> text_positions;
-  void draw_text(std::string_view s, Point origin, const FontSpec&,
+  std::vector<FontSpec> text_fonts;
+  void draw_text(std::string_view s, Point origin, const FontSpec& font,
                  Color c) override {
     texts.emplace_back(s);
     text_positions.push_back(origin);
+    text_fonts.push_back(font);
     text_colors.push_back(c);
   }
   float measure_text(std::string_view s, const FontSpec& font) override {
@@ -183,8 +187,8 @@ class SolidFillView final : public View {
 };
 
 MouseEvent mouse(MouseKind kind, float x, float y,
-                 MouseButton btn = MouseButton::None) {
-  return {kind, {x, y}, btn, 0};
+                 MouseButton btn = MouseButton::None, int click_count = 0) {
+  return {kind, {x, y}, btn, 0, click_count};
 }
 
 KeyEvent key_down(uint32_t vk, bool ctrl = false, bool shift = false,
@@ -194,6 +198,11 @@ KeyEvent key_down(uint32_t vk, bool ctrl = false, bool shift = false,
 
 KeyEvent key_up(uint32_t vk, bool shift = false) {
   return {KeyKind::Up, 0, vk, false, false, shift, false};
+}
+KeyEvent key_repeat_down(uint32_t vk) {
+  KeyEvent e = key_down(vk);
+  e.repeat = true;
+  return e;
 }
 KeyEvent char_key(char32_t ch) { return {KeyKind::Char, ch, 0, false, false, false}; }
 void press_key(RootView& root, uint32_t vk, char32_t ch = 0) {
@@ -429,6 +438,25 @@ void test_textfield_editing() {
   // Tab is not eaten by the field (focus traversal).
   f.root.dispatch_key(key_down(kKeyTab));
   CHECK(f.root.focused() == f.field2);
+}
+
+void test_private_use_chars_type_in_text_widgets() {
+  const std::string expected = "\xEF\x9C\x80" "\xEF\xA3\xBF";
+  RootView root;
+  root.set_size({320, 160});
+  auto* field = root.add_child(std::make_unique<TextField>());
+  field->set_bounds({10, 10, 160, 28});
+  root.set_focus(field);
+  root.dispatch_key(char_key(0xF700));
+  root.dispatch_key(char_key(0xF8FF));
+  CHECK(field->text() == expected);
+
+  auto* area = root.add_child(std::make_unique<TextArea>());
+  area->set_bounds({10, 50, 160, 60});
+  root.set_focus(area);
+  root.dispatch_key(char_key(0xF700));
+  root.dispatch_key(char_key(0xF8FF));
+  CHECK(area->text() == expected);
 }
 
 void test_textfield_selection_clipboard() {
@@ -1135,9 +1163,11 @@ void test_text_area_mouse_selection_and_scroll() {
   const float beta_x =
       10.0f + measure_ui_text("alpha ", font) + 2.0f;
   const float y = 6.0f + lh * 0.5f;
-  root.dispatch_mouse(mouse(MouseKind::Down, beta_x, y, MouseButton::Left));
+  root.dispatch_mouse(
+      mouse(MouseKind::Down, beta_x, y, MouseButton::Left, 1));
   root.dispatch_mouse(mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
-  root.dispatch_mouse(mouse(MouseKind::Down, beta_x, y, MouseButton::Left));
+  root.dispatch_mouse(
+      mouse(MouseKind::Down, beta_x, y, MouseButton::Left, 2));
   root.dispatch_mouse(mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
   CHECK(area->selection().begin == 6 && area->selection().end == 10);
   const std::string text = area->text();
@@ -1146,18 +1176,23 @@ void test_text_area_mouse_selection_and_scroll() {
         "beta");
 
   const float line2_y = 6.0f + lh * 1.5f;
-  root.dispatch_mouse(mouse(MouseKind::Down, 30.0f, line2_y, MouseButton::Left));
+  root.dispatch_mouse(
+      mouse(MouseKind::Down, 30.0f, line2_y, MouseButton::Left, 1));
   root.dispatch_mouse(mouse(MouseKind::Up, 30.0f, line2_y, MouseButton::Left));
-  root.dispatch_mouse(mouse(MouseKind::Down, 30.0f, line2_y, MouseButton::Left));
+  root.dispatch_mouse(
+      mouse(MouseKind::Down, 30.0f, line2_y, MouseButton::Left, 2));
   root.dispatch_mouse(mouse(MouseKind::Up, 30.0f, line2_y, MouseButton::Left));
-  root.dispatch_mouse(mouse(MouseKind::Down, 30.0f, line2_y, MouseButton::Left));
+  root.dispatch_mouse(
+      mouse(MouseKind::Down, 30.0f, line2_y, MouseButton::Left, 3));
   root.dispatch_mouse(mouse(MouseKind::Up, 30.0f, line2_y, MouseButton::Left));
   CHECK(area->selection().begin == 17 &&
         area->selection().end == text.size());
 
-  root.dispatch_mouse(mouse(MouseKind::Down, 10.0f, y, MouseButton::Left));
+  root.dispatch_mouse(
+      mouse(MouseKind::Down, 10.0f, y, MouseButton::Left, 1));
   root.dispatch_mouse(mouse(MouseKind::Up, 10.0f, y, MouseButton::Left));
-  root.dispatch_mouse(mouse(MouseKind::Down, 10.0f, y, MouseButton::Left));
+  root.dispatch_mouse(
+      mouse(MouseKind::Down, 10.0f, y, MouseButton::Left, 2));
   root.dispatch_mouse(mouse(MouseKind::Up, 10.0f, y, MouseButton::Left));
   CHECK(area->selection().begin == 0 && area->selection().end == 5);
 
@@ -1195,6 +1230,359 @@ void test_text_area_mouse_selection_and_scroll() {
   CHECK(a11y::perform(root, area->a11y_id(), a11y::Action::SetValue,
                       "changed", 0));
   CHECK(area->text() == "changed");
+}
+
+void test_click_counter() {
+  platform::ClickCounter counter;
+  const platform::ClickThresholds thresholds{500, 4.0f, 4.0f};
+  auto press_with = [&](uint32_t t, float x, float y, MouseButton button,
+                        uintptr_t window,
+                        const platform::ClickThresholds& th) {
+    return counter.press(t, {x, y}, button, window, th);
+  };
+  auto press = [&](uint32_t t, float x, float y, MouseButton button,
+                   uintptr_t window) {
+    return press_with(t, x, y, button, window, thresholds);
+  };
+
+  // Single, double, triple and continuing fast clicks.
+  CHECK(press(100, 10, 10, MouseButton::Left, 1) == 1);
+  CHECK(press(200, 12, 14, MouseButton::Left, 1) == 2);
+  CHECK(press(300, 12, 14, MouseButton::Left, 1) == 3);
+  CHECK(press(400, 12, 14, MouseButton::Left, 1) == 4);
+
+  // A click after the time window restarts, including at the boundary.
+  counter.reset();
+  CHECK(press(100, 10, 10, MouseButton::Left, 1) == 1);
+  CHECK(press(600, 10, 10, MouseButton::Left, 1) == 2);
+  CHECK(press(1101, 10, 10, MouseButton::Left, 1) == 1);
+
+  // Movement is checked per axis against the maximum distance.
+  counter.reset();
+  CHECK(press(100, 10, 10, MouseButton::Left, 1) == 1);
+  CHECK(press(150, 14, 10, MouseButton::Left, 1) == 2);
+  CHECK(press(200, 14, 14.01f, MouseButton::Left, 1) == 1);
+  counter.reset();
+  CHECK(press(100, 10, 10, MouseButton::Left, 1) == 1);
+  CHECK(press(150, 14.01f, 10, MouseButton::Left, 1) == 1);
+
+  // A full rectangle, as used for the Win32 metrics, is centered on the
+  // first click: width 4 and height 6 give half extents 2 and 3.
+  const platform::ClickThresholds rectangle{500, 2.0f, 3.0f};
+  counter.reset();
+  CHECK(press_with(100, 20, 20, MouseButton::Left, 7, rectangle) == 1);
+  CHECK(press_with(150, 22, 23, MouseButton::Left, 7, rectangle) == 2);
+  CHECK(press_with(200, 22, 23, MouseButton::Left, 7, rectangle) == 3);
+  counter.reset();
+  CHECK(press_with(100, 20, 20, MouseButton::Left, 7, rectangle) == 1);
+  CHECK(press_with(150, 23, 20, MouseButton::Left, 7, rectangle) == 1);
+
+  // Another button or window starts a new sequence.
+  counter.reset();
+  CHECK(press(100, 10, 10, MouseButton::Left, 1) == 1);
+  CHECK(press(150, 10, 10, MouseButton::Right, 1) == 1);
+  CHECK(press(200, 10, 10, MouseButton::Right, 1) == 2);
+  CHECK(press(250, 10, 10, MouseButton::Right, 2) == 1);
+  CHECK(press(300, 10, 10, MouseButton::Right, 2) == 2);
+
+  // 32-bit millisecond stamps wrap around.
+  counter.reset();
+  CHECK(press(0xFFFFFFF0u, 5, 5, MouseButton::Left, 3) == 1);
+  CHECK(press(0x00000010u, 5, 5, MouseButton::Left, 3) == 2);
+  CHECK(press(0x00000205u, 5, 5, MouseButton::Left, 3) == 1);
+  counter.reset();
+  CHECK(press(0xFFFFFF00u, 5, 5, MouseButton::Left, 3) == 1);
+  CHECK(press(0x000000F5u, 5, 5, MouseButton::Left, 3) == 1);
+
+  counter.reset();
+  CHECK(press(100, 5, 5, MouseButton::Left, 3) == 1);
+  CHECK(press(150, 5, 5, MouseButton::Left, 3) == 2);
+  counter.reset();
+  CHECK(press(200, 5, 5, MouseButton::Left, 3) == 1);
+}
+
+class ClickCountProbe final : public View {
+ public:
+  std::vector<int> down_counts;
+  std::vector<int> up_counts;
+  bool on_mouse(const MouseEvent& e) override {
+    if (e.kind == MouseKind::Down) down_counts.push_back(e.click_count);
+    if (e.kind == MouseKind::Up) up_counts.push_back(e.click_count);
+    return true;
+  }
+};
+
+void test_root_click_count_reset() {
+  RootView root;
+  root.set_size({300, 200});
+  auto* a = root.add_child(std::make_unique<ClickCountProbe>());
+  a->set_bounds({0, 0, 150, 200});
+  auto* b = root.add_child(std::make_unique<ClickCountProbe>());
+  b->set_bounds({150, 0, 150, 200});
+
+  const auto click = [&](float x, float y, MouseButton button, int count) {
+    root.dispatch_mouse(mouse(MouseKind::Down, x, y, button, count));
+    root.dispatch_mouse(mouse(MouseKind::Up, x, y, button));
+  };
+
+  // A default hand-built press arrives as a single click; Up carries 0.
+  click(20, 20, MouseButton::Left, 0);
+  CHECK(a->down_counts == std::vector<int>({1}));
+  CHECK(!a->up_counts.empty() && a->up_counts.back() == 0);
+
+  // Continuation and counts past triple are preserved on one widget.
+  click(20, 20, MouseButton::Left, 2);
+  click(20, 20, MouseButton::Left, 3);
+  click(20, 20, MouseButton::Left, 4);
+  CHECK(a->down_counts == std::vector<int>({1, 2, 3, 4}));
+
+  // Another button restarts and continues from there.
+  click(20, 20, MouseButton::Right, 5);
+  click(20, 20, MouseButton::Right, 6);
+  CHECK(a->down_counts.back() == 2);
+
+  // Another widget restarts and continues from there.
+  click(180, 20, MouseButton::Left, 7);
+  click(180, 20, MouseButton::Left, 8);
+  CHECK(b->down_counts == std::vector<int>({1, 2}));
+
+  // A reset from a view that was not the last click target is ignored.
+  root.reset_click_count(a);
+  click(180, 20, MouseButton::Left, 9);
+  click(180, 20, MouseButton::Left, 10);
+  CHECK(b->down_counts == std::vector<int>({1, 2, 3, 4}));
+
+  // A reset from the last click target restarts at 1; a backend restart
+  // also begins at 1.
+  root.reset_click_count(b);
+  click(180, 20, MouseButton::Left, 11);
+  click(180, 20, MouseButton::Left, 12);
+  CHECK(b->down_counts == std::vector<int>({1, 2, 3, 4, 1, 2}));
+  click(180, 20, MouseButton::Left, 1);
+  click(180, 20, MouseButton::Left, 2);
+  CHECK(b->down_counts == std::vector<int>({1, 2, 3, 4, 1, 2, 1, 2}));
+}
+
+void test_other_widgets_ignore_click_count() {
+  RootView root;
+  root.set_size({300, 100});
+  auto* field = root.add_child(std::make_unique<TextField>());
+  field->set_bounds({0, 0, 200, 30});
+  field->set_text("hello world");
+  int clicks = 0;
+  auto* button = root.add_child(std::make_unique<Button>("Other"));
+  button->set_bounds({220, 0, 60, 30});
+  button->set_on_click([&] { ++clicks; });
+
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 15, MouseButton::Left, 1));
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 15, MouseButton::Left));
+  CHECK(field->selection().begin == field->selection().end);
+  root.dispatch_mouse(mouse(MouseKind::Down, 20, 15, MouseButton::Left, 2));
+  root.dispatch_mouse(mouse(MouseKind::Up, 20, 15, MouseButton::Left));
+  CHECK(field->selection().begin == field->selection().end);
+
+  root.dispatch_mouse(mouse(MouseKind::Down, 240, 15, MouseButton::Left, 3));
+  root.dispatch_mouse(mouse(MouseKind::Up, 240, 15, MouseButton::Left));
+  CHECK(clicks == 1);
+}
+
+void test_text_area_click_counts() {
+  RootView root;
+  root.set_size({400, 300});
+  auto* area = root.add_child(std::make_unique<TextArea>());
+  area->set_bounds({0, 0, 300, 150});
+  const FontSpec font{13};
+  const float lh = ui_line_height(font);
+  area->set_text("alpha beta gamma\nsecond line");
+  const float beta_x = 10.0f + measure_ui_text("alpha ", font) + 2.0f;
+  const float y = 6.0f + lh * 0.5f;
+
+  const auto click = [&](int count) {
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, beta_x, y, MouseButton::Left, count));
+    root.dispatch_mouse(mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
+  };
+  const auto selection_text = [&] {
+    const auto r = area->selection();
+    return area->text().substr(r.begin, r.end - r.begin);
+  };
+
+  click(1);
+  CHECK(area->selection().begin == area->selection().end);
+  click(2);
+  CHECK(selection_text() == "beta");
+  click(3);
+  CHECK(selection_text() == "alpha beta gamma");
+  click(4);
+  CHECK(selection_text() == "alpha beta gamma");
+
+  // A restarted sequence is a single click again.
+  click(1);
+  CHECK(area->selection().begin == area->selection().end);
+
+  // Replacing the text resets the sequence without losing double clicks
+  // once a fresh sequence starts.
+  click(1);
+  area->set_text("alpha beta gamma\nsecond line");
+  click(2);
+  CHECK(area->selection().begin == area->selection().end);
+  click(3);
+  CHECK(selection_text() == "beta");
+
+  // Losing focus does the same.
+  root.set_focus(nullptr);
+  click(4);
+  CHECK(area->selection().begin == area->selection().end);
+  click(5);
+  CHECK(selection_text() == "beta");
+}
+
+void test_text_area_click_reset_is_per_view() {
+  const FontSpec font{13};
+  const float lh = ui_line_height(font);
+  const float beta_x = 10.0f + measure_ui_text("alpha ", font) + 2.0f;
+  const float y = 6.0f + lh * 0.5f;
+  const auto selection_text = [](TextArea* area) {
+    const auto r = area->selection();
+    return area->text().substr(r.begin, r.end - r.begin);
+  };
+
+  {
+    RootView root;
+    root.set_size({600, 300});
+    auto* first = root.add_child(std::make_unique<TextArea>());
+    first->set_bounds({0, 0, 300, 150});
+    auto* second = root.add_child(std::make_unique<TextArea>());
+    second->set_bounds({300, 0, 300, 150});
+    first->set_text("alpha beta gamma");
+    second->set_text("log");
+    const auto click_first = [&](int count) {
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, beta_x, y, MouseButton::Left, count));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
+    };
+
+    click_first(1);
+    CHECK(first->selection().begin == first->selection().end);
+    // Changing another area must not cancel the double click on this one.
+    second->set_text("log line updated");
+    click_first(2);
+    CHECK(selection_text(first) == "beta");
+  }
+  {
+    RootView root;
+    root.set_size({400, 300});
+    auto* area = root.add_child(std::make_unique<TextArea>());
+    area->set_bounds({0, 0, 300, 150});
+    area->set_text("alpha beta gamma");
+    const auto click_area = [&](int count) {
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, beta_x, y, MouseButton::Left, count));
+      root.dispatch_mouse(mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
+    };
+
+    click_area(1);
+    area->set_text("alpha beta gamma");
+    click_area(2);
+    CHECK(area->selection().begin == area->selection().end);
+    click_area(3);
+    CHECK(selection_text(area) == "beta");
+  }
+  {
+    RootView root;
+    root.set_size({600, 300});
+    auto* first = root.add_child(std::make_unique<TextArea>());
+    first->set_bounds({0, 0, 300, 150});
+    auto* second = root.add_child(std::make_unique<TextArea>());
+    second->set_bounds({300, 0, 300, 150});
+    first->set_text("alpha beta gamma");
+    second->set_text("other");
+    const auto click_first = [&](int count) {
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, beta_x, y, MouseButton::Left, count));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
+    };
+
+    click_first(1);
+    CHECK(first->selection().begin == first->selection().end);
+    // Blur of a view that was not the last click target is ignored.
+    second->on_blur();
+    click_first(2);
+    CHECK(selection_text(first) == "beta");
+  }
+}
+
+void test_text_area_click_widgets_and_popup() {
+  const FontSpec font{13};
+  const float lh = ui_line_height(font);
+  {
+    RootView root;
+    root.set_size({400, 300});
+    auto* area = root.add_child(std::make_unique<TextArea>());
+    area->set_bounds({0, 0, 250, 150});
+    auto* other = root.add_child(std::make_unique<Button>("Other"));
+    other->set_bounds({300, 0, 80, 30});
+    area->set_text("alpha beta gamma");
+    const float beta_x = 10.0f + measure_ui_text("alpha ", font) + 2.0f;
+    const float y = 6.0f + lh * 0.5f;
+    const auto click = [&](float x, float cy, int count) {
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, x, cy, MouseButton::Left, count));
+      root.dispatch_mouse(mouse(MouseKind::Up, x, cy, MouseButton::Left));
+    };
+
+    click(beta_x, y, 1);
+    CHECK(area->selection().begin == area->selection().end);
+    click(320, 15, 2);
+    click(beta_x, y, 3);
+    CHECK(area->selection().begin == area->selection().end);
+    click(beta_x, y, 4);
+    const auto r = area->selection();
+    CHECK(area->text().substr(r.begin, r.end - r.begin) == "beta");
+  }
+  {
+    RootView root;
+    root.set_size({400, 300});
+    auto* area = root.add_child(std::make_unique<TextArea>());
+    area->set_bounds({0, 0, 300, 150});
+    area->set_text("alpha beta gamma");
+    const float beta_x = 10.0f + measure_ui_text("alpha ", font) + 2.0f;
+    const float y = 6.0f + lh * 0.5f;
+
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, beta_x, y, MouseButton::Left, 1));
+    root.dispatch_mouse(mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
+    CHECK(area->selection().begin == area->selection().end);
+
+    auto* layer = root.add_child(std::make_unique<MenuLayer>(
+        [](int) {}));
+    layer->set_bounds({0, 0, 400, 300});
+    Menu menu;
+    MenuItem item;
+    item.id = 1;
+    item.label = "Item";
+    menu.add(item);
+    layer->open(menu.items, {300, 200});
+    CHECK(root.children().size() == 2);
+    CHECK(layer->popup_count() == 1);
+
+    // The outside press closes the menu and is forwarded to the area as a
+    // fresh single click even though the backend count continued.
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, beta_x, y, MouseButton::Left, 2));
+    root.dispatch_mouse(mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
+    CHECK(root.children().size() == 1);
+    CHECK(area->selection().begin == area->selection().end);
+
+    // The next click can start a new double click on the field.
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, beta_x, y, MouseButton::Left, 3));
+    root.dispatch_mouse(mouse(MouseKind::Up, beta_x, y, MouseButton::Left));
+    const auto r = area->selection();
+    CHECK(area->text().substr(r.begin, r.end - r.begin) == "beta");
+  }
 }
 
 void test_text_area_growth_wrap_ime_and_cost() {
@@ -1302,6 +1690,446 @@ void test_text_area_growth_wrap_ime_and_cost() {
   CHECK(area.layout_bytes() <= 100020);
 }
 
+void test_text_area_base_style() {
+  auto font_is = [](const FontSpec& a, const FontSpec& b) {
+    return a.size == b.size && a.bold == b.bold &&
+           a.monospace == b.monospace && a.italic == b.italic;
+  };
+  auto all_text_color = [](const NullCanvas& c, Color wanted) {
+    if (c.texts.empty() || c.text_colors.size() != c.texts.size()) return false;
+    for (Color color : c.text_colors)
+      if (!(color == wanted)) return false;
+    return true;
+  };
+  auto all_text_font = [&](const NullCanvas& c, const FontSpec& font) {
+    if (c.texts.empty() || c.text_fonts.size() != c.texts.size()) return false;
+    for (const FontSpec& drawn : c.text_fonts)
+      if (!font_is(drawn, font)) return false;
+    return true;
+  };
+
+  ThemeColors custom_theme = classic_modern_theme();
+  custom_theme.text = Color::rgb(0x10, 0x20, 0x30);
+  custom_theme.text_dim = Color::rgb(0x40, 0x50, 0x60);
+  custom_theme.text_disabled = Color::rgb(0x70, 0x80, 0x90);
+  ThemeColors other_theme = classic_modern_theme();
+  other_theme.text = Color::rgb(0xA0, 0xB0, 0xC0);
+  other_theme.text_dim = Color::rgb(0xB0, 0xC0, 0xD0);
+  other_theme.text_disabled = Color::rgb(0xC0, 0xD0, 0xE0);
+  Theme::Scope theme_scope(custom_theme);
+
+  // An untouched field keeps the default 13 regular look and theme text.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    CHECK(area.base_font().size == 13.0f);
+    CHECK(!area.base_font().bold && !area.base_font().monospace &&
+          !area.base_font().italic);
+    CHECK(!area.base_color().has_value());
+    area.set_text("unchanged");
+    const float lh = ui_line_height(FontSpec{13});
+    CHECK(std::fabs(area.preferred_height_for_width(300) - (lh + 12.0f)) <
+          0.6f);
+    NullCanvas canvas;
+    f.root.dispatch_paint(canvas);
+    CHECK(canvas.texts.size() == 1 && canvas.texts[0] == "unchanged");
+    CHECK(all_text_font(canvas, FontSpec{13}));
+    CHECK(all_text_color(canvas, custom_theme.text));
+    CHECK(std::fabs(area.ime_caret_rect().h - lh) < 0.6f);
+  }
+
+  // Monospace, bold, larger and smaller fonts drive layout, painting and
+  // caret geometry.
+  const std::vector<FontSpec> fonts = {
+      {13.0f, false, true, false},
+      {17.0f, true, false, false},
+      {22.0f, false, false, false},
+      {9.0f, false, false, false},
+  };
+  for (const FontSpec& font : fonts) {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_bounds({0, 0, 300, 150});
+    area.set_min_lines(1);
+    area.set_max_lines(10);
+    area.set_text("alpha beta\ngamma");
+    area.set_caret(2);
+    area.set_base_style(font);
+    CHECK(font_is(area.base_font(), font));
+    CHECK(!area.base_color().has_value());
+    const float lh = ui_line_height(font);
+    CHECK(std::fabs(area.preferred_height_for_width(300) -
+                    (2.0f * lh + 12.0f)) < 0.6f);
+    CHECK(std::fabs(area.ime_caret_rect().h - lh) < 0.6f);
+    NullCanvas canvas;
+    f.root.dispatch_paint(canvas);
+    CHECK(!canvas.texts.empty());
+    CHECK(all_text_font(canvas, font));
+    CHECK(all_text_color(canvas, custom_theme.text));
+  }
+
+  // Empty paragraphs and min/max line bounds use the new font height.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    const FontSpec font{19.0f, true, true, false};
+    area.set_min_lines(2);
+    area.set_max_lines(4);
+    area.set_text("\n\n");
+    area.set_base_style(font);
+    const float lh = ui_line_height(font);
+    CHECK(std::fabs(area.preferred_height_for_width(300) -
+                    (3.0f * lh + 12.0f)) < 0.6f);
+    CHECK(std::fabs(area.ime_caret_rect().h - lh) < 0.6f);
+    area.set_text("one\ntwo\nthree\nfour\nfive");
+    CHECK(std::fabs(area.preferred_height_for_width(300) -
+                    (4.0f * lh + 12.0f)) < 0.6f);
+    area.set_max_lines(10);
+    CHECK(std::fabs(area.preferred_height_for_width(300) -
+                    (5.0f * lh + 12.0f)) < 0.6f);
+    area.set_text("one");
+    CHECK(std::fabs(area.preferred_height_for_width(300) -
+                    (2.0f * lh + 12.0f)) < 0.6f);
+  }
+
+  // A width where the larger font wraps differently changes the height.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    const std::string words = "alpha beta gamma delta";
+    const FontSpec small_font{10.0f};
+    const FontSpec large_font{22.0f, false, true, false};
+    const float small_width = measure_ui_text(words, small_font);
+    const float width = 20.0f + small_width + 2.0f;
+    area.set_bounds({0, 0, width, 120});
+    area.set_min_lines(1);
+    area.set_max_lines(20);
+    area.set_text(words);
+    area.set_base_style(small_font);
+    const float small_h = area.preferred_height_for_width(width);
+    const float small_lh = ui_line_height(small_font);
+    CHECK(small_h <= small_lh + 12.0f + 0.6f);
+    area.set_base_style(large_font);
+    const float large_h = area.preferred_height_for_width(width);
+    const float large_lh = ui_line_height(large_font);
+    CHECK(large_h > small_h + large_lh);
+    CHECK(std::fabs(large_h -
+                    (std::round((large_h - 12.0f) / large_lh) * large_lh +
+                     12.0f)) < 0.6f);
+  }
+
+  // A click after the font change lands on the right character.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_bounds({0, 0, 300, 150});
+    area.set_text("abcdef\nsecond");
+    const FontSpec font{22.0f, true, true, false};
+    area.set_base_style(font);
+    const float lh = ui_line_height(font);
+    const float x =
+        10.0f + measure_ui_text("ab", font) + measure_ui_text("c", font) * 0.25f;
+    const float y = 6.0f + lh * 0.5f;
+    f.root.dispatch_mouse(mouse(MouseKind::Down, x, y, MouseButton::Left));
+    f.root.dispatch_mouse(mouse(MouseKind::Up, x, y, MouseButton::Left));
+    CHECK(area.caret() == 2);
+  }
+
+  // Text, caret, selection and undo/redo stay put; on_changed does not run.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("base");
+    CHECK(area.replace({4, 4}, "!"));
+    area.set_caret(1);
+    area.set_caret(4, true);
+    const std::string text_before = area.text();
+    const size_t caret_before = area.caret();
+    const TextArea::Range sel_before = area.selection();
+    CHECK(sel_before.begin == 1 && sel_before.end == 4);
+    int changes = 0;
+    area.set_on_changed([&](const std::string&) { ++changes; });
+    area.set_base_style(FontSpec{16.0f, true, false, false});
+    CHECK(area.text() == text_before);
+    CHECK(area.caret() == caret_before);
+    CHECK(area.selection().begin == sel_before.begin &&
+          area.selection().end == sel_before.end);
+    CHECK(changes == 0);
+    area.undo();
+    CHECK(area.text() == "base");
+    area.redo();
+    CHECK(area.text() == "base!");
+  }
+
+  // A composition in progress survives and its caret follows the new font.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("ab");
+    area.set_caret(0);
+    area.ime_composition_begin();
+    IMEComposition comp;
+    comp.text = "ni";
+    comp.caret = 2;
+    comp.spans.push_back({0, 2, true});
+    area.ime_composition_update(comp);
+    CHECK(area.ime_composing());
+    const Rect old_caret = area.ime_caret_rect();
+    const FontSpec font{24.0f, false, true, false};
+    area.set_base_style(font);
+    CHECK(area.ime_composing());
+    CHECK(area.ime_composition().text == "ni");
+    CHECK(area.text() == "ab");
+    CHECK(area.caret() == 0);
+    const float lh = ui_line_height(font);
+    const Rect new_caret = area.ime_caret_rect();
+    CHECK(std::fabs(new_caret.h - lh) < 0.6f);
+    CHECK(new_caret.h > old_caret.h);
+    CHECK(area.ime_rect_at(0).x <= area.ime_rect_at(1).x);
+    NullCanvas canvas;
+    f.root.dispatch_paint(canvas);
+    bool has_composition = false;
+    for (const std::string& text : canvas.texts)
+      if (text.find("ni") != std::string::npos) has_composition = true;
+    CHECK(has_composition);
+    CHECK(all_text_font(canvas, font));
+    area.ime_composition_commit("N");
+    CHECK(area.text() == "Nab");
+  }
+
+  // Empty placeholder uses the new font and color rules.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_placeholder("Write here");
+    const FontSpec font{19.0f, true, true, false};
+    const Color custom = Color::rgb(0x11, 0x22, 0x33);
+    area.set_base_style(font, custom);
+    const float lh = ui_line_height(font);
+    CHECK(std::fabs(area.preferred_height_for_width(300) -
+                    (lh + 12.0f)) < 0.6f);
+    NullCanvas canvas;
+    f.root.dispatch_paint(canvas);
+    CHECK(canvas.texts.size() == 1 && canvas.texts[0] == "Write here");
+    CHECK(all_text_font(canvas, font));
+    CHECK(all_text_color(canvas, custom_theme.text_dim));
+    area.set_enabled(false);
+    NullCanvas disabled;
+    f.root.dispatch_paint(disabled);
+    CHECK(disabled.texts.size() == 1 && disabled.texts[0] == "Write here");
+    CHECK(all_text_font(disabled, font));
+    CHECK(all_text_color(disabled, custom_theme.text_disabled));
+  }
+
+  // Disabled fields always use the theme disabled color; font still changes.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("locked");
+    area.set_enabled(false);
+    const FontSpec font{20.0f, true, false, false};
+    const Color custom = Color::rgb(0x01, 0x02, 0x03);
+    area.set_base_style(font, custom);
+    CHECK(font_is(area.base_font(), font));
+    CHECK(area.base_color().has_value() && *area.base_color() == custom);
+    NullCanvas canvas;
+    f.root.dispatch_paint(canvas);
+    CHECK(all_text_font(canvas, font));
+    CHECK(all_text_color(canvas, custom_theme.text_disabled));
+    area.set_enabled(true);
+    NullCanvas enabled;
+    f.root.dispatch_paint(enabled);
+    CHECK(all_text_color(enabled, custom));
+  }
+
+  // Color changes repaint without relayout; no color follows theme changes.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("color");
+    const Color chosen = Color::rgb(0x01, 0x02, 0x03);
+    {
+      Theme::Scope scope(custom_theme);
+      NullCanvas base;
+      f.root.dispatch_paint(base);
+      CHECK(all_text_color(base, custom_theme.text));
+      area.reset_layout_counters();
+      area.set_base_style(area.base_font(), chosen);
+      CHECK(area.base_color().has_value() && *area.base_color() == chosen);
+      CHECK(area.line_layouts() == 0 && area.layout_bytes() == 0);
+      NullCanvas custom;
+      f.root.dispatch_paint(custom);
+      CHECK(all_text_color(custom, chosen));
+      CHECK(area.line_layouts() == 0 && area.layout_bytes() == 0);
+      {
+        Theme::Scope other(other_theme);
+        NullCanvas still_custom;
+        f.root.dispatch_paint(still_custom);
+        CHECK(all_text_color(still_custom, chosen));
+        area.reset_layout_counters();
+        area.set_base_style(FontSpec{15.0f, false, true, false});
+        CHECK(!area.base_color().has_value());
+        NullCanvas follows_other;
+        f.root.dispatch_paint(follows_other);
+        CHECK(all_text_color(follows_other, other_theme.text));
+      }
+      NullCanvas follows_custom_theme;
+      f.root.dispatch_paint(follows_custom_theme);
+      CHECK(all_text_color(follows_custom_theme, custom_theme.text));
+      area.set_base_style(FontSpec{15.0f, false, true, false}, chosen);
+      area.reset_layout_counters();
+      area.set_base_style(FontSpec{15.0f, false, true, false},
+                          std::nullopt);
+      CHECK(!area.base_color().has_value());
+      CHECK(area.line_layouts() == 0 && area.layout_bytes() == 0);
+      NullCanvas back_to_theme;
+      f.root.dispatch_paint(back_to_theme);
+      CHECK(all_text_color(back_to_theme, custom_theme.text));
+    }
+  }
+
+  // Same style does nothing; invalid font sizes are ignored.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("stable");
+    const FontSpec font{18.0f, true, true, false};
+    const Color color = Color::rgb(0x22, 0x33, 0x44);
+    area.set_base_style(font, color);
+    NullCanvas initial;
+    f.root.dispatch_paint(initial);
+    f.root.take_damage();
+    int repaints = 0;
+    f.root.set_invalidate_callback([&] { ++repaints; });
+    repaints = 0;
+    area.reset_layout_counters();
+    area.set_base_style(font, color);
+    CHECK(area.line_layouts() == 0 && area.layout_bytes() == 0);
+    CHECK(repaints == 0);
+    const Damage same_damage = f.root.take_damage();
+    CHECK(!same_damage.full && same_damage.rects.empty());
+
+    repaints = 0;
+    area.reset_layout_counters();
+    area.set_base_style(font, Color::rgb(0x33, 0x44, 0x55));
+    CHECK(area.line_layouts() == 0 && area.layout_bytes() == 0);
+    CHECK(repaints > 0);
+
+    const FontSpec before_font = area.base_font();
+    const std::optional<Color> before_color = area.base_color();
+    repaints = 0;
+    area.reset_layout_counters();
+    const float bad_sizes[] = {
+        0.0f,
+        -1.0f,
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+    };
+    for (float size : bad_sizes) {
+      area.set_base_style(FontSpec{size, true, false, false},
+                          Color::rgb(0xAA, 0xBB, 0xCC));
+      CHECK(font_is(area.base_font(), before_font));
+      CHECK(area.base_color() == before_color);
+    }
+    CHECK(area.line_layouts() == 0 && area.layout_bytes() == 0);
+    CHECK(repaints == 0);
+    NullCanvas still_works;
+    f.root.dispatch_paint(still_works);
+    CHECK(!still_works.texts.empty());
+  }
+
+  // View position and scroll limits survive a font change.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_bounds({0, 0, 200, 90});
+    area.set_min_lines(1);
+    area.set_max_lines(1000);
+    std::string lines;
+    for (int i = 0; i < 40; ++i) {
+      char buf[16];
+      std::snprintf(buf, sizeof(buf), "L%03d", i);
+      if (i > 0) lines += '\n';
+      lines += buf;
+    }
+    area.set_text(lines);
+    area.set_caret(0);
+    while (area.scroll_offset() < ui_line_height(FontSpec{13}) * 10.0f) {
+      f.root.dispatch_mouse(
+          {MouseKind::Wheel, {20, 20}, MouseButton::None, -1});
+    }
+    NullCanvas before;
+    f.root.dispatch_paint(before);
+    CHECK(!before.texts.empty());
+    const std::string first_visible = before.texts.front();
+    const FontSpec larger{18.0f, true, true, false};
+    area.set_base_style(larger);
+    const float lh = ui_line_height(larger);
+    const float pref = area.preferred_height_for_width(200);
+    const float max_scroll = std::max(0.0f, pref - 90.0f);
+    CHECK(area.scroll_offset() >= 0.0f);
+    CHECK(area.scroll_offset() <= max_scroll + 0.01f);
+    CHECK(area.caret() == 0);
+    NullCanvas after;
+    f.root.dispatch_paint(after);
+    CHECK(!after.texts.empty());
+    CHECK(after.texts.front() == first_visible);
+    CHECK(all_text_font(after, larger));
+    CHECK(std::fabs(area.ime_caret_rect().h - lh) < 0.6f);
+  }
+
+  // Caret visible at the scrolled end stays visible and clamped.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_bounds({0, 0, 200, 90});
+    area.set_min_lines(1);
+    area.set_max_lines(1000);
+    std::string lines;
+    for (int i = 0; i < 60; ++i) {
+      char buf[16];
+      std::snprintf(buf, sizeof(buf), "E%03d", i);
+      if (i > 0) lines += '\n';
+      lines += buf;
+    }
+    area.set_text(lines);
+    area.set_caret(lines.size());
+    NullCanvas before;
+    f.root.dispatch_paint(before);
+    CHECK(!before.texts.empty());
+    const std::string last_visible = before.texts.back();
+    CHECK(area.scroll_offset() > 0.0f);
+    const FontSpec larger{20.0f, false, false, false};
+    area.set_base_style(larger);
+    const float pref = area.preferred_height_for_width(200);
+    const float max_scroll = std::max(0.0f, pref - 90.0f);
+    CHECK(area.scroll_offset() >= 0.0f);
+    CHECK(area.scroll_offset() <= max_scroll + 0.01f);
+    const Rect caret = area.ime_caret_rect();
+    CHECK(caret.y >= -0.5f && caret.y + caret.h <= 90.0f + 0.5f);
+    NullCanvas after;
+    f.root.dispatch_paint(after);
+    CHECK(!after.texts.empty());
+    CHECK(after.texts.back() == last_visible);
+  }
+
+  // Up/down kept column is measured again with the new font.
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_bounds({0, 0, 300, 150});
+    area.set_text("abcdefgh\nabcdefgh");
+    area.set_caret(4);
+    f.root.dispatch_key(key_down(kKeyDown));
+    CHECK(area.caret() == 13);
+    area.set_base_style(FontSpec{22.0f, true, true, false});
+    f.root.dispatch_key(key_down(kKeyUp));
+    CHECK(area.caret() == 4);
+  }
+
+}
+
 void test_text_layout_move_copy() {
   const FontSpec font{13};
   text::Layout original;
@@ -1372,9 +2200,11 @@ void test_text_edit_efficiency_and_word_range() {
     f.area->set_bounds({0, 0, 300, 150});
     f.area->set_text(std::string(8000, 'a'));
     f.area->reset_scan_steps();
-    f.root.dispatch_mouse(mouse(MouseKind::Down, 40, 15, MouseButton::Left));
+    f.root.dispatch_mouse(
+        mouse(MouseKind::Down, 40, 15, MouseButton::Left, 1));
     f.root.dispatch_mouse(mouse(MouseKind::Up, 40, 15, MouseButton::Left));
-    f.root.dispatch_mouse(mouse(MouseKind::Down, 40, 15, MouseButton::Left));
+    f.root.dispatch_mouse(
+        mouse(MouseKind::Down, 40, 15, MouseButton::Left, 2));
     f.root.dispatch_mouse(mouse(MouseKind::Up, 40, 15, MouseButton::Left));
     CHECK(f.area->selection().begin == 0 &&
           f.area->selection().end == 8000);
@@ -2670,6 +3500,312 @@ void test_a11y_change_notifications() {
   cb->set_checked(false);
   pump();
   CHECK(sink.batches.empty());
+}
+
+void test_a11y_dialogs() {
+  class MockSink final : public a11y::ChangeSink {
+   public:
+    std::vector<std::vector<a11y::ChangeEvent>> batches;
+    void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+      batches.push_back(events);
+    }
+  };
+  auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+  auto find_dialog = [](const a11y::Node& tree) -> const a11y::Node* {
+    for (const auto& child : tree.children)
+      if (child.role == a11y::Role::Dialog) return &child;
+    return nullptr;
+  };
+  auto has_named_node = [](const a11y::Node& node, a11y::Role role,
+                           const std::string& name) {
+    std::vector<const a11y::Node*> stack{&node};
+    while (!stack.empty()) {
+      const a11y::Node* current = stack.back();
+      stack.pop_back();
+      if (current->role == role && current->name == name) return true;
+      for (const auto& child : current->children) stack.push_back(&child);
+    }
+    return false;
+  };
+
+  RootView root;
+  root.set_size({400, 300});
+  DialogLayer* confirm = show_confirm(
+      root, "Confirm delete", "Delete the key?",
+      {.ok_label = "Delete", .cancel_label = "Cancel"});
+  CHECK(confirm != nullptr);
+  a11y::Node tree = a11y::snapshot(root);
+  const a11y::Node* dialog = find_dialog(tree);
+  CHECK(dialog != nullptr);
+  if (dialog) {
+    CHECK(dialog->role == a11y::Role::Dialog);
+    CHECK(dialog->modal);
+    CHECK(dialog->name == "Confirm delete");
+    CHECK(dialog->description == "Delete the key?");
+    CHECK(has_named_node(*dialog, a11y::Role::StaticText, "Confirm delete"));
+    CHECK(has_named_node(*dialog, a11y::Role::StaticText, "Delete the key?"));
+    CHECK(has_named_node(*dialog, a11y::Role::Button, "Delete"));
+    CHECK(has_named_node(*dialog, a11y::Role::Button, "Cancel"));
+  }
+  confirm->close();
+
+  DialogLayer::Options opts;
+  opts.panel_size = {220, 100};
+  opts.name = "Custom title";
+  opts.description = "Custom description";
+  auto panel = std::make_unique<View>();
+  auto* ok = panel->add_child(std::make_unique<Button>("Panel OK"));
+  ok->set_bounds({10, 10, 80, 24});
+  DialogLayer* outer = DialogLayer::show(root, std::move(panel), opts);
+  CHECK(outer != nullptr);
+  tree = a11y::snapshot(root);
+  dialog = find_dialog(tree);
+  CHECK(dialog != nullptr);
+  if (dialog) {
+    CHECK(dialog->modal);
+    CHECK(dialog->name == "Custom title");
+    CHECK(dialog->description == "Custom description");
+    CHECK(dialog->focused == false);
+  }
+
+  MockSink sink;
+  a11y::set_change_sink(&sink);
+  pump();
+  sink.batches.clear();
+  outer->set_accessible_name("Renamed title");
+  outer->set_accessible_name("Renamed title");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (sink.batches.size() == 1 && sink.batches[0].size() == 1) {
+    CHECK(sink.batches[0][0].node_id == outer->a11y_id());
+    CHECK(sink.batches[0][0].changes == a11y::Change::Name);
+  }
+  sink.batches.clear();
+  outer->set_accessible_description("Renamed description");
+  outer->set_accessible_description("Renamed description");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (sink.batches.size() == 1 && sink.batches[0].size() == 1) {
+    CHECK(sink.batches[0][0].node_id == outer->a11y_id());
+    CHECK(sink.batches[0][0].changes == a11y::Change::Description);
+  }
+  a11y::set_change_sink(nullptr);
+
+  DialogLayer::Options inner_opts;
+  inner_opts.panel_size = {180, 80};
+  inner_opts.name = "Inner title";
+  inner_opts.description = "Inner description";
+  DialogLayer* inner = DialogLayer::show(
+      root, std::make_unique<View>(), inner_opts);
+  CHECK(inner != nullptr);
+  tree = a11y::snapshot(root);
+  const a11y::Node* outer_node = nullptr;
+  const a11y::Node* inner_node = nullptr;
+  for (const auto& child : tree.children) {
+    if (child.role != a11y::Role::Dialog) continue;
+    if (child.id == outer->a11y_id()) outer_node = &child;
+    if (child.id == inner->a11y_id()) inner_node = &child;
+  }
+  CHECK(outer_node != nullptr);
+  CHECK(inner_node != nullptr);
+  if (outer_node) {
+    CHECK(outer_node->modal);
+    CHECK(outer_node->name == "Renamed title");
+    CHECK(outer_node->description == "Renamed description");
+  }
+  if (inner_node) {
+    CHECK(inner_node->modal);
+    CHECK(inner_node->name == "Inner title");
+    CHECK(inner_node->description == "Inner description");
+    CHECK(inner_node->focused);
+  }
+  inner->close();
+  outer->close();
+
+  DialogLayer* unnamed = DialogLayer::show(root, std::make_unique<View>(), {});
+  CHECK(unnamed != nullptr);
+  tree = a11y::snapshot(root);
+  dialog = find_dialog(tree);
+  CHECK(dialog != nullptr);
+  if (dialog) {
+    CHECK(dialog->role == a11y::Role::Dialog);
+    CHECK(dialog->modal);
+    CHECK(dialog->name.empty());
+    CHECK(dialog->description.empty());
+    CHECK(dialog->focused);
+  }
+  unnamed->close();
+}
+
+void test_a11y_password_and_names() {
+  class MockSink final : public a11y::ChangeSink {
+   public:
+    std::vector<std::vector<a11y::ChangeEvent>> batches;
+    void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+      batches.push_back(events);
+    }
+  };
+  auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+  auto find_node = [](const a11y::Node& tree, uint64_t id) {
+    std::vector<const a11y::Node*> stack{&tree};
+    while (!stack.empty()) {
+      const a11y::Node* node = stack.back();
+      stack.pop_back();
+      if (node->id == id) return node;
+      for (const auto& child : node->children) stack.push_back(&child);
+    }
+    return static_cast<const a11y::Node*>(nullptr);
+  };
+  auto walk_tree = [](const a11y::Node& tree, auto&& fn) {
+    std::vector<const a11y::Node*> stack{&tree};
+    while (!stack.empty()) {
+      const a11y::Node* node = stack.back();
+      stack.pop_back();
+      fn(*node);
+      for (const auto& child : node->children) stack.push_back(&child);
+    }
+  };
+
+  RootView root;
+  root.set_size({400, 300});
+  auto* secret = root.add_child(std::make_unique<TextField>());
+  secret->set_placeholder("Password");
+  const std::string password = "sëcret-密码-7";
+  secret->set_text(password);
+  secret->select_all();
+  secret->set_password(true);
+  auto* area = root.add_child(std::make_unique<TextArea>());
+  area->set_placeholder("Notes");
+  area->set_text("Body");
+  root.set_focus(secret);
+
+  a11y::Node tree = a11y::snapshot(root);
+  const a11y::Node* field_node = find_node(tree, secret->a11y_id());
+  CHECK(field_node != nullptr);
+  if (field_node) {
+    CHECK(field_node->password);
+    CHECK(field_node->value.empty());
+    CHECK(!field_node->has_text_selection);
+    CHECK(field_node->selection_start == 0 && field_node->selection_end == 0);
+  }
+  size_t password_codepoints = 0;
+  for (unsigned char c : password)
+    if ((c & 0xC0) != 0x80) ++password_codepoints;
+  walk_tree(tree, [&](const a11y::Node& node) {
+    CHECK(node.value.find(password) == std::string::npos);
+    CHECK(node.name.find(password) == std::string::npos);
+    CHECK(node.description.find(password) == std::string::npos);
+    CHECK(node.selection_start != password.size());
+    CHECK(node.selection_end != password.size());
+    CHECK(node.selection_start != password_codepoints);
+    CHECK(node.selection_end != password_codepoints);
+  });
+  const a11y::Node* area_node = find_node(tree, area->a11y_id());
+  CHECK(area_node && !area_node->password);
+  CHECK(a11y::perform(root, secret->a11y_id(), a11y::Action::SetValue,
+                      "new-secret", 0));
+  CHECK(secret->text() == "new-secret");
+  tree = a11y::snapshot(root);
+  field_node = find_node(tree, secret->a11y_id());
+  CHECK(field_node && field_node->password && field_node->value.empty() &&
+        !field_node->has_text_selection);
+  secret->set_password(false);
+  tree = a11y::snapshot(root);
+  field_node = find_node(tree, secret->a11y_id());
+  CHECK(field_node && !field_node->password &&
+        field_node->value == "new-secret");
+
+  MockSink sink;
+  a11y::set_change_sink(&sink);
+  pump();
+  sink.batches.clear();
+  secret->set_password(true);
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (sink.batches.size() == 1 && sink.batches[0].size() == 1) {
+    CHECK(sink.batches[0][0].node_id == secret->a11y_id());
+    CHECK(a11y::has_change(sink.batches[0][0].changes,
+                           a11y::Change::Password));
+  }
+  sink.batches.clear();
+  secret->set_password(true);
+  pump();
+  CHECK(sink.batches.empty());
+  sink.batches.clear();
+  secret->set_password(false);
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (sink.batches.size() == 1 && sink.batches[0].size() == 1) {
+    CHECK(a11y::has_change(sink.batches[0][0].changes,
+                           a11y::Change::Password));
+  }
+  a11y::set_change_sink(nullptr);
+
+  auto* name_field = root.add_child(std::make_unique<TextField>());
+  auto* text_area = root.add_child(std::make_unique<TextArea>());
+  CHECK(name_field->a11y_name().empty());
+  CHECK(text_area->a11y_name().empty());
+
+  a11y::set_change_sink(&sink);
+  pump();
+  sink.batches.clear();
+  name_field->set_accessible_name("Full name");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  if (sink.batches.size() == 1 && sink.batches[0].size() == 1)
+    CHECK(sink.batches[0][0].changes == a11y::Change::Name);
+  CHECK(name_field->a11y_name() == "Full name");
+  sink.batches.clear();
+  name_field->set_accessible_name("Full name");
+  name_field->set_placeholder("Name placeholder");
+  pump();
+  CHECK(sink.batches.empty());
+  CHECK(name_field->a11y_name() == "Full name");
+  name_field->set_accessible_name("");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  CHECK(name_field->a11y_name() == "Name placeholder");
+  sink.batches.clear();
+  name_field->set_placeholder("Name placeholder");
+  pump();
+  CHECK(sink.batches.empty());
+  name_field->set_placeholder("Other placeholder");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  CHECK(name_field->a11y_name() == "Other placeholder");
+  sink.batches.clear();
+  name_field->set_accessible_name("Other placeholder");
+  pump();
+  CHECK(sink.batches.empty());
+  CHECK(name_field->a11y_name() == "Other placeholder");
+
+  text_area->set_placeholder("Notes placeholder");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  CHECK(text_area->a11y_name() == "Notes placeholder");
+  sink.batches.clear();
+  text_area->set_accessible_name("Notes");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  CHECK(text_area->a11y_name() == "Notes");
+  sink.batches.clear();
+  text_area->set_placeholder("Other notes");
+  pump();
+  CHECK(sink.batches.empty());
+  CHECK(text_area->a11y_name() == "Notes");
+  text_area->set_accessible_name("");
+  pump();
+  CHECK(sink.batches.size() == 1 && sink.batches[0].size() == 1);
+  CHECK(text_area->a11y_name() == "Other notes");
+  sink.batches.clear();
+  text_area->set_accessible_name("Other notes");
+  pump();
+  CHECK(sink.batches.empty());
+  a11y::set_change_sink(nullptr);
 }
 
 void test_ime_composition() {
@@ -5535,6 +6671,210 @@ void test_text_view_links() {
   CHECK(clicked.empty());
 }
 
+float prefix_width(const std::string& text, const FontSpec& font) {
+  float x = 0;
+  size_t i = 0;
+  for (uint32_t len : text::utf8::cluster_lengths(text)) {
+    x += measure_ui_text(std::string_view(text).substr(i, len), font);
+    i += len;
+  }
+  return x;
+}
+
+void test_text_view_click_callback() {
+  const FontSpec mono{13, false, true};
+  const Color black = colors::kBlack;
+  RootView root;
+  root.set_size({400, 200});
+  auto* tv = root.add_child(std::make_unique<TextView>());
+  tv->set_bounds({0, 0, 400, 200});
+  tv->set_base_style(mono, black);
+  tv->set_plain_text("hello world");
+  std::vector<size_t> clicked;
+  tv->set_on_click([&](size_t offset) { clicked.push_back(offset); });
+  const auto click = [&](float x, float y, int count = 0) {
+    root.dispatch_mouse(mouse(MouseKind::Down, x, y, MouseButton::Left,
+                              count));
+    root.dispatch_mouse(mouse(MouseKind::Up, x, y, MouseButton::Left));
+  };
+  const float w0 = measure_ui_text("x", mono);
+
+  // Press alone does not fire; release of a plain click reports the byte
+  // offset.
+  root.dispatch_mouse(mouse(MouseKind::Down, w0 * 2 + 0.1f, 2,
+                            MouseButton::Left));
+  CHECK(clicked.empty());
+  root.dispatch_mouse(mouse(MouseKind::Up, w0 * 2 + 0.1f, 2,
+                            MouseButton::Left));
+  CHECK(clicked == std::vector<size_t>({2}));
+
+  // A drag selection does not fire a plain click.
+  clicked.clear();
+  root.dispatch_mouse(mouse(MouseKind::Down, w0 * 2 + 0.1f, 2,
+                            MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Move, w0 * 5 + 0.1f, 2));
+  root.dispatch_mouse(mouse(MouseKind::Up, w0 * 5 + 0.1f, 2,
+                            MouseButton::Left));
+  CHECK(tv->selected_text() == "llo");
+  CHECK(clicked.empty());
+
+  // Non-Latin text reports UTF-8 byte offsets, not glyph indices.
+  tv->set_plain_text("café 漢字");
+  clicked.clear();
+  float x = prefix_width("café ", mono) + 0.1f;
+  click(x, 2);
+  CHECK(clicked.size() == 1 && clicked.back() == std::string("café ").size());
+  x = prefix_width("café 漢", mono) + 0.1f;
+  click(x, 2);
+  CHECK(clicked.size() == 2 && clicked.back() == std::string("café 漢").size());
+
+  // Wrapped lines map to the offset of the glyph at the clicked line.
+  const std::string wrapped = "alpha beta gamma";
+  tv->set_plain_text(wrapped);
+  tv->set_bounds({0, 0, prefix_width("alpha ", mono) + 1.0f, 200});
+  tv->layout();
+  clicked.clear();
+  const auto& lines = tv->layout_data().lines();
+  CHECK(lines.size() >= 2);
+  if (lines.size() >= 2) {
+    const float ly = lines[1].y + lines[1].height * 0.5f;
+    click(1.0f, ly);
+    CHECK(clicked.size() == 1);
+    CHECK(clicked.back() == 6);
+    CHECK(wrapped.compare(0, 6, "alpha ") == 0);
+    CHECK(wrapped.compare(clicked.back(), 4, "beta") == 0);
+  }
+
+  // Below the last line clamps like the selection caret; empty text reports 0.
+  tv->set_bounds({0, 0, 400, 200});
+  tv->set_plain_text("hello");
+  clicked.clear();
+  click(prefix_width("he", mono) + 0.1f, 150.0f);
+  CHECK(clicked == std::vector<size_t>({2}));
+  tv->set_plain_text("");
+  clicked.clear();
+  click(1.0f, 1.0f);
+  CHECK(clicked == std::vector<size_t>({0}));
+
+  // Non-selectable views still report plain clicks.
+  tv->set_selectable(false);
+  tv->set_plain_text("hello");
+  clicked.clear();
+  click(prefix_width("he", mono) + 0.1f, 2.0f);
+  CHECK(clicked == std::vector<size_t>({2}));
+  CHECK(tv->selection().first == 0 && tv->selection().second == 0);
+
+  // Link activation takes precedence over the plain click callback.
+  tv->set_selectable(true);
+  tv->set_runs({
+      {"see ", {mono, black, false, {}}},
+      {"docs", {mono, Color::rgb(0, 0, 220), true, "https://docs.test"}},
+      {" now", {mono, black, false, {}}},
+  });
+  clicked.clear();
+  std::string href;
+  tv->set_on_link_clicked([&](std::string_view value) {
+    href = std::string(value);
+  });
+  click(prefix_width("see d", mono) + 0.1f, 2.0f);
+  CHECK(href == "https://docs.test");
+  CHECK(clicked.empty());
+  tv->set_on_link_clicked(nullptr);
+
+  // Changing the text inside the callback is safe.
+  tv->set_plain_text("hello");
+  size_t seen = static_cast<size_t>(-1);
+  tv->set_on_click([&](size_t offset) {
+    seen = offset;
+    tv->set_plain_text("changed");
+  });
+  click(prefix_width("he", mono) + 0.1f, 2.0f);
+  CHECK(seen == 2);
+  CHECK(tv->layout_data().text() == "changed");
+
+  // Destroying the view inside the callback is safe too.
+  RootView doomed_root;
+  doomed_root.set_size({200, 100});
+  auto* doomed = doomed_root.add_child(std::make_unique<TextView>());
+  doomed->set_bounds({0, 0, 200, 100});
+  doomed->set_base_style(mono, black);
+  doomed->set_plain_text("hello");
+  bool destroyed = false;
+  doomed->set_on_click([&](size_t) {
+    destroyed = true;
+    doomed_root.remove_child(doomed);
+  });
+  doomed_root.dispatch_mouse(
+      mouse(MouseKind::Down, 2, 2, MouseButton::Left));
+  doomed_root.dispatch_mouse(mouse(MouseKind::Up, 2, 2, MouseButton::Left));
+  CHECK(destroyed);
+  CHECK(doomed_root.children().empty());
+}
+
+void test_text_view_empty_line_clicks() {
+  const FontSpec mono{13, false, true};
+  RootView root;
+  root.set_size({400, 200});
+  auto* tv = root.add_child(std::make_unique<TextView>());
+  tv->set_bounds({0, 0, 400, 200});
+  tv->set_base_style(mono, colors::kBlack);
+  std::vector<size_t> clicked;
+  tv->set_on_click([&](size_t offset) { clicked.push_back(offset); });
+  const auto click = [&](float x, float y) {
+    clicked.clear();
+    root.dispatch_mouse(mouse(MouseKind::Down, x, y, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Up, x, y, MouseButton::Left));
+    return clicked.size() == 1 ? clicked.back()
+                               : static_cast<size_t>(-1);
+  };
+  const auto check_lines = [&](const std::string& text,
+                               const std::vector<size_t>& expected_right,
+                               const std::vector<size_t>& expected_left) {
+    tv->set_plain_text(text);
+    tv->set_bounds({0, 0, 400, 200});
+    tv->layout();
+    const auto& lines = tv->layout_data().lines();
+    CHECK(lines.size() == expected_right.size());
+    if (lines.size() != expected_right.size()) return;
+    std::vector<size_t> right, left;
+    for (const text::Line& line : lines) {
+      const float y = line.y + line.height * 0.5f;
+      right.push_back(click(300.0f, y));
+      left.push_back(click(1.0f, y));
+    }
+    CHECK(right == expected_right);
+    CHECK(left == expected_left);
+  };
+
+  check_lines("ab\n\ncd", {2, 3, 6}, {0, 3, 4});
+  check_lines("\n\nab", {0, 1, 4}, {0, 1, 2});
+  check_lines("ab\n\n", {2, 3}, {0, 3});
+  check_lines("\n", {0}, {0});
+  check_lines("ab\r\n\r\ncd", {2, 4, 8}, {0, 4, 6});
+
+  // A selection from an empty line to the end of the next line includes the
+  // empty line's newline, and copies the same text.
+  tv->set_plain_text("ab\n\ncd");
+  tv->set_bounds({0, 0, 400, 200});
+  tv->layout();
+  const auto& lines = tv->layout_data().lines();
+  CHECK(lines.size() == 3);
+  if (lines.size() == 3) {
+    FakeClipboard clip;
+    tv->set_clipboard(&clip);
+    const float empty_y = lines[1].y + lines[1].height * 0.5f;
+    const float cd_y = lines[2].y + lines[2].height * 0.5f;
+    root.dispatch_mouse(mouse(MouseKind::Down, 1.0f, empty_y,
+                              MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Move, 300.0f, cd_y));
+    root.dispatch_mouse(
+        mouse(MouseKind::Up, 300.0f, cd_y, MouseButton::Left));
+    CHECK(tv->selected_text() == "\ncd");
+    root.dispatch_key(key_down('C', true, false, true));
+    CHECK(clip.data == "\ncd");
+  }
+}
+
 void test_text_view_preferred_height() {
   TextView tv;
   const FontSpec mono{13, false, true};
@@ -8067,6 +9407,181 @@ void test_xsettings_icon_theme_parser() {
   }
 }
 
+void test_xsettings_double_click_parser() {
+  auto append_u16 = [](std::vector<uint8_t>& out, bool lsb, uint16_t v) {
+    if (lsb) {
+      out.push_back(static_cast<uint8_t>(v & 0xFF));
+      out.push_back(static_cast<uint8_t>(v >> 8));
+    } else {
+      out.push_back(static_cast<uint8_t>(v >> 8));
+      out.push_back(static_cast<uint8_t>(v & 0xFF));
+    }
+  };
+  auto append_u32 = [](std::vector<uint8_t>& out, bool lsb, uint32_t v) {
+    if (lsb) {
+      for (int i = 0; i < 4; ++i) out.push_back((v >> (8 * i)) & 0xFF);
+    } else {
+      for (int i = 3; i >= 0; --i) out.push_back((v >> (8 * i)) & 0xFF);
+    }
+  };
+  auto pad = [](std::vector<uint8_t>& out) {
+    while (out.size() % 4 != 0) out.push_back(0);
+  };
+  auto make_blob = [&](bool lsb, bool with_values, int32_t time_ms,
+                       int32_t distance) {
+    std::vector<uint8_t> out;
+    out.push_back(lsb ? 0 : 1);
+    out.insert(out.end(), 3, 0);
+    append_u32(out, lsb, 9);  // serial
+    append_u32(out, lsb, with_values ? 3 : 1);
+    auto add_name = [&](uint8_t type, const std::string& name) {
+      out.push_back(type);
+      out.push_back(0);
+      append_u16(out, lsb, static_cast<uint16_t>(name.size()));
+      out.insert(out.end(), name.begin(), name.end());
+      pad(out);
+    };
+    // Icon theme string.
+    add_name(1, "Net/IconThemeName");
+    const std::string theme = "Adwaita";
+    append_u32(out, lsb, static_cast<uint32_t>(theme.size()));
+    out.insert(out.end(), theme.begin(), theme.end());
+    pad(out);
+    if (with_values) {
+      // Type 0 is a signed 32-bit integer.
+      add_name(0, "Net/DoubleClickTime");
+      append_u32(out, lsb, static_cast<uint32_t>(time_ms));
+      add_name(0, "Net/DoubleClickDistance");
+      append_u32(out, lsb, static_cast<uint32_t>(distance));
+    }
+    return out;
+  };
+  struct Entry {
+    uint8_t type;
+    std::string name;
+    int32_t integer = 0;
+    std::string text;
+  };
+  auto make_entries = [&](bool lsb, const std::vector<Entry>& entries) {
+    std::vector<uint8_t> out;
+    out.push_back(lsb ? 0 : 1);
+    out.insert(out.end(), 3, 0);
+    append_u32(out, lsb, 10);  // serial
+    append_u32(out, lsb, static_cast<uint32_t>(entries.size()));
+    for (const Entry& entry : entries) {
+      out.push_back(entry.type);
+      out.push_back(0);
+      append_u16(out, lsb, static_cast<uint16_t>(entry.name.size()));
+      out.insert(out.end(), entry.name.begin(), entry.name.end());
+      pad(out);
+      if (entry.type == 1) {
+        append_u32(out, lsb, static_cast<uint32_t>(entry.text.size()));
+        out.insert(out.end(), entry.text.begin(), entry.text.end());
+        pad(out);
+      } else {
+        append_u32(out, lsb, static_cast<uint32_t>(entry.integer));
+      }
+    }
+    return out;
+  };
+  auto write_count = [&](std::vector<uint8_t>& out, bool lsb, uint32_t count) {
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t shift = lsb ? 8u * i : 8u * (3 - i);
+      out[8 + i] = static_cast<uint8_t>((count >> shift) & 0xFF);
+    }
+  };
+
+  for (bool lsb : {true, false}) {
+    const auto blob = make_blob(lsb, true, 360, 7);
+    xsettings::Settings settings;
+    CHECK(xsettings::parse_settings(blob.data(), blob.size(), &settings));
+    CHECK(settings.icon_theme == "Adwaita");
+    CHECK(settings.has_double_click_time &&
+          settings.double_click_time_ms == 360);
+    CHECK(settings.has_double_click_distance &&
+          settings.double_click_distance == 7);
+    std::string theme;
+    CHECK(xsettings::parse_icon_theme(blob.data(), blob.size(), &theme));
+    CHECK(theme == "Adwaita");
+
+    const auto absent = make_blob(lsb, false, 0, 0);
+    xsettings::Settings defaults;
+    CHECK(xsettings::parse_settings(absent.data(), absent.size(),
+                                    &defaults));
+    CHECK(defaults.icon_theme == "Adwaita");
+    CHECK(!defaults.has_double_click_time);
+    CHECK(!defaults.has_double_click_distance);
+
+    const auto negative = make_blob(lsb, true, -5, -1);
+    xsettings::Settings ignored;
+    CHECK(xsettings::parse_settings(negative.data(), negative.size(),
+                                    &ignored));
+    CHECK(!ignored.has_double_click_time);
+    CHECK(!ignored.has_double_click_distance);
+
+    xsettings::Settings truncated;
+    CHECK(!xsettings::parse_settings(blob.data(), blob.size() - 3,
+                                     &truncated));
+    CHECK(!xsettings::parse_settings(blob.data(), 11, &truncated));
+    std::vector<uint8_t> malformed = blob;
+    malformed[0] = 2;
+    CHECK(!xsettings::parse_settings(malformed.data(), malformed.size(),
+                                     &truncated));
+
+    // An empty icon theme stays independent of the double click settings.
+    const auto empty_theme = make_entries(
+        lsb,
+        {{1, "Net/IconThemeName", 0, ""},
+         {0, "Net/DoubleClickTime", 360, ""},
+         {0, "Net/DoubleClickDistance", 7, ""}});
+    xsettings::Settings no_theme;
+    CHECK(xsettings::parse_settings(empty_theme.data(), empty_theme.size(),
+                                    &no_theme));
+    CHECK(no_theme.icon_theme.empty());
+    CHECK(no_theme.has_double_click_time &&
+          no_theme.double_click_time_ms == 360);
+    CHECK(no_theme.has_double_click_distance &&
+          no_theme.double_click_distance == 7);
+    std::string untouched = "Old";
+    CHECK(!xsettings::parse_icon_theme(empty_theme.data(), empty_theme.size(),
+                                       &untouched));
+    CHECK(untouched == "Old");
+
+    // A later truncated entry keeps the settings already read.
+    auto partial = make_entries(
+        lsb, {{1, "Net/IconThemeName", 0, "Adwaita"},
+              {0, "Net/DoubleClickTime", 360, ""}});
+    write_count(partial, lsb, 3);
+    xsettings::Settings partial_settings;
+    CHECK(!xsettings::parse_settings(partial.data(), partial.size(),
+                                     &partial_settings));
+    CHECK(partial_settings.icon_theme == "Adwaita");
+    CHECK(partial_settings.has_double_click_time &&
+          partial_settings.double_click_time_ms == 360);
+    CHECK(!partial_settings.has_double_click_distance);
+    std::string partial_theme;
+    CHECK(!xsettings::parse_icon_theme(partial.data(), partial.size(),
+                                       &partial_theme));
+    CHECK(partial_theme == "Adwaita");
+
+    // A later unknown entry also keeps the earlier theme and settings.
+    const auto bad_entry = make_entries(
+        lsb, {{1, "Net/IconThemeName", 0, "Adwaita"},
+              {0, "Net/DoubleClickTime", 360, ""},
+              {9, "Bad/Type", 0, ""}});
+    xsettings::Settings bad_settings;
+    CHECK(!xsettings::parse_settings(bad_entry.data(), bad_entry.size(),
+                                     &bad_settings));
+    CHECK(bad_settings.icon_theme == "Adwaita");
+    CHECK(bad_settings.has_double_click_time &&
+          bad_settings.double_click_time_ms == 360);
+    std::string bad_theme;
+    CHECK(!xsettings::parse_icon_theme(bad_entry.data(), bad_entry.size(),
+                                       &bad_theme));
+    CHECK(bad_theme == "Adwaita");
+  }
+}
+
 void test_image_view() {
   RootView root;
   root.set_size({100, 100});
@@ -8455,6 +9970,701 @@ void test_confirm_dialog() {
                {.on_result = [&result](bool ok) { result = ok ? 1 : 0; }});
   root.dispatch_key({KeyKind::Down, 0, kKeySpace});
   CHECK(result == 1);
+}
+
+void test_space_focus_change_dialogs_and_button() {
+  for (int kind = 0; kind < 2; ++kind) {
+    RootView root;
+    root.set_size({400, 300});
+    View* field = nullptr;
+    TextField* text_field = nullptr;
+    TextArea* text_area = nullptr;
+    if (kind == 0) {
+      text_field = root.add_child(std::make_unique<TextField>());
+      text_field->set_bounds({10, 10, 200, 28});
+      text_field->set_text("hello");
+      text_field->select_all();
+      field = text_field;
+    } else {
+      text_area = root.add_child(std::make_unique<TextArea>());
+      text_area->set_bounds({10, 10, 200, 60});
+      text_area->set_text("hello");
+      text_area->select_all();
+      field = text_area;
+    }
+    root.set_focus(field);
+    int results = 0;
+    bool accepted = false;
+    show_confirm(root, "Confirm", "Replace the selection?",
+                 {.ok_label = "OK",
+                  .cancel_label = "Cancel",
+                  .on_result = [&](bool ok) {
+                    ++results;
+                    accepted = ok;
+                  }});
+    CHECK(root.focused() != field);
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(results == 1 && accepted);
+    CHECK(root.focus_trap() == nullptr);
+    CHECK(root.focused() == field);
+    CHECK((text_field ? text_field->text() : text_area->text()) == "hello");
+
+    // A normal Space after the dialog still types into the restored field.
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK((text_field ? text_field->text() : text_area->text()) == " ");
+  }
+
+  // Cancel also restores focus during the Space Down.
+  {
+    RootView root;
+    root.set_size({400, 300});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 200, 28});
+    field->set_text("hello");
+    field->select_all();
+    root.set_focus(field);
+    int results = 0;
+    bool accepted = true;
+    show_confirm(root, "Confirm", "Replace the selection?",
+                 {.ok_label = "OK",
+                  .cancel_label = "Cancel",
+                  .on_result = [&](bool ok) {
+                    ++results;
+                    accepted = ok;
+                  }});
+    root.dispatch_key(key_down(kKeyTab));
+    root.dispatch_key(key_up(kKeyTab));
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(results == 1 && !accepted);
+    CHECK(root.focused() == field);
+    CHECK(field->text() == "hello");
+  }
+
+  // A button whose handler focuses a text field.
+  {
+    RootView root;
+    root.set_size({400, 300});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 200, 28});
+    auto* button = root.add_child(std::make_unique<Button>("Edit"));
+    button->set_bounds({10, 50, 80, 28});
+    button->set_on_click([&] { root.set_focus(field); });
+    root.set_focus(button);
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(root.focused() == field);
+    CHECK(field->text().empty());
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(field->text() == " ");
+  }
+
+  // A dialog opened over a second dialog returns focus synchronously on each
+  // close, and neither Space reaches the field behind both dialogs.
+  {
+    RootView root;
+    root.set_size({400, 300});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 200, 28});
+    field->set_text("hello");
+    field->select_all();
+    root.set_focus(field);
+    int outer_results = 0;
+    int inner_results = 0;
+    bool outer_ok = false;
+    bool inner_ok = false;
+    DialogLayer* outer = show_confirm(
+        root, "Outer", "Outer dialog?",
+        {.on_result = [&](bool ok) {
+          ++outer_results;
+          outer_ok = ok;
+        }});
+    View* outer_focus = root.focused();
+    CHECK(outer_focus != nullptr && outer_focus != field);
+    DialogLayer* inner = show_confirm(
+        root, "Inner", "Inner dialog?",
+        {.on_result = [&](bool ok) {
+          ++inner_results;
+          inner_ok = ok;
+        }});
+    CHECK(root.focus_trap() == inner);
+    CHECK(root.focused() != outer_focus && root.focused() != field);
+
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(inner_results == 1 && inner_ok && outer_results == 0);
+    CHECK(root.focus_trap() == outer);
+    CHECK(root.focused() == outer_focus);
+    CHECK(field->text() == "hello");
+
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(outer_results == 1 && outer_ok);
+    CHECK(root.focus_trap() == nullptr);
+    CHECK(root.focused() == field);
+    CHECK(field->text() == "hello");
+
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(field->text() == " ");
+  }
+}
+
+void test_space_focus_change_press_lifetime() {
+  // Only Space is affected: another key that moves focus still delivers its
+  // character to the new focus.
+  {
+    RootView root;
+    root.set_size({300, 120});
+    class FocusMoveView final : public View {
+     public:
+      RootView* root = nullptr;
+      View* target = nullptr;
+      bool can_focus() const override { return true; }
+      bool on_key(const KeyEvent& e) override {
+        if (e.kind == KeyKind::Down && e.vk == 'X') {
+          root->set_focus(target);
+          return true;
+        }
+        return false;
+      }
+    };
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 160, 28});
+    auto* mover = root.add_child(std::make_unique<FocusMoveView>());
+    mover->set_bounds({10, 50, 100, 28});
+    mover->root = &root;
+    mover->target = field;
+    root.set_focus(mover);
+    root.dispatch_key(key_down('X'));
+    root.dispatch_key(char_key('x'));
+    root.dispatch_key(key_up('X'));
+    CHECK(root.focused() == field);
+    CHECK(field->text() == "x");
+  }
+
+  // A handled Space Down whose focus does not change leaves its Char intact.
+  {
+    RootView root;
+    root.set_size({300, 80});
+    class SpaceEchoView final : public View {
+     public:
+      int chars = 0;
+      bool can_focus() const override { return true; }
+      bool on_key(const KeyEvent& e) override {
+        if (e.kind == KeyKind::Down && e.vk == kKeySpace) return true;
+        if (e.kind == KeyKind::Char && e.ch == ' ') {
+          ++chars;
+          return true;
+        }
+        return false;
+      }
+    };
+    auto* echo = root.add_child(std::make_unique<SpaceEchoView>());
+    echo->set_bounds({0, 0, 100, 40});
+    root.set_focus(echo);
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(echo->chars == 1);
+  }
+
+  // Held Space: repeats are more Down/Char pairs. Once the press moved focus,
+  // the repeats must not type either until the Up.
+  {
+    RootView root;
+    root.set_size({400, 300});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 200, 28});
+    field->set_text("hello");
+    field->select_all();
+    root.set_focus(field);
+    int results = 0;
+    show_confirm(root, "Confirm", "Replace?",
+                 {.on_result = [&](bool) { ++results; }});
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    CHECK(results == 1);
+    CHECK(field->text() == "hello");
+    for (int i = 0; i < 3; ++i) {
+      root.dispatch_key(key_repeat_down(kKeySpace));
+      root.dispatch_key(char_key(' '));
+      CHECK(field->text() == "hello");
+    }
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(field->text() == "hello");
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(field->text() == " ");
+  }
+
+  // Held Space repeats type normally when the initial Down did not move focus.
+  {
+    RootView root;
+    root.set_size({300, 80});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 160, 28});
+    root.set_focus(field);
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_repeat_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_repeat_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(field->text() == "   ");
+  }
+
+  // Held Space whose Char moved focus (a ToolbarButton acts on Char): the
+  // consumed Char does not count, and later repeats must not type until Up.
+  {
+    RootView root;
+    root.set_size({300, 120});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 160, 28});
+    auto* button = root.add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Edit"));
+    button->set_bounds({10, 50, 100, 28});
+    int clicks = 0;
+    button->set_on_click([&] {
+      ++clicks;
+      root.set_focus(field);
+    });
+    root.set_focus(button);
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    CHECK(clicks == 1);
+    CHECK(root.focused() == field);
+    CHECK(field->text().empty());
+    for (int i = 0; i < 2; ++i) {
+      root.dispatch_key(key_repeat_down(kKeySpace));
+      root.dispatch_key(char_key(' '));
+    }
+    CHECK(field->text().empty());
+    root.dispatch_key(key_up(kKeySpace));
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(field->text() == " ");
+  }
+
+  // A menu activated by Space on Char restores focus to a field; repeats of
+  // that same held press still must not type.
+  {
+    RootView root;
+    root.set_size({400, 300});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 200, 28});
+    field->set_text("hello");
+    field->select_all();
+    root.set_focus(field);
+    int calls = 0;
+    int last_id = -1;
+    Menu context;
+    context.title = "Context";
+    context.add(test_menu_item(21, "Copy"));
+    auto* layer = root.add_child(std::make_unique<MenuLayer>([&](int id) {
+      last_id = id;
+      ++calls;
+    }));
+    layer->set_bounds({0, 0, 400, 300});
+    layer->open(context.items, {10, 50}, context.title);
+    root.dispatch_key(key_down(kKeyDown));
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    CHECK(calls == 1 && last_id == 21);
+    CHECK(root.focused() == field);
+    CHECK(field->text() == "hello");
+    for (int i = 0; i < 2; ++i) {
+      root.dispatch_key(key_repeat_down(kKeySpace));
+      root.dispatch_key(char_key(' '));
+    }
+    CHECK(field->text() == "hello");
+    root.dispatch_key(key_up(kKeySpace));
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(field->text() == " ");
+  }
+
+  // Lost Up: no Space Up arrives after focus moved; the next normal press has
+  // repeat=false and must still type.
+  {
+    RootView root;
+    root.set_size({300, 120});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 160, 28});
+    auto* button = root.add_child(std::make_unique<Button>("Edit"));
+    button->set_bounds({10, 50, 80, 28});
+    button->set_on_click([&] { root.set_focus(field); });
+    root.set_focus(button);
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    CHECK(field->text().empty());
+    // Window lost focus while Space was held: no Up. Next Space is fresh.
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(field->text() == " ");
+  }
+
+  // The pending mark is cleared by the Char it drops, so a following Char
+  // arrives.
+  {
+    RootView root;
+    root.set_size({300, 120});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 160, 28});
+    auto* button = root.add_child(std::make_unique<Button>("Edit"));
+    button->set_bounds({10, 50, 80, 28});
+    button->set_on_click([&] { root.set_focus(field); });
+    root.set_focus(button);
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(char_key(' '));  // dropped
+    root.dispatch_key(char_key(' '));  // mark is gone; arrives
+    root.dispatch_key(key_up(kKeySpace));
+    CHECK(field->text() == " ");
+  }
+
+  // The Space Up clears the mark even if no Char arrived in between.
+  {
+    RootView root;
+    root.set_size({300, 120});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 160, 28});
+    auto* button = root.add_child(std::make_unique<Button>("Edit"));
+    button->set_bounds({10, 50, 80, 28});
+    button->set_on_click([&] { root.set_focus(field); });
+    root.set_focus(button);
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(key_up(kKeySpace));
+    root.dispatch_key(char_key(' '));
+    CHECK(field->text() == " ");
+  }
+
+  // A fresh non-repeat Down clears a stale mark, and so does a repeat of a
+  // different key.
+  for (int mode = 0; mode < 2; ++mode) {
+    RootView root;
+    root.set_size({300, 120});
+    auto* field = root.add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 160, 28});
+    auto* button = root.add_child(std::make_unique<Button>("Edit"));
+    button->set_bounds({10, 50, 80, 28});
+    button->set_on_click([&] { root.set_focus(field); });
+    root.set_focus(button);
+    root.dispatch_key(key_down(kKeySpace));
+    root.dispatch_key(mode == 0 ? key_down('A') : key_repeat_down('A'));
+    root.dispatch_key(char_key(' '));
+    root.dispatch_key(key_up('A'));
+    CHECK(field->text() == " ");
+  }
+}
+
+void test_space_focus_change_ime_state() {
+  RootView root;
+  root.set_size({300, 160});
+  auto* field = root.add_child(std::make_unique<TextField>());
+  field->set_bounds({10, 10, 160, 28});
+  auto* button = root.add_child(std::make_unique<Button>("Edit"));
+  button->set_bounds({10, 50, 80, 28});
+  button->set_on_click([&] { root.set_focus(field); });
+  root.set_focus(button);
+
+  // A handled Space Down moves focus; input-method repeats stay suppressed
+  // until the Space Up.
+  root.dispatch_key(key_down(kKeySpace));
+  root.dispatch_key(char_key(' '));
+  CHECK(root.focused() == field);
+  CHECK(field->text().empty());
+  CHECK(root.note_ime_key(key_repeat_down(kKeySpace)));
+  CHECK(root.note_ime_key(key_repeat_down(kKeySpace)));
+  root.dispatch_key(key_up(kKeySpace));
+  CHECK(!root.note_ime_key(key_repeat_down(kKeySpace)));
+
+  // The next fresh press types normally.
+  root.dispatch_key(key_down(kKeySpace));
+  root.dispatch_key(char_key(' '));
+  root.dispatch_key(key_up(kKeySpace));
+  CHECK(field->text() == " ");
+
+  // A repeat of another key clears the held Space suppression.
+  root.set_focus(button);
+  root.dispatch_key(key_down(kKeySpace));
+  root.dispatch_key(char_key(' '));
+  CHECK(root.focused() == field);
+  CHECK(root.note_ime_key(key_repeat_down(kKeySpace)));
+  CHECK(!root.note_ime_key(key_repeat_down('A')));
+  CHECK(!root.note_ime_key(key_repeat_down(kKeySpace)));
+
+  // A fresh non-repeat Space Down clears stale suppression after a lost Up.
+  root.set_focus(button);
+  root.dispatch_key(key_down(kKeySpace));
+  root.dispatch_key(char_key(' '));
+  CHECK(root.focused() == field);
+  CHECK(root.note_ime_key(key_repeat_down(kKeySpace)));
+  CHECK(!root.note_ime_key(key_down(kKeySpace)));
+  CHECK(!root.note_ime_key(key_repeat_down(kKeySpace)));
+}
+
+void test_space_focus_change_lifetimes() {
+  // A handler may delete the RootView while Space Down is dispatched.
+  {
+    auto root = std::make_unique<RootView>();
+    root->set_size({300, 200});
+    auto* field = root->add_child(std::make_unique<TextField>());
+    field->set_bounds({10, 10, 160, 28});
+    auto* button = root->add_child(std::make_unique<Button>("Edit"));
+    button->set_bounds({10, 50, 80, 28});
+    int clicks = 0;
+    button->set_on_click([&] {
+      ++clicks;
+      root->set_focus(field);
+      root.reset();
+    });
+    root->set_focus(button);
+    CHECK(root->dispatch_key(key_down(kKeySpace)));
+    CHECK(clicks == 1);
+    CHECK(root == nullptr);
+  }
+
+  // A handler may delete the RootView on the Char that activates a
+  // ToolbarButton after an unchanged-focus Space Down.
+  {
+    auto root = std::make_unique<RootView>();
+    root->set_size({300, 200});
+    auto* button = root->add_child(
+        std::make_unique<ToolbarButton>(ButtonIcon::Plus, "Go"));
+    button->set_bounds({10, 10, 100, 28});
+    int clicks = 0;
+    button->set_on_click([&] {
+      ++clicks;
+      root.reset();
+    });
+    root->set_focus(button);
+    CHECK(root->dispatch_key(key_down(kKeySpace)));
+    CHECK(clicks == 0 && root != nullptr);
+    CHECK(root->dispatch_key(char_key(' ')));
+    CHECK(clicks == 1 && root == nullptr);
+  }
+
+  // A handler may delete the window (Widget) from Space Down.
+#if !defined(__APPLE__) && !defined(__HAIKU__)
+  {
+    WindowDesc desc;
+    desc.width = 300;
+    desc.height = 200;
+    auto widget = Widget::create(desc);
+    if (!widget) {
+      printf("  no display, skipped window lifetime\n");
+    } else {
+      auto* field =
+          widget->root().add_child(std::make_unique<TextField>());
+      field->set_bounds({10, 10, 160, 28});
+      auto* button = widget->root().add_child(std::make_unique<Button>("Edit"));
+      button->set_bounds({10, 50, 80, 28});
+      int clicks = 0;
+      button->set_on_click([&] {
+        ++clicks;
+        widget->root().set_focus(field);
+        widget.reset();
+      });
+      widget->root().set_focus(button);
+      CHECK(widget->root().dispatch_key(key_down(kKeySpace)));
+      CHECK(clicks == 1);
+      CHECK(widget == nullptr);
+    }
+  }
+#endif
+}
+
+void test_widget_close_requests() {
+#if !defined(__APPLE__) && !defined(__HAIKU__)
+  const auto pump = [] {
+    kumiko::detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+  WindowDesc desc;
+  desc.width = 300;
+  desc.height = 200;
+  auto make_widget = [&] { return Widget::create(desc); };
+
+  // Without a handler the window closes as before and on_close runs once.
+  {
+    auto widget = make_widget();
+    if (!widget) {
+      printf("  no display, skipped widget close requests\n");
+      return;
+    }
+    int closes = 0;
+    widget->set_on_close([&] { ++closes; });
+    CHECK(widget->on_close_requested());
+    pump();
+    CHECK(closes == 1);
+    CHECK(widget->on_close_requested());
+    pump();
+    CHECK(closes == 1);
+  }
+
+  // A handler can refuse, then accept on a later request.
+  {
+    auto widget = make_widget();
+    if (!widget) return;
+    int calls = 0;
+    int closes = 0;
+    widget->set_on_close([&] { ++closes; });
+    widget->set_on_close_request([&] {
+      ++calls;
+      return false;
+    });
+    CHECK(!widget->on_close_requested());
+    pump();
+    CHECK(calls == 1 && closes == 0);
+    widget->set_on_close_request([&] {
+      ++calls;
+      return true;
+    });
+    CHECK(widget->on_close_requested());
+    pump();
+    CHECK(calls == 2 && closes == 1);
+    widget->close();
+    pump();
+    CHECK(closes == 1);
+  }
+
+  // Replacing the handler keeps the running callback alive.
+  {
+    auto widget = make_widget();
+    if (!widget) return;
+    int original = 0;
+    int replacement = 0;
+    std::weak_ptr<int> weak;
+    {
+      auto state = std::make_shared<int>(9);
+      weak = state;
+      widget->set_on_close_request([&, state] {
+        ++original;
+        widget->set_on_close_request([&] {
+          ++replacement;
+          return false;
+        });
+        CHECK(!weak.expired() && *state == 9);
+        return false;
+      });
+    }
+    CHECK(!widget->on_close_requested());
+    CHECK(original == 1 && replacement == 0);
+    CHECK(!widget->on_close_requested());
+    CHECK(original == 1 && replacement == 1);
+  }
+
+  // Clearing the handler makes the next request close normally.
+  {
+    auto widget = make_widget();
+    if (!widget) return;
+    int calls = 0;
+    int closes = 0;
+    widget->set_on_close([&] { ++closes; });
+    widget->set_on_close_request([&] {
+      ++calls;
+      widget->set_on_close_request({});
+      return false;
+    });
+    CHECK(!widget->on_close_requested());
+    CHECK(calls == 1 && closes == 0);
+    CHECK(widget->on_close_requested());
+    pump();
+    CHECK(calls == 1 && closes == 1);
+  }
+
+  // The handler may open a dialog; a second request while it is open is safe.
+  {
+    auto widget = make_widget();
+    if (!widget) return;
+    int calls = 0;
+    int closes = 0;
+    DialogLayer* dialog = nullptr;
+    widget->set_on_close([&] { ++closes; });
+    widget->set_on_close_request([&] {
+      ++calls;
+      if (!dialog) {
+        dialog = widget->show_dialog(std::make_unique<View>(),
+                                     DialogLayer::Options{});
+      }
+      return false;
+    });
+    CHECK(!widget->on_close_requested());
+    CHECK(dialog != nullptr);
+    CHECK(widget->root().focus_trap() == dialog);
+    CHECK(!widget->on_close_requested());
+    CHECK(calls == 2 && closes == 0);
+    if (dialog) dialog->close();
+    widget->set_on_close_request(nullptr);
+    CHECK(widget->on_close_requested());
+    pump();
+    CHECK(closes == 1);
+  }
+
+  // The handler may close its own window; on_close still runs once.
+  {
+    auto widget = make_widget();
+    if (!widget) return;
+    int calls = 0;
+    int closes = 0;
+    widget->set_on_close([&] { ++closes; });
+    widget->set_on_close_request([&] {
+      ++calls;
+      widget->close();
+      return true;
+    });
+    CHECK(widget->on_close_requested());
+    pump();
+    CHECK(calls == 1 && closes == 1);
+  }
+
+  // The handler may delete the Widget; the call then touches no member.
+  {
+    auto widget = make_widget();
+    if (!widget) return;
+    Widget* raw = widget.get();
+    int calls = 0;
+    widget->set_on_close_request([&] {
+      ++calls;
+      widget.reset();
+      return true;
+    });
+    CHECK(raw->on_close_requested());
+    CHECK(calls == 1 && widget == nullptr);
+    pump();
+  }
+
+  // Widget::close does not ask the handler.
+  {
+    auto widget = make_widget();
+    if (!widget) return;
+    int calls = 0;
+    int closes = 0;
+    widget->set_on_close([&] { ++closes; });
+    widget->set_on_close_request([&] {
+      ++calls;
+      return false;
+    });
+    widget->close();
+    pump();
+    CHECK(calls == 0 && closes == 1);
+  }
+#endif
 }
 
 void test_checkbox_radio_switch() {
@@ -9987,6 +12197,236 @@ void test_toolbar_button_narrow_layout() {
   CHECK(plain_canvas.text_positions[0].x < 60);
 }
 
+void test_toolbar_button_preferred_size() {
+  Theme::Scope theme(classic_modern_theme());
+  const float old_scale = ui_scale();
+  const FontSpec font{12};
+  constexpr float kPad = 4.0f;
+  constexpr float kIcon = 16.0f;
+  constexpr float kGap = 5.0f;
+  constexpr float kBaselineFactor = 0.35f;
+
+  class MeasuredCanvas final : public Canvas {
+   public:
+    using Canvas::draw_text;
+    using Canvas::line_height;
+    using Canvas::measure_text;
+    std::vector<std::string> texts;
+    std::vector<Point> text_positions;
+    void fill_rect(const Rect&, Color) override {}
+    void stroke_rect(const Rect&, Color, float) override {}
+    void fill_rounded_rect(const Rect&, float, Color) override {}
+    void stroke_line(Point, Point, Color, float) override {}
+    void draw_text(std::string_view s, Point origin, const FontSpec&,
+                   Color) override {
+      texts.emplace_back(s);
+      text_positions.push_back(origin);
+    }
+    float measure_text(std::string_view s, const FontSpec& f) override {
+      return measure_ui_text(s, f);
+    }
+    float line_height(const FontSpec& f) override {
+      return ui_line_height(f);
+    }
+    void draw_image(const Image&, const Rect&) override {}
+    void push_clip(const Rect&) override {}
+    void pop_clip() override {}
+    void save() override {}
+    void restore() override {}
+    void translate(Point) override {}
+  };
+
+  const char* text = "Server monitoring";
+  for (float scale : {1.0f, 1.25f}) {
+    set_ui_scale(scale);
+    const float tw = measure_ui_text(text, font);
+    const float line_h = ui_line_height(font);
+    CHECK(tw > 0.0f && line_h > 0.0f);
+
+    // Label beside the icon.
+    Rect icon_bounds{};
+    auto* beside = new ToolbarButton(
+        ToolbarButton::IconDraw([&](Canvas&, const Rect& bounds, Color) {
+          icon_bounds = bounds;
+        }),
+        text);
+    std::unique_ptr<ToolbarButton> beside_owner(beside);
+    const Size beside_size = beside->preferred_size();
+    CHECK(std::fabs(beside_size.w - (kIcon + kGap + tw + 2 * kPad)) <
+          0.02f);
+    CHECK(std::fabs(beside_size.h -
+                    (std::max(kIcon, line_h) + 2 * kPad)) < 0.02f);
+    beside->set_bounds({0, 0, beside_size.w, beside_size.h});
+    MeasuredCanvas canvas;
+    beside->paint_tree(canvas);
+    CHECK(canvas.texts.size() == 1 && canvas.texts[0] == text);
+    if (canvas.text_positions.size() == 1) {
+      const Point origin = canvas.text_positions[0];
+      CHECK(icon_bounds.x >= kPad - 0.02f);
+      CHECK(icon_bounds.y >= kPad - 0.02f);
+      CHECK(icon_bounds.right() <= beside_size.w - kPad + 0.02f);
+      CHECK(icon_bounds.bottom() <= beside_size.h - kPad + 0.02f);
+      CHECK(origin.x >= icon_bounds.right() + kGap - 0.02f);
+      CHECK(origin.x >= kPad - 0.02f);
+      CHECK(origin.x + tw <= beside_size.w - kPad + 0.02f);
+      CHECK(origin.y > icon_bounds.y && origin.y < beside_size.h);
+      CHECK(std::fabs(origin.x - (kPad + kIcon + kGap)) < 0.02f);
+      const float line_top =
+          origin.y - line_h * 0.5f - font.size * kBaselineFactor;
+      CHECK(line_top >= kPad - 0.02f);
+      CHECK(line_top + line_h <= beside_size.h - kPad + 0.02f);
+    }
+
+    // One pixel less width cannot hold padding on both sides.
+    beside->set_bounds({0, 0, beside_size.w - 1.0f, beside_size.h});
+    MeasuredCanvas tight;
+    beside->paint_tree(tight);
+    CHECK(tight.text_positions.size() == 1);
+    if (tight.text_positions.size() == 1) {
+      const float label_x = tight.text_positions[0].x;
+      const float left_pad = icon_bounds.x;
+      const float right_pad = (beside_size.w - 1.0f) - (label_x + tw);
+      CHECK(left_pad < kPad - 0.02f);
+      CHECK(right_pad < kPad - 0.02f);
+    }
+
+    // Label below the icon.
+    beside->set_label_placement(ToolbarButton::LabelPlacement::Below);
+    const Size below_size = beside->preferred_size();
+    CHECK(std::fabs(below_size.w -
+                    (std::max(kIcon, tw) + 2 * kPad)) < 0.02f);
+    CHECK(std::fabs(below_size.h -
+                    (kIcon + kGap + line_h + 2 * kPad)) < 0.02f);
+    beside->set_bounds({0, 0, below_size.w, below_size.h});
+    MeasuredCanvas below_canvas;
+    beside->paint_tree(below_canvas);
+    CHECK(below_canvas.texts.size() == 1 && below_canvas.texts[0] == text);
+    if (below_canvas.text_positions.size() == 1) {
+      const Point origin = below_canvas.text_positions[0];
+      CHECK(icon_bounds.x >= kPad - 0.02f);
+      CHECK(icon_bounds.right() <= below_size.w - kPad + 0.02f);
+      CHECK(std::fabs(icon_bounds.y - kPad) < 0.02f);
+      CHECK(origin.x >= kPad - 0.02f);
+      CHECK(origin.x + tw <= below_size.w - kPad + 0.02f);
+      CHECK(origin.y > icon_bounds.bottom() + kGap - 0.02f);
+      CHECK(origin.y < below_size.h - kPad + 0.02f);
+      CHECK(std::fabs(origin.y -
+                      (kPad + kIcon + kGap + line_h * 0.5f +
+                       font.size * kBaselineFactor)) < 0.02f);
+      const float line_top =
+          origin.y - line_h * 0.5f - font.size * kBaselineFactor;
+      CHECK(std::fabs(line_top - (icon_bounds.bottom() + kGap)) < 0.02f);
+      CHECK(line_top + line_h <= below_size.h - kPad + 0.02f);
+    }
+    beside->set_bounds({0, 0, below_size.w - 1.0f, below_size.h});
+    MeasuredCanvas below_tight;
+    beside->paint_tree(below_tight);
+    CHECK(below_tight.text_positions.size() == 1);
+    if (below_tight.text_positions.size() == 1) {
+      const float x = below_tight.text_positions[0].x;
+      const float right_pad = (below_size.w - 1.0f) - (x + tw);
+      CHECK(x < kPad - 0.02f);
+      CHECK(right_pad < kPad - 0.02f);
+    }
+    beside_owner.reset();
+
+    // Label without an icon.
+    {
+      ToolbarButton plain;
+      plain.set_label("Plain label");
+      const float pw = measure_ui_text("Plain label", font);
+      const Size size = plain.preferred_size();
+      CHECK(std::fabs(size.w - (pw + 2 * kPad)) < 0.02f);
+      CHECK(std::fabs(size.h - (line_h + 2 * kPad)) < 0.02f);
+      plain.set_bounds({0, 0, size.w, size.h});
+      MeasuredCanvas plain_canvas;
+      plain.paint_tree(plain_canvas);
+      CHECK(plain_canvas.texts.size() == 1);
+      if (plain_canvas.text_positions.size() == 1) {
+        const Point origin = plain_canvas.text_positions[0];
+        CHECK(origin.x >= kPad - 0.02f);
+        CHECK(origin.x + pw <= size.w - kPad + 0.02f);
+        const float line_top =
+            origin.y - line_h * 0.5f - font.size * kBaselineFactor;
+        CHECK(line_top >= kPad - 0.02f);
+        CHECK(line_top + line_h <= size.h - kPad + 0.02f);
+      }
+      plain.set_bounds({0, 0, size.w - 1.0f, size.h});
+      MeasuredCanvas plain_tight;
+      plain.paint_tree(plain_tight);
+      CHECK(plain_tight.text_positions.size() == 1);
+      if (plain_tight.text_positions.size() == 1) {
+        const float x = plain_tight.text_positions[0].x;
+        CHECK(x < kPad - 0.02f);
+        CHECK((size.w - 1.0f) - (x + pw) < kPad - 0.02f);
+      }
+    }
+
+    // Icon without a label.
+    {
+      Rect only_icon{};
+      ToolbarButton icon_only(
+          ToolbarButton::IconDraw([&](Canvas&, const Rect& bounds, Color) {
+            only_icon = bounds;
+          }),
+          "");
+      const Size size = icon_only.preferred_size();
+      CHECK(std::fabs(size.w - (kIcon + 2 * kPad)) < 0.02f);
+      CHECK(std::fabs(size.h - (kIcon + 2 * kPad)) < 0.02f);
+      icon_only.set_bounds({0, 0, size.w, size.h});
+      MeasuredCanvas icon_canvas;
+      icon_only.paint_tree(icon_canvas);
+      CHECK(icon_canvas.texts.empty());
+      CHECK(std::fabs(only_icon.x - kPad) < 0.02f);
+      CHECK(std::fabs(only_icon.y - kPad) < 0.02f);
+      icon_only.set_bounds({0, 0, size.w - 1.0f, size.h});
+      MeasuredCanvas icon_tight;
+      icon_only.paint_tree(icon_tight);
+      CHECK(only_icon.x < kPad - 0.02f);
+      CHECK((size.w - 1.0f) - only_icon.right() < kPad - 0.02f);
+    }
+  }
+
+  // The size follows label, icon and placement changes, and works without
+  // a canvas before the first paint.
+  set_ui_scale(1.0f);
+  const float line_h = ui_line_height(font);
+  ToolbarButton button;
+  const Size empty = button.preferred_size();
+  CHECK(std::fabs(empty.w - 2 * kPad) < 0.02f);
+  CHECK(std::fabs(empty.h - 2 * kPad) < 0.02f);
+
+  button.set_label("One");
+  const Size short_label = button.preferred_size();
+  CHECK(std::fabs(short_label.w -
+                  (measure_ui_text("One", font) + 2 * kPad)) < 0.02f);
+  button.set_label("A much longer label");
+  const Size long_label = button.preferred_size();
+  const float long_w = measure_ui_text("A much longer label", font);
+  CHECK(long_label.w > short_label.w);
+  CHECK(std::fabs(long_label.w - (long_w + 2 * kPad)) < 0.02f);
+  CHECK(std::fabs(long_label.h - (line_h + 2 * kPad)) < 0.02f);
+
+  button.set_icon(ButtonIcon::Plus);
+  const Size beside = button.preferred_size();
+  CHECK(std::fabs(beside.w - (kIcon + kGap + long_w + 2 * kPad)) < 0.02f);
+  CHECK(std::fabs(beside.h -
+                  (std::max(kIcon, line_h) + 2 * kPad)) < 0.02f);
+
+  button.set_label_placement(ToolbarButton::LabelPlacement::Below);
+  const Size below = button.preferred_size();
+  CHECK(std::fabs(below.w - (std::max(kIcon, long_w) + 2 * kPad)) < 0.02f);
+  CHECK(std::fabs(below.h -
+                  (kIcon + kGap + line_h + 2 * kPad)) < 0.02f);
+
+  button.set_icon(std::shared_ptr<const Image>{});
+  const Size no_icon = button.preferred_size();
+  CHECK(std::fabs(no_icon.w - (long_w + 2 * kPad)) < 0.02f);
+  CHECK(std::fabs(no_icon.h - (line_h + 2 * kPad)) < 0.02f);
+
+  set_ui_scale(old_scale);
+}
+
 void test_toolbar_button_disabled_image() {
   ThemeColors custom = classic_modern_theme();
   custom.button_disabled = Color::rgb(231, 233, 235);
@@ -10320,6 +12760,80 @@ bool ends_with_ellipsis(const std::string& text) {
   return text.size() >= kEllipsis.size() &&
          text.compare(text.size() - kEllipsis.size(), kEllipsis.size(),
                       kEllipsis) == 0;
+}
+
+class TabStripMarkCanvas final : public Canvas {
+ public:
+  using Canvas::draw_text;
+  using Canvas::line_height;
+  using Canvas::measure_text;
+  std::vector<std::string> texts;
+  std::vector<Point> text_positions;
+  std::vector<Color> text_colors;
+  void fill_rect(const Rect&, Color) override {}
+  void stroke_rect(const Rect&, Color, float) override {}
+  void fill_rounded_rect(const Rect&, float, Color) override {}
+  void stroke_line(Point, Point, Color, float) override {}
+  void draw_text(std::string_view s, Point origin, const FontSpec&,
+                 Color c) override {
+    texts.emplace_back(s);
+    text_positions.push_back(origin);
+    text_colors.push_back(c);
+  }
+  float measure_text(std::string_view s, const FontSpec& f) override {
+    return measure_ui_text(s, f);
+  }
+  float line_height(const FontSpec& f) override {
+    return ui_line_height(f);
+  }
+  void draw_image(const Image&, const Rect&) override {}
+  void push_clip(const Rect&) override {}
+  void pop_clip() override {}
+  void save() override {}
+  void restore() override {}
+  void translate(Point) override {}
+};
+
+struct TabStripMarkCall {
+  int id = -1;
+  Rect bounds{};
+  Color color{};
+};
+
+TabStrip::MarkDraw make_tab_strip_mark_draw(
+    int id, std::vector<TabStripMarkCall>* calls) {
+  return [id, calls](Canvas& canvas, const Rect& bounds, Color color) {
+    calls->push_back({id, bounds, color});
+    canvas.fill_rect(bounds, Color::rgb(10, 20, 30));
+  };
+}
+
+const TabStripMarkCall* find_mark_call(
+    const std::vector<TabStripMarkCall>& calls, int id) {
+  for (const TabStripMarkCall& call : calls)
+    if (call.id == id) return &call;
+  return nullptr;
+}
+
+class TabStripTestSink final : public a11y::ChangeSink {
+ public:
+  std::vector<std::vector<a11y::ChangeEvent>> batches;
+  void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+    batches.push_back(events);
+  }
+};
+
+void collect_a11y_nodes(const a11y::Node& node, a11y::Role role,
+                        std::vector<const a11y::Node*>& out) {
+  if (node.role == role) out.push_back(&node);
+  for (const auto& child : node.children)
+    collect_a11y_nodes(child, role, out);
+}
+
+void collect_a11y_ids(const a11y::Node& node, std::vector<uint64_t>& out) {
+  if (node.id != 0) out.push_back(node.id);
+  for (const auto& child : node.children)
+    collect_a11y_ids(child, out);
 }
 
 const a11y::Node* find_a11y_node(const a11y::Node& node, a11y::Role role,
@@ -11443,36 +13957,65 @@ void test_tab_strip_set_items_selection_and_notifications() {
   };
   pump();
   sink.batches.clear();
-  const uint64_t tab0_id = a11y::make_virtual_id(strip->a11y_id(), 0);
-  const uint64_t tab1_id = a11y::make_virtual_id(strip->a11y_id(), 1);
+  const uint64_t one_id = a11y::make_virtual_id(strip->a11y_id(), 0);
+  const uint64_t two_id = a11y::make_virtual_id(strip->a11y_id(), 1);
+  const uint64_t three_id = a11y::make_virtual_id(strip->a11y_id(), 2);
 
-  // A new title under the selected index announces Name and keeps focus.
+  // Removing Two keeps Three's identity and moves it into the selected
+  // index; it becomes the focused tab with its existing id.
   strip->set_items({"One", "Three"}, 1);
   pump();
-  CHECK(has_event(tab1_id, a11y::Change::Name));
-  CHECK(has_event(tab1_id, a11y::Change::Focused));
+  CHECK(!has_event(one_id, a11y::Change::Name));
+  CHECK(has_event(three_id, a11y::Change::Focused));
+  CHECK(has_event(three_id, a11y::Change::Selected));
   CHECK(has_event(strip->a11y_id(), a11y::Change::Structure));
+  CHECK(has_event(strip->a11y_id(), a11y::Change::Selection));
   a11y::Node snap = a11y::snapshot(root);
   const a11y::Node* three =
       find_a11y_node(snap, a11y::Role::Tab, "Three");
   CHECK(three && three->selected && three->focused);
+  CHECK(three && three->id == three_id);
   CHECK(find_a11y_node(snap, a11y::Role::Tab, "Two") == nullptr);
   sink.batches.clear();
 
+  // Inserting new titles gives only the new tabs Name events; Three keeps
+  // its id and focus.
   strip->set_items({"First", "Three", "Four"}, 1);
   pump();
-  CHECK(has_event(tab0_id, a11y::Change::Name));
-  CHECK(!has_event(tab0_id, a11y::Change::Focused));
-  CHECK(has_event(tab1_id, a11y::Change::Focused));
+  snap = a11y::snapshot(root);
+  const a11y::Node* first =
+      find_a11y_node(snap, a11y::Role::Tab, "First");
+  const a11y::Node* four =
+      find_a11y_node(snap, a11y::Role::Tab, "Four");
+  CHECK(first && four);
+  const uint64_t first_id = first ? first->id : 0;
+  const uint64_t four_id = four ? four->id : 0;
+  CHECK(first_id != 0 && four_id != 0);
+  CHECK(has_event(first_id, a11y::Change::Name));
+  CHECK(has_event(four_id, a11y::Change::Name));
+  CHECK(!has_event(three_id, a11y::Change::Name));
+  CHECK(has_event(three_id, a11y::Change::Focused));
+  CHECK(!has_event(two_id, a11y::Change::Name));
   sink.batches.clear();
 
+  // With the strip unfocused, an in-place title change at the selected
+  // position keeps the old identity and reports a name change without a
+  // selection change or Focused.
   root.set_focus(nullptr);
   pump();
   sink.batches.clear();
   strip->set_items({"First", "Second", "Four"}, 1);
   pump();
-  CHECK(has_event(tab1_id, a11y::Change::Name));
-  CHECK(!has_event(tab1_id, a11y::Change::Focused));
+  snap = a11y::snapshot(root);
+  const a11y::Node* second =
+      find_a11y_node(snap, a11y::Role::Tab, "Second");
+  CHECK(second != nullptr);
+  CHECK(second && second->id == three_id);
+  CHECK(second && second->selected && !second->focused);
+  CHECK(has_event(three_id, a11y::Change::Name));
+  CHECK(!has_event(three_id, a11y::Change::Selected));
+  CHECK(!has_event(three_id, a11y::Change::Focused));
+  CHECK(!has_event(strip->a11y_id(), a11y::Change::Selection));
   a11y::set_change_sink(nullptr);
 }
 
@@ -11718,6 +14261,1546 @@ void test_tab_strip_theme_and_scale() {
   set_ui_scale(old_scale);
 }
 
+void test_tab_strip_marks() {
+  Theme::Scope theme(classic_modern_theme());
+  const float old_scale = ui_scale();
+  constexpr float kPadLeft = 8.0f;
+  constexpr float kMarkSize = 12.0f;
+  constexpr float kMarkGap = 5.0f;
+  constexpr float kMarkSpace = kMarkSize + kMarkGap;
+  constexpr float kCloseSize = 16.0f;
+  constexpr float kCloseMargin = 4.0f;
+
+  set_ui_scale(1.0f);
+  {
+    RootView root;
+    root.set_size({760, 120});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({20, 20, 680, 30});
+    strip->set_items({"Server monitoring", "Read-only", "Logs"});
+    strip->set_on_close([](int) {});
+    strip->set_on_add([] {});
+    strip->set_selected(0);
+    std::vector<TabStripMarkCall> calls;
+    strip->set_mark(0, make_tab_strip_mark_draw(0, &calls), "connecting");
+    strip->set_mark(2, make_tab_strip_mark_draw(2, &calls), "error");
+
+    RootView plain_root;
+    plain_root.set_size({760, 120});
+    auto* plain = plain_root.add_child(std::make_unique<TabStrip>());
+    plain->set_bounds({20, 20, 680, 30});
+    plain->set_items({"Server monitoring", "Read-only", "Logs"});
+    plain->set_on_close([](int) {});
+    plain->set_on_add([] {});
+    plain->set_selected(0);
+    for (int i = 0; i < 3; ++i) {
+      const float delta = strip->tab_rect(i).w - plain->tab_rect(i).w;
+      if (i == 1) {
+        CHECK(std::fabs(delta) < 0.01f);
+      } else {
+        CHECK(std::fabs(delta - kMarkSpace) < 0.01f);
+      }
+    }
+
+    const Rect t0 = strip->tab_rect(0);
+    const Rect t1 = strip->tab_rect(1);
+    const Rect t2 = strip->tab_rect(2);
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+    CHECK(calls.size() == 2);
+    const TabStripMarkCall* m0 = find_mark_call(calls, 0);
+    const TabStripMarkCall* m2 = find_mark_call(calls, 2);
+    CHECK(m0 != nullptr);
+    CHECK(m2 != nullptr);
+    if (m0) {
+      CHECK(std::fabs(m0->bounds.x - (t0.x + kPadLeft)) < 0.01f);
+      CHECK(std::fabs(m0->bounds.y -
+                      ((t0.h - kMarkSize) * 0.5f)) < 0.01f);
+      CHECK(std::fabs(m0->bounds.w - kMarkSize) < 0.01f);
+      CHECK(std::fabs(m0->bounds.h - kMarkSize) < 0.01f);
+      CHECK(t0.contains(m0->bounds));
+      CHECK(m0->color == Theme::colors().text);
+      CHECK(m0->bounds.right() <= strip->close_rect(0).x + 0.01f);
+    }
+    if (m2) {
+      CHECK(std::fabs(m2->bounds.x - (t2.x + kPadLeft)) < 0.01f);
+      CHECK(std::fabs(m2->bounds.y -
+                      ((t2.h - kMarkSize) * 0.5f)) < 0.01f);
+      CHECK(std::fabs(m2->bounds.w - kMarkSize) < 0.01f);
+      CHECK(std::fabs(m2->bounds.h - kMarkSize) < 0.01f);
+      CHECK(t2.contains(m2->bounds));
+      CHECK(m2->color == Theme::colors().text_dim);
+      CHECK(m2->bounds.right() <= strip->close_rect(2).x + 0.01f);
+    }
+    CHECK(canvas.texts.size() == 3);
+    if (canvas.texts.size() == 3 && m0 && m2) {
+      CHECK(std::fabs(canvas.text_positions[0].x -
+                      (t0.x + kPadLeft + kMarkSpace)) < 0.01f);
+      CHECK(std::fabs(canvas.text_positions[1].x - (t1.x + kPadLeft)) <
+            0.01f);
+      CHECK(std::fabs(canvas.text_positions[2].x -
+                      (t2.x + kPadLeft + kMarkSpace)) < 0.01f);
+      CHECK(std::fabs(canvas.text_positions[0].x -
+                      (m0->bounds.right() + kMarkGap)) < 0.01f);
+    }
+    for (int i = 0; i < 3; ++i) {
+      const Rect tr = strip->tab_rect(i);
+      const Rect cr = strip->close_rect(i);
+      CHECK(std::fabs(cr.x -
+                      (tr.right() - kCloseMargin - kCloseSize)) < 0.01f);
+      CHECK(std::fabs(cr.y - ((tr.h - kCloseSize) * 0.5f)) < 0.01f);
+      CHECK(std::fabs(cr.w - kCloseSize) < 0.01f);
+      CHECK(std::fabs(cr.h - kCloseSize) < 0.01f);
+      CHECK(tr.contains(cr));
+    }
+
+    a11y::Node snap = a11y::snapshot(root);
+    const a11y::Node* marked0 =
+        find_a11y_node(snap, a11y::Role::Tab,
+                       "Server monitoring, connecting");
+    const a11y::Node* plain1 =
+        find_a11y_node(snap, a11y::Role::Tab, "Read-only");
+    const a11y::Node* marked2 =
+        find_a11y_node(snap, a11y::Role::Tab, "Logs, error");
+    CHECK(marked0 != nullptr);
+    CHECK(plain1 != nullptr);
+    CHECK(marked2 != nullptr);
+    if (marked0) CHECK(marked0->selected);
+    if (plain1) CHECK(!plain1->selected);
+    if (marked2) CHECK(!marked2->selected);
+    CHECK(find_a11y_node(snap, a11y::Role::Button,
+                         "Close Server monitoring") != nullptr);
+    CHECK(find_a11y_node(snap, a11y::Role::Button, "Close Read-only") !=
+          nullptr);
+    CHECK(find_a11y_node(snap, a11y::Role::Button, "Close Logs") != nullptr);
+
+    int changed = 0;
+    int closed = -1;
+    int contexts = 0;
+    int last_context = -1;
+    strip->set_on_changed([&](int) { ++changed; });
+    strip->set_on_close([&](int i) { closed = i; });
+    strip->set_on_context([&](int i, Point) {
+      ++contexts;
+      last_context = i;
+    });
+    const auto root_pt = [&](Point local) {
+      return Point{20.0f + local.x, 20.0f + local.y};
+    };
+    const auto center = [](const Rect& r) {
+      return Point{r.x + r.w * 0.5f, r.y + r.h * 0.5f};
+    };
+    strip->set_selected(1);
+    if (m0) {
+      const Point p = root_pt(center(m0->bounds));
+      root.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y,
+                                MouseButton::Left));
+      root.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Left));
+    }
+    CHECK(strip->selected() == 0 && changed == 1 && closed == -1);
+
+    const Point c2 = root_pt(center(strip->close_rect(2)));
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, c2.x, c2.y, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Up, c2.x, c2.y, MouseButton::Left));
+    CHECK(closed == 2 && strip->selected() == 0);
+
+    closed = -1;
+    const Point c1 = root_pt(center(strip->close_rect(1)));
+    if (m0) {
+      const Point m0p = root_pt(center(m0->bounds));
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, c1.x, c1.y, MouseButton::Left));
+      root.dispatch_mouse(mouse(MouseKind::Move, m0p.x, m0p.y));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, m0p.x, m0p.y, MouseButton::Left));
+    }
+    CHECK(closed == -1 && strip->selected() == 0);
+
+    if (m2) {
+      const Point m2p = root_pt(center(m2->bounds));
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, m2p.x, m2p.y, MouseButton::Right));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, m2p.x, m2p.y, MouseButton::Right));
+      CHECK(contexts == 1 && last_context == 2 && strip->selected() == 0);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, m2p.x, m2p.y, MouseButton::Middle));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, m2p.x, m2p.y, MouseButton::Middle));
+      CHECK(closed == 2 && strip->selected() == 0);
+    }
+
+    strip->set_mark(-1, make_tab_strip_mark_draw(9, &calls), "ignored");
+    strip->set_mark(3, make_tab_strip_mark_draw(9, &calls), "ignored");
+    snap = a11y::snapshot(root);
+    CHECK(find_a11y_node(snap, a11y::Role::Tab,
+                         "Server monitoring, connecting") != nullptr);
+    CHECK(find_a11y_node(snap, a11y::Role::Tab, "Read-only") != nullptr);
+    CHECK(find_a11y_node(snap, a11y::Role::Tab, "Logs, error") != nullptr);
+  }
+
+  // Narrow tabs keep the mark space and shorten the title inside the
+  // remaining area at each scale.
+  for (float scale : {1.0f, 1.25f, 2.0f}) {
+    set_ui_scale(scale);
+    RootView root;
+    root.set_size({380, 120});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 10, 300, 30});
+    strip->set_on_close([](int) {});
+    strip->set_items({"First document title", "Second document title",
+                      "Third document title"});
+    strip->set_selected(0);
+    std::vector<TabStripMarkCall> calls;
+    for (int i = 0; i < 3; ++i)
+      strip->set_mark(i, make_tab_strip_mark_draw(i, &calls), "busy");
+    CHECK(strip->max_scroll_offset() == 0);
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+    CHECK(calls.size() == 3);
+    CHECK(canvas.texts.size() == 3);
+    for (int i = 0; i < 3; ++i) {
+      const Rect tr = strip->tab_rect(i);
+      CHECK(tr.w >= 72.0f + kMarkSpace - 0.01f);
+      const TabStripMarkCall* call = find_mark_call(calls, i);
+      CHECK(call != nullptr);
+      if (call) {
+        CHECK(std::fabs(call->bounds.x - (tr.x + kPadLeft)) < 0.01f);
+        CHECK(std::fabs(call->bounds.y -
+                        ((tr.h - kMarkSize) * 0.5f)) < 0.01f);
+        CHECK(std::fabs(call->bounds.w - kMarkSize) < 0.01f);
+        CHECK(std::fabs(call->bounds.h - kMarkSize) < 0.01f);
+        CHECK(tr.contains(call->bounds));
+      }
+      const Rect cr = strip->close_rect(i);
+      CHECK(std::fabs(cr.x -
+                      (tr.right() - kCloseMargin - kCloseSize)) < 0.01f);
+      CHECK(std::fabs(cr.y - ((tr.h - kCloseSize) * 0.5f)) < 0.01f);
+      CHECK(std::fabs(cr.w - kCloseSize) < 0.01f);
+      CHECK(std::fabs(cr.h - kCloseSize) < 0.01f);
+      CHECK(tr.contains(cr));
+      if (i < static_cast<int>(canvas.texts.size())) {
+        CHECK(ends_with_ellipsis(canvas.texts[i]));
+        CHECK(std::fabs(canvas.text_positions[i].x -
+                        (tr.x + kPadLeft + kMarkSpace)) < 0.01f);
+        const float drawn_w = canvas.measure_text(
+            canvas.texts[i], FontSpec{12.0f, i == 0, false});
+        CHECK(drawn_w <= tr.w - (32.0f + kMarkSpace) + 0.05f);
+        CHECK(canvas.text_positions[i].x + drawn_w <= cr.x - 4.0f + 0.05f);
+      }
+      if (call) CHECK(call->bounds.right() <= canvas.text_positions[i].x -
+                                                 kMarkGap + 0.01f);
+    }
+
+    int closed = -1;
+    strip->set_on_close([&](int i) { closed = i; });
+    const auto root_pt = [&](Point local) {
+      return Point{10.0f + local.x, 10.0f + local.y};
+    };
+    const auto center = [](const Rect& r) {
+      return Point{r.x + r.w * 0.5f, r.y + r.h * 0.5f};
+    };
+    const Rect cr1 = strip->close_rect(1);
+    const Point p1 = root_pt(
+        {cr1.x + cr1.w * 0.5f, cr1.y + cr1.h * 0.5f});
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, p1.x, p1.y, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Up, p1.x, p1.y, MouseButton::Left));
+    CHECK(closed == 1 && strip->selected() == 0);
+    const TabStripMarkCall* m2 = find_mark_call(calls, 2);
+    CHECK(m2 != nullptr);
+    if (m2) {
+      const Point p2 = root_pt(center(m2->bounds));
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, p2.x, p2.y, MouseButton::Left));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, p2.x, p2.y, MouseButton::Left));
+      CHECK(strip->selected() == 2);
+    }
+  }
+
+  // Overflowing marked strips keep scroll controls, hit targets and marks
+  // in their areas at 1 and 1.25.
+  for (float scale : {1.0f, 1.25f}) {
+    set_ui_scale(scale);
+    RootView root;
+    root.set_size({400, 120});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({20, 20, 220, 30});
+    strip->set_on_close([](int) {});
+    strip->set_on_add([] {});
+    strip->set_items({"Server monitoring", "Second document",
+                      "Third document", "Fourth document",
+                      "Fifth document"});
+    strip->set_selected(0);
+    std::vector<TabStripMarkCall> calls;
+    strip->set_mark(0, make_tab_strip_mark_draw(0, &calls), "ready");
+    strip->set_mark(2, make_tab_strip_mark_draw(2, &calls), "error");
+    strip->set_mark(4, make_tab_strip_mark_draw(4, &calls), "connecting");
+    CHECK(strip->max_scroll_offset() > 0);
+    const Rect sl = strip->scroll_left_rect();
+    const Rect sr = strip->scroll_right_rect();
+    const Rect add = strip->add_rect();
+    const Rect vp = strip->viewport_rect();
+    CHECK(!sl.is_empty() && !sr.is_empty() && !add.is_empty());
+    CHECK(!sl.intersects(sr) && !sl.intersects(vp) && !sr.intersects(vp));
+    CHECK(add.x >= sr.right());
+    CHECK(strip->tab_rect(0).w >= 72.0f + kMarkSpace - 0.01f);
+
+    const Point wheel{20.0f + vp.x + 20.0f,
+                      20.0f + vp.y + vp.h * 0.5f};
+    root.dispatch_mouse(
+        {MouseKind::Wheel, wheel, MouseButton::None, -1.0f});
+    CHECK(strip->scroll_offset() > 0);
+
+    TabStripMarkCanvas canvas;
+    calls.clear();
+    strip->paint_tree(canvas);
+    CHECK(!calls.empty());
+    for (const TabStripMarkCall& call : calls) {
+      const Rect tr = strip->tab_rect(call.id);
+      CHECK(std::fabs(call.bounds.w - kMarkSize) < 0.01f);
+      CHECK(std::fabs(call.bounds.h - kMarkSize) < 0.01f);
+      CHECK(tr.contains(call.bounds));
+      CHECK(std::fabs(call.bounds.x - (tr.x + kPadLeft)) < 0.01f);
+    }
+
+    // Adding a mark keeps the selected tab visible when it was visible
+    // before, without changing selection, focus or callbacks.
+    const auto selected_visible = [&] {
+      const Rect tr = strip->tab_rect(strip->selected());
+      const Rect view = strip->viewport_rect();
+      return tr.x >= view.x - 0.6f && tr.right() <= view.right() + 0.6f;
+    };
+    int changed = 0;
+    strip->set_on_changed([&](int) { ++changed; });
+    root.set_focus(strip);
+    const float before_mark = strip->scroll_offset();
+    strip->set_mark(1, make_tab_strip_mark_draw(1, &calls), "connecting");
+    CHECK(selected_visible());
+    CHECK(strip->scroll_offset() < before_mark);
+    CHECK(strip->selected() == 0);
+    CHECK(root.focused() == strip);
+    CHECK(changed == 0);
+
+    const Point sr_center{20.0f + sr.x + sr.w * 0.5f,
+                          20.0f + sr.y + sr.h * 0.5f};
+    const float before_button = strip->scroll_offset();
+    root.dispatch_mouse(mouse(MouseKind::Down, sr_center.x, sr_center.y,
+                              MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Up, sr_center.x, sr_center.y,
+                              MouseButton::Left));
+    CHECK(strip->scroll_offset() > before_button);
+    const Rect sr_now = strip->scroll_right_rect();
+    CHECK(std::fabs(sr_now.x - sr.x) < 0.01f);
+    CHECK(std::fabs(strip->add_rect().x - add.x) < 0.01f);
+    CHECK(std::fabs(strip->viewport_rect().x - vp.x) < 0.01f);
+    CHECK(std::fabs(strip->viewport_rect().w - vp.w) < 0.01f);
+  }
+  set_ui_scale(old_scale);
+}
+
+void test_tab_strip_mark_visibility() {
+  Theme::Scope theme(classic_modern_theme());
+  const float old_scale = ui_scale();
+  set_ui_scale(1.0f);
+  const auto selected_visible = [](const TabStrip* strip) {
+    if (strip->selected() < 0) return false;
+    const Rect tr = strip->tab_rect(strip->selected());
+    const Rect view = strip->viewport_rect();
+    return tr.x >= view.x - 0.6f && tr.right() <= view.right() + 0.6f;
+  };
+
+  // Adding a tab to an overflowing marked strip clears its marks and
+  // scrolls to the selected tab; re-applying marks keeps that tab visible.
+  {
+    RootView root;
+    root.set_size({480, 120});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({20, 20, 400, 30});
+    strip->set_on_close([](int) {});
+    strip->set_on_add([] {});
+    strip->set_items({"One", "Two", "Three", "Four", "Five", "Six",
+                      "Seven", "Eight"});
+    strip->set_selected(0);
+    std::vector<TabStripMarkCall> calls;
+    for (int i = 0; i < 8; ++i)
+      strip->set_mark(i, make_tab_strip_mark_draw(i, &calls), "ready");
+    CHECK(strip->max_scroll_offset() > 0);
+    strip->set_items({"One", "Two", "Three", "Four", "Five", "Six",
+                      "Seven", "Eight", "Nine"},
+                     8);
+    CHECK(strip->item_count() == 9 && strip->selected() == 8);
+    CHECK(strip->max_scroll_offset() > 0);
+    CHECK(selected_visible(strip));
+    for (int i = 0; i < 9; ++i) {
+      strip->set_mark(i, make_tab_strip_mark_draw(i, &calls), "ready");
+      CHECK(selected_visible(strip));
+    }
+  }
+
+  // A selected tab scrolled out of view stays out of view, and the scroll
+  // offset stays put when marks are added or removed.
+  {
+    RootView root;
+    root.set_size({420, 120});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({20, 20, 220, 30});
+    strip->set_on_close([](int) {});
+    strip->set_on_add([] {});
+    strip->set_items({"One", "Two", "Three", "Four", "Five", "Six",
+                      "Seven", "Eight"});
+    strip->set_selected(0);
+    std::vector<TabStripMarkCall> calls;
+    for (int i = 0; i < 8; ++i)
+      strip->set_mark(i, make_tab_strip_mark_draw(i, &calls), "ready");
+    CHECK(strip->max_scroll_offset() > 120.0f);
+    strip->set_scroll_offset(120.0f);
+    CHECK(strip->scroll_offset() == 120.0f);
+    CHECK(strip->tab_rect(0).right() <= strip->viewport_rect().x + 0.01f);
+    CHECK(!selected_visible(strip));
+
+    strip->set_mark(0, {}, {});
+    CHECK(strip->scroll_offset() == 120.0f);
+    CHECK(strip->tab_rect(0).right() <= strip->viewport_rect().x + 0.01f);
+    CHECK(!selected_visible(strip));
+    strip->set_mark(0, make_tab_strip_mark_draw(0, &calls), "ready");
+    CHECK(strip->scroll_offset() == 120.0f);
+    CHECK(strip->tab_rect(0).right() <= strip->viewport_rect().x + 0.01f);
+    CHECK(!selected_visible(strip));
+    strip->set_mark(1, {}, {});
+    CHECK(strip->scroll_offset() == 120.0f);
+    strip->set_mark(1, make_tab_strip_mark_draw(1, &calls), "ready");
+    CHECK(strip->scroll_offset() == 120.0f);
+    CHECK(strip->tab_rect(0).right() <= strip->viewport_rect().x + 0.01f);
+  }
+
+  // Removing marks keeps a visible selected tab visible, even when
+  // shrinking earlier tabs would otherwise move it out of view.
+  {
+    RootView root;
+    root.set_size({420, 120});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({20, 20, 260, 30});
+    strip->set_on_close([](int) {});
+    strip->set_on_add([] {});
+    strip->set_items({"One", "Two", "Three", "Four", "Five", "Six",
+                      "Seven", "Eight"});
+    strip->set_selected(4);
+    std::vector<TabStripMarkCall> calls;
+    for (int i = 0; i < 8; ++i) {
+      strip->set_mark(i, make_tab_strip_mark_draw(i, &calls), "ready");
+      CHECK(selected_visible(strip));
+    }
+    const Rect before = strip->tab_rect(strip->selected());
+    const float target_x = strip->viewport_rect().x + 1.0f;
+    strip->set_scroll_offset(strip->scroll_offset() + (before.x - target_x));
+    CHECK(std::fabs(strip->tab_rect(strip->selected()).x - target_x) < 0.1f);
+    CHECK(selected_visible(strip));
+    for (int i = 0; i < 4; ++i) {
+      strip->set_mark(i, {}, {});
+      CHECK(selected_visible(strip));
+    }
+    strip->set_mark(4, {}, {});
+    CHECK(selected_visible(strip));
+  }
+  set_ui_scale(old_scale);
+}
+
+void test_tab_strip_mark_a11y() {
+  Theme::Scope theme(classic_modern_theme());
+  const float old_scale = ui_scale();
+  set_ui_scale(1.0f);
+
+  class MockSink final : public a11y::ChangeSink {
+   public:
+    std::vector<std::vector<a11y::ChangeEvent>> batches;
+    void on_changes(const std::vector<a11y::ChangeEvent>& events) override {
+      batches.push_back(events);
+    }
+  };
+
+  RootView root;
+  root.set_size({520, 120});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({10, 10, 420, 30});
+  strip->set_items({"Alpha", "Beta", "Gamma"});
+  strip->set_selected(1);
+  int changed = 0;
+  strip->set_on_changed([&](int) { ++changed; });
+  std::vector<TabStripMarkCall> calls;
+  strip->set_mark(0, make_tab_strip_mark_draw(0, &calls), "ready");
+  auto connecting = make_tab_strip_mark_draw(1, &calls);
+  strip->set_mark(1, connecting, "connecting");
+
+  MockSink sink;
+  a11y::set_change_sink(&sink);
+  auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+  const auto has_event = [&](uint64_t id, a11y::Change bit) {
+    for (const auto& batch : sink.batches)
+      for (const a11y::ChangeEvent& event : batch)
+        if (event.node_id == id && a11y::has_change(event.changes, bit))
+          return true;
+    return false;
+  };
+  root.set_focus(strip);
+  pump();
+  sink.batches.clear();
+
+  const uint64_t tab0_id = a11y::make_virtual_id(strip->a11y_id(), 0);
+  const uint64_t tab1_id = a11y::make_virtual_id(strip->a11y_id(), 1);
+  const uint64_t tab2_id = a11y::make_virtual_id(strip->a11y_id(), 2);
+  const Rect beta_before = strip->tab_rect(1);
+  const float scroll_before = strip->scroll_offset();
+
+  a11y::Node snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Alpha, ready") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Beta, connecting") !=
+        nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Gamma") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Beta") == nullptr);
+
+  // Changing the selected focused tab's mark text announces once.
+  auto error_draw = make_tab_strip_mark_draw(11, &calls);
+  strip->set_mark(1, error_draw, "error");
+  pump();
+  CHECK(sink.batches.size() == 1);
+  if (sink.batches.size() == 1) {
+    CHECK(sink.batches[0].size() == 1);
+    if (sink.batches[0].size() == 1) {
+      CHECK(sink.batches[0][0].node_id == tab1_id);
+      CHECK(sink.batches[0][0].changes == a11y::Change::Name);
+    }
+  }
+  CHECK(changed == 0);
+  CHECK(strip->selected() == 1 && root.focused() == strip);
+  CHECK(strip->item_count() == 3 && strip->title(1) == "Beta");
+  CHECK(std::fabs(strip->tab_rect(1).x - beta_before.x) < 0.01f);
+  CHECK(std::fabs(strip->tab_rect(1).w - beta_before.w) < 0.01f);
+  CHECK(strip->scroll_offset() == scroll_before);
+  snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Beta, error") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Beta, connecting") ==
+        nullptr);
+  calls.clear();
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(find_mark_call(calls, 1) == nullptr);
+  CHECK(find_mark_call(calls, 11) != nullptr);
+
+  // Setting the same mark again announces nothing.
+  sink.batches.clear();
+  strip->set_mark(1, error_draw, "error");
+  pump();
+  CHECK(sink.batches.empty());
+
+  // Changing another tab's mark reports its accessible name change once.
+  strip->set_mark(2, make_tab_strip_mark_draw(2, &calls), "idle");
+  pump();
+  CHECK(sink.batches.size() == 1);
+  if (sink.batches.size() == 1) {
+    CHECK(sink.batches[0].size() == 1);
+    if (sink.batches[0].size() == 1) {
+      CHECK(sink.batches[0][0].node_id == tab2_id);
+      CHECK(sink.batches[0][0].changes == a11y::Change::Name);
+    }
+  }
+  snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Gamma, idle") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Beta, error") != nullptr);
+  CHECK(strip->selected() == 1 && root.focused() == strip);
+  CHECK(changed == 0);
+  sink.batches.clear();
+  strip->set_mark(2, make_tab_strip_mark_draw(2, &calls), "idle");
+  pump();
+  CHECK(sink.batches.empty());
+
+  // A mark text change on the selected tab while the strip is not focused
+  // still reports the name change once.
+  root.set_focus(nullptr);
+  pump();
+  sink.batches.clear();
+  strip->set_mark(1, make_tab_strip_mark_draw(12, &calls), "retry");
+  pump();
+  CHECK(sink.batches.size() == 1);
+  if (sink.batches.size() == 1) {
+    CHECK(sink.batches[0].size() == 1);
+    if (sink.batches[0].size() == 1) {
+      CHECK(sink.batches[0][0].node_id == tab1_id);
+      CHECK(sink.batches[0][0].changes == a11y::Change::Name);
+    }
+  }
+  snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Beta, retry") != nullptr);
+  root.set_focus(strip);
+  pump();
+  sink.batches.clear();
+  strip->set_mark(1, make_tab_strip_mark_draw(13, &calls), "ready");
+  pump();
+  CHECK(has_event(tab1_id, a11y::Change::Name));
+  CHECK(sink.batches.size() == 1);
+  if (sink.batches.size() == 1) CHECK(sink.batches[0].size() == 1);
+
+  // Clearing the selected mark announces the title-only name and gives the
+  // space back without changing selection, focus or callbacks.
+  sink.batches.clear();
+  const float width_with_mark = strip->tab_rect(1).w;
+  strip->set_mark(1, {}, {});
+  pump();
+  CHECK(has_event(tab1_id, a11y::Change::Name));
+  CHECK(sink.batches.size() == 1);
+  if (sink.batches.size() == 1) CHECK(sink.batches[0].size() == 1);
+  snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Beta") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Beta, ready") == nullptr);
+  CHECK(strip->tab_rect(1).w < width_with_mark);
+  CHECK(changed == 0 && strip->selected() == 1 && root.focused() == strip);
+
+  // set_items with the same titles keeps marks, including selection-only
+  // updates. Replacing titles by title keeps the matched tab's mark; new
+  // titles get fresh ids and no mark.
+  strip->set_items({"Alpha", "Beta", "Gamma"}, 1);
+  snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Alpha, ready") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Gamma, idle") != nullptr);
+  strip->set_items({"Alpha", "Beta", "Gamma"}, 2);
+  snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Alpha, ready") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Gamma, idle") != nullptr);
+  CHECK(strip->selected() == 2);
+
+  root.set_focus(strip);
+  pump();
+  sink.batches.clear();
+  strip->set_items({"Alpha", "Delta"});
+  pump();
+  snap = a11y::snapshot(root);
+  const a11y::Node* delta =
+      find_a11y_node(snap, a11y::Role::Tab, "Delta");
+  CHECK(delta != nullptr);
+  const uint64_t delta_id = delta ? delta->id : 0;
+  CHECK(!has_event(tab0_id, a11y::Change::Name));
+  CHECK(has_event(delta_id, a11y::Change::Name));
+  CHECK(has_event(delta_id, a11y::Change::Focused));
+  CHECK(has_event(delta_id, a11y::Change::Selected));
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Alpha, ready") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Delta") != nullptr);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Gamma, idle") == nullptr);
+  calls.clear();
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(find_mark_call(calls, 0) != nullptr);
+  CHECK(calls.size() == 1);
+
+  strip->set_mark(-1, make_tab_strip_mark_draw(20, &calls), "bad");
+  strip->set_mark(2, make_tab_strip_mark_draw(21, &calls), "bad");
+  calls.clear();
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(find_mark_call(calls, 0) != nullptr);
+  CHECK(calls.size() == 1);
+  strip->set_mark(0, make_tab_strip_mark_draw(22, &calls), "new");
+  snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(snap, a11y::Role::Tab, "Alpha, new") != nullptr);
+
+  a11y::set_change_sink(nullptr);
+  set_ui_scale(old_scale);
+}
+
+void test_tab_strip_ids_and_marks() {
+  Theme::Scope theme(classic_modern_theme());
+  const float old_scale = ui_scale();
+  set_ui_scale(1.0f);
+
+  RootView root;
+  root.set_size({760, 140});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({10, 10, 650, 30});
+  strip->set_on_close([](int) {});
+  strip->set_on_add([] {});
+  using Item = TabStrip::Item;
+  strip->set_tabs({{"a", "Alpha"}, {"b", "Beta"}, {"c", "Gamma"},
+                   {"d", "Delta"}},
+                  1);
+  CHECK(strip->item_count() == 4);
+  CHECK(strip->item_id(0) == "a");
+  CHECK(strip->item_id(1) == "b");
+  CHECK(strip->item_id(2) == "c");
+  CHECK(strip->item_id(3) == "d");
+  CHECK(strip->item_id(-1).empty());
+  CHECK(strip->item_id(4).empty());
+  CHECK(strip->index_of("c") == 2);
+  CHECK(strip->index_of("missing") == -1);
+  CHECK(strip->index_of("") == -1);
+
+  const auto snapshot_tabs = [&] {
+    const a11y::Node snap = a11y::snapshot(root);
+    std::vector<const a11y::Node*> nodes;
+    collect_a11y_nodes(snap, a11y::Role::Tab, nodes);
+    std::vector<std::pair<std::string, uint64_t>> out;
+    for (const a11y::Node* node : nodes)
+      out.emplace_back(node->name, node->id);
+    return out;
+  };
+  const auto snapshot_closes = [&] {
+    const a11y::Node snap = a11y::snapshot(root);
+    std::vector<const a11y::Node*> nodes;
+    collect_a11y_nodes(snap, a11y::Role::Button, nodes);
+    std::map<std::string, uint64_t> out;
+    for (const a11y::Node* node : nodes)
+      if (node->name.rfind("Close ", 0) == 0)
+        out[node->name] = node->id;
+    return out;
+  };
+  const auto id_for = [](const std::vector<std::pair<std::string, uint64_t>>&
+                             tabs,
+                         const char* name) -> uint64_t {
+    for (const auto& entry : tabs)
+      if (entry.first == name) return entry.second;
+    return 0;
+  };
+
+  auto tabs = snapshot_tabs();
+  CHECK(tabs.size() == 4);
+  if (tabs.size() != 4) {
+    set_ui_scale(old_scale);
+    return;
+  }
+  CHECK(tabs[0].first == "Alpha" && tabs[1].first == "Beta");
+  CHECK(tabs[2].first == "Gamma" && tabs[3].first == "Delta");
+  const uint64_t alpha_id = id_for(tabs, "Alpha");
+  const uint64_t beta_id = id_for(tabs, "Beta");
+  const uint64_t gamma_id = id_for(tabs, "Gamma");
+  const uint64_t delta_id = id_for(tabs, "Delta");
+  CHECK(alpha_id != 0 && beta_id != 0 && gamma_id != 0 &&
+        delta_id != 0);
+  CHECK(alpha_id != beta_id && alpha_id != gamma_id &&
+        alpha_id != delta_id && beta_id != gamma_id &&
+        beta_id != delta_id && gamma_id != delta_id);
+  const auto closes = snapshot_closes();
+  CHECK(closes.count("Close Alpha") == 1);
+  CHECK(closes.count("Close Beta") == 1);
+  CHECK(closes.count("Close Gamma") == 1);
+  CHECK(closes.count("Close Delta") == 1);
+  const uint64_t close_alpha_id =
+      closes.count("Close Alpha") ? closes.at("Close Alpha") : 0;
+  const uint64_t close_beta_id =
+      closes.count("Close Beta") ? closes.at("Close Beta") : 0;
+  const uint64_t close_gamma_id =
+      closes.count("Close Gamma") ? closes.at("Close Gamma") : 0;
+  const uint64_t close_delta_id =
+      closes.count("Close Delta") ? closes.at("Close Delta") : 0;
+  CHECK(close_alpha_id != alpha_id && close_alpha_id != beta_id);
+  CHECK(close_alpha_id != close_beta_id &&
+        close_alpha_id != close_gamma_id &&
+        close_alpha_id != close_delta_id);
+
+  std::vector<TabStripMarkCall> calls;
+  strip->set_mark("a", make_tab_strip_mark_draw(1, &calls), "ready");
+  strip->set_mark("c", make_tab_strip_mark_draw(3, &calls), "busy");
+  strip->set_mark("missing", make_tab_strip_mark_draw(90, &calls), "bad");
+  strip->set_mark("", make_tab_strip_mark_draw(91, &calls), "bad");
+  calls.clear();
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(calls.size() == 2);
+  CHECK(find_mark_call(calls, 1) != nullptr);
+  CHECK(find_mark_call(calls, 3) != nullptr);
+  CHECK(find_mark_call(calls, 90) == nullptr);
+  CHECK(find_mark_call(calls, 91) == nullptr);
+
+  TabStripTestSink sink;
+  a11y::set_change_sink(&sink);
+  const auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+  const auto has_event = [&](uint64_t id, a11y::Change bit) {
+    for (const auto& batch : sink.batches)
+      for (const a11y::ChangeEvent& event : batch)
+        if (event.node_id == id && a11y::has_change(event.changes, bit))
+          return true;
+    return false;
+  };
+  root.set_focus(strip);
+  pump();
+  sink.batches.clear();
+
+  // A title change under a stable id keeps the tab and its mark and reports
+  // the name change for both the tab and its close button.
+  strip->set_tabs({{"a", "Alpha renamed"}, {"b", "Beta"}, {"c", "Gamma"},
+                   {"d", "Delta"}},
+                  1);
+  pump();
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 4);
+  CHECK(id_for(tabs, "Alpha renamed, ready") == alpha_id);
+  CHECK(id_for(tabs, "Beta") == beta_id);
+  CHECK(id_for(tabs, "Gamma, busy") == gamma_id);
+  CHECK(id_for(tabs, "Delta") == delta_id);
+  CHECK(has_event(alpha_id, a11y::Change::Name));
+  CHECK(has_event(close_alpha_id, a11y::Change::Name));
+  CHECK(!has_event(beta_id, a11y::Change::Name));
+  const auto closes_after_rename = snapshot_closes();
+  CHECK(closes_after_rename.count("Close Alpha renamed") == 1);
+  if (closes_after_rename.count("Close Alpha renamed"))
+    CHECK(closes_after_rename.at("Close Alpha renamed") == close_alpha_id);
+  sink.batches.clear();
+
+  // Close the selected middle tab. The next tab becomes selected at the same
+  // index, with a different accessibility id and Focused/Selected events.
+  strip->set_selected(2);
+  pump();
+  sink.batches.clear();
+  strip->set_tabs({{"a", "Alpha renamed"}, {"b", "Beta"}, {"d", "Delta"}},
+                  2);
+  pump();
+  CHECK(strip->selected() == 2);
+  CHECK(strip->item_count() == 3);
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 3);
+  CHECK(tabs.size() == 3 && tabs[0].first == "Alpha renamed, ready" &&
+        tabs[0].second == alpha_id);
+  CHECK(tabs.size() == 3 && tabs[1].first == "Beta" &&
+        tabs[1].second == beta_id);
+  CHECK(tabs.size() == 3 && id_for(tabs, "Delta") == delta_id);
+  CHECK(gamma_id != delta_id);
+  CHECK(has_event(delta_id, a11y::Change::Focused));
+  CHECK(has_event(delta_id, a11y::Change::Selected));
+  CHECK(has_event(strip->a11y_id(), a11y::Change::Structure));
+  CHECK(has_event(strip->a11y_id(), a11y::Change::Selection));
+  CHECK(!has_event(gamma_id, a11y::Change::Focused));
+  CHECK(root.focused() == strip);
+  {
+    const a11y::Node snap = a11y::snapshot(root);
+    const a11y::Node* delta =
+        find_a11y_node(snap, a11y::Role::Tab, "Delta");
+    CHECK(delta != nullptr);
+    if (delta) {
+      CHECK(delta->id == delta_id);
+      CHECK(delta->selected && delta->focused);
+      CHECK(delta->index_in_set == 2 && delta->item_count == 3);
+    }
+    CHECK(find_a11y_node(snap, a11y::Role::Tab, "Gamma, busy") == nullptr);
+    CHECK(find_a11y_node(snap, a11y::Role::Button, "Close Gamma") == nullptr);
+  }
+  const auto closes_after_close = snapshot_closes();
+  CHECK(closes_after_close.count("Close Delta") == 1);
+  if (closes_after_close.count("Close Delta"))
+    CHECK(closes_after_close.at("Close Delta") == close_delta_id);
+  CHECK(closes_after_close.count("Close Gamma") == 0);
+  sink.batches.clear();
+
+  // Insert a new tab at the front; existing ids and marks stay with their
+  // tabs and the new tab gets an id that was never used before.
+  std::set<uint64_t> seen_ids = {alpha_id, beta_id, gamma_id, delta_id,
+                                 close_alpha_id, close_beta_id,
+                                 close_gamma_id, close_delta_id};
+  strip->set_tabs({{"e", "Epsilon"}, {"a", "Alpha renamed"}, {"b", "Beta"},
+                   {"d", "Delta"}},
+                  3);
+  pump();
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 4);
+  const uint64_t new_epsilon_id = id_for(tabs, "Epsilon");
+  CHECK(new_epsilon_id != 0);
+  CHECK(seen_ids.insert(new_epsilon_id).second);
+  CHECK(seen_ids.find(new_epsilon_id) != seen_ids.end());
+  CHECK(strip->index_of("e") == 0);
+  CHECK(strip->index_of("a") == 1);
+  CHECK(id_for(tabs, "Alpha renamed, ready") == alpha_id);
+  CHECK(id_for(tabs, "Beta") == beta_id);
+  CHECK(id_for(tabs, "Delta") == delta_id);
+  CHECK(find_a11y_node(a11y::snapshot(root), a11y::Role::Tab,
+                       "Epsilon") != nullptr);
+
+  // Reorder: ids, marks and close buttons follow their tabs.
+  strip->set_tabs({{"d", "Delta"}, {"a", "Alpha renamed"}, {"e", "Epsilon"},
+                   {"b", "Beta"}},
+                  1);
+  pump();
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 4 && tabs[0].first == "Delta" &&
+        tabs[0].second == delta_id);
+  CHECK(tabs.size() == 4 && tabs[1].first == "Alpha renamed, ready" &&
+        tabs[1].second == alpha_id);
+  CHECK(tabs.size() == 4 && tabs[2].first == "Epsilon" &&
+        tabs[2].second == new_epsilon_id);
+  CHECK(tabs.size() == 4 && tabs[3].first == "Beta" &&
+        tabs[3].second == beta_id);
+  const auto closes_after_reorder = snapshot_closes();
+  CHECK(closes_after_reorder.count("Close Alpha renamed") == 1);
+  if (closes_after_reorder.count("Close Alpha renamed"))
+    CHECK(closes_after_reorder.at("Close Alpha renamed") == close_alpha_id);
+  CHECK(closes_after_reorder.count("Close Beta") == 1);
+  if (closes_after_reorder.count("Close Beta"))
+    CHECK(closes_after_reorder.at("Close Beta") == close_beta_id);
+
+  // set_mark by id still addresses the renamed and moved tab.
+  sink.batches.clear();
+  strip->set_mark("a", make_tab_strip_mark_draw(2, &calls), "ready2");
+  pump();
+  CHECK(has_event(alpha_id, a11y::Change::Name));
+  CHECK(has_event(close_alpha_id, a11y::Change::Name) == false);
+  tabs = snapshot_tabs();
+  CHECK(id_for(tabs, "Alpha renamed, ready2") == alpha_id);
+  calls.clear();
+  strip->set_mark("missing", make_tab_strip_mark_draw(92, &calls), "bad");
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(find_mark_call(calls, 92) == nullptr);
+  CHECK(find_mark_call(calls, 2) != nullptr);
+
+  // Duplicate app ids: the first owns the id, later duplicates are unnamed
+  // new tabs that cannot be addressed by the duplicate id.
+  strip->set_tabs({{"dup", "First"}, {"dup", "Second"}, {"x", "Third"}}, 0);
+  CHECK(strip->item_id(0) == "dup");
+  CHECK(strip->item_id(1).empty());
+  CHECK(strip->item_id(2) == "x");
+  CHECK(strip->index_of("dup") == 0);
+  CHECK(strip->index_of("Second") == -1);
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 3);
+  CHECK(id_for(tabs, "First") != 0 && id_for(tabs, "Second") != 0 &&
+        id_for(tabs, "Third") != 0);
+  CHECK(id_for(tabs, "First") != id_for(tabs, "Second"));
+  calls.clear();
+  strip->set_mark("dup", make_tab_strip_mark_draw(40, &calls), "dupmark");
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(calls.size() == 1);
+  if (calls.size() == 1) CHECK(calls[0].id == 40);
+  const a11y::Node dup_snap = a11y::snapshot(root);
+  CHECK(find_a11y_node(dup_snap, a11y::Role::Tab, "First, dupmark") !=
+        nullptr);
+  CHECK(find_a11y_node(dup_snap, a11y::Role::Tab, "Second") != nullptr);
+
+  // Reusing an app id after close always mints a fresh accessibility id.
+  strip->set_tabs({}, -1);
+  for (int i = 0; i < 64; ++i) {
+    strip->set_tabs({{"loop", "Loop"}}, 0);
+    tabs = snapshot_tabs();
+    CHECK(tabs.size() == 1);
+    if (tabs.size() == 1) {
+      CHECK(tabs[0].first == "Loop");
+      CHECK(seen_ids.insert(tabs[0].second).second);
+    }
+    const auto loop_closes = snapshot_closes();
+    CHECK(loop_closes.count("Close Loop") == 1);
+    if (loop_closes.count("Close Loop"))
+      CHECK(seen_ids.insert(loop_closes.at("Close Loop")).second);
+    strip->set_tabs({}, -1);
+  }
+  CHECK(strip->item_count() == 0);
+  CHECK(strip->selected() == -1);
+
+  // Tab slots, close buttons and the fixed add/scroll buttons share the
+  // 32-bit virtual payload range without collisions.
+  strip->set_bounds({10, 10, 160, 30});
+  strip->set_tabs({{"one", "Long document one"},
+                   {"two", "Long document two"},
+                   {"three", "Long document three"}},
+                  0);
+  CHECK(strip->max_scroll_offset() > 0);
+  const a11y::Node range_snap = a11y::snapshot(root);
+  const auto low32 = [](uint64_t id) {
+    return static_cast<uint32_t>(id & 0xffffffffull);
+  };
+  const a11y::Node* add_node =
+      find_a11y_node(range_snap, a11y::Role::Button, "Add tab");
+  const a11y::Node* scroll_left =
+      find_a11y_node(range_snap, a11y::Role::Button, "Scroll tabs left");
+  const a11y::Node* scroll_right =
+      find_a11y_node(range_snap, a11y::Role::Button, "Scroll tabs right");
+  CHECK(add_node && low32(add_node->id) == 0x80000000u);
+  CHECK(scroll_left && low32(scroll_left->id) == 0x80000001u);
+  CHECK(scroll_right && low32(scroll_right->id) == 0x80000002u);
+  const char* range_titles[] = {"Long document one", "Long document two",
+                                "Long document three"};
+  const char* range_closes[] = {"Close Long document one",
+                                "Close Long document two",
+                                "Close Long document three"};
+  for (int i = 0; i < 3; ++i) {
+    const a11y::Node* tab =
+        find_a11y_node(range_snap, a11y::Role::Tab, range_titles[i]);
+    const a11y::Node* close =
+        find_a11y_node(range_snap, a11y::Role::Button, range_closes[i]);
+    CHECK(tab != nullptr && close != nullptr);
+    if (tab && close) {
+      const uint32_t slot = low32(tab->id);
+      CHECK(slot <= 0x7ffffffcu);
+      CHECK(low32(close->id) == 0x80000003u + slot);
+    }
+  }
+  std::vector<uint64_t> range_ids;
+  collect_a11y_ids(range_snap, range_ids);
+  const std::set<uint64_t> unique_range_ids(range_ids.begin(),
+                                            range_ids.end());
+  CHECK(unique_range_ids.size() == range_ids.size());
+
+  a11y::set_change_sink(nullptr);
+  set_ui_scale(old_scale);
+}
+
+void test_tab_strip_title_matching_and_marks() {
+  Theme::Scope theme(classic_modern_theme());
+  const float old_scale = ui_scale();
+  set_ui_scale(1.0f);
+
+  RootView root;
+  root.set_size({620, 120});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({10, 10, 560, 30});
+  strip->set_on_close([](int) {});
+  const auto snapshot_tabs = [&] {
+    const a11y::Node snap = a11y::snapshot(root);
+    std::vector<const a11y::Node*> nodes;
+    collect_a11y_nodes(snap, a11y::Role::Tab, nodes);
+    std::vector<std::pair<std::string, uint64_t>> out;
+    for (const a11y::Node* node : nodes)
+      out.emplace_back(node->name, node->id);
+    return out;
+  };
+  const auto id_for = [](const std::vector<std::pair<std::string, uint64_t>>&
+                             tabs,
+                         const char* name) -> uint64_t {
+    for (const auto& entry : tabs)
+      if (entry.first == name) return entry.second;
+    return 0;
+  };
+
+  strip->set_items({"One", "Two", "Two", "Three"});
+  auto tabs = snapshot_tabs();
+  CHECK(tabs.size() == 4);
+  if (tabs.size() != 4) {
+    set_ui_scale(old_scale);
+    return;
+  }
+  const uint64_t one_id = tabs[0].second;
+  const uint64_t first_two_id = tabs[1].second;
+  const uint64_t second_two_id = tabs[2].second;
+  const uint64_t three_id = tabs[3].second;
+  CHECK(one_id != first_two_id && first_two_id != second_two_id &&
+        second_two_id != three_id);
+  std::vector<TabStripMarkCall> calls;
+  strip->set_mark(0, make_tab_strip_mark_draw(1, &calls), "one-ready");
+  strip->set_mark(2, make_tab_strip_mark_draw(2, &calls), "two-second");
+  strip->set_mark(3, make_tab_strip_mark_draw(3, &calls), "three-ready");
+
+  // Closing one of two equal titles matches occurrences in old order: the
+  // first Two stays and the second Two (with its mark) is removed.
+  strip->set_items({"One", "Two", "Three"});
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 3);
+  CHECK(tabs.size() == 3 && tabs[0].first == "One, one-ready" &&
+        tabs[0].second == one_id);
+  CHECK(tabs.size() == 3 && tabs[1].first == "Two" &&
+        tabs[1].second == first_two_id);
+  CHECK(tabs.size() == 3 && tabs[2].first == "Three, three-ready" &&
+        tabs[2].second == three_id);
+  CHECK(find_a11y_node(a11y::snapshot(root), a11y::Role::Tab,
+                       "Two, two-second") == nullptr);
+  calls.clear();
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(find_mark_call(calls, 1) != nullptr);
+  CHECK(find_mark_call(calls, 2) == nullptr);
+  CHECK(find_mark_call(calls, 3) != nullptr);
+
+  // Inserting a new title keeps every remaining tab's id and mark; the new
+  // tab gets a new id and no mark.
+  strip->set_items({"Zero", "One", "Two", "Three"});
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 4);
+  const uint64_t zero_id = id_for(tabs, "Zero");
+  CHECK(zero_id != 0 && zero_id != one_id && zero_id != first_two_id &&
+        zero_id != second_two_id && zero_id != three_id);
+  CHECK(id_for(tabs, "One, one-ready") == one_id);
+  CHECK(id_for(tabs, "Two") == first_two_id);
+  CHECK(id_for(tabs, "Three, three-ready") == three_id);
+
+  // Reorder: identities and marks follow titles.
+  strip->set_items({"Three", "Zero", "One", "Two"});
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 4 && tabs[0].second == three_id &&
+        tabs[0].first == "Three, three-ready");
+  CHECK(tabs.size() == 4 && tabs[1].second == zero_id &&
+        tabs[1].first == "Zero");
+  CHECK(tabs.size() == 4 && tabs[2].second == one_id &&
+        tabs[2].first == "One, one-ready");
+  CHECK(tabs.size() == 4 && tabs[3].second == first_two_id);
+
+  // A titles-only in-place title change with equal counts keeps the old
+  // identity at that position, clears its mark and keeps the other tabs.
+  strip->set_mark(1, make_tab_strip_mark_draw(4, &calls), "zero-ready");
+  tabs = snapshot_tabs();
+  CHECK(id_for(tabs, "Zero, zero-ready") == zero_id);
+  strip->set_items({"Three", "Renamed", "One", "Two"});
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 4);
+  CHECK(id_for(tabs, "Renamed") == zero_id);
+  CHECK(id_for(tabs, "Renamed, zero-ready") == 0);
+  CHECK(id_for(tabs, "Three, three-ready") == three_id);
+  CHECK(id_for(tabs, "One, one-ready") == one_id);
+  CHECK(id_for(tabs, "Two") == first_two_id);
+
+  // Equal new titles get fresh identities; closing and recreating the
+  // second occurrence does not reuse its id.
+  strip->set_items({"Two", "Two"});
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 2);
+  const uint64_t kept_two_id = tabs.size() == 2 ? tabs[0].second : 0;
+  const uint64_t new_two_id = tabs.size() == 2 ? tabs[1].second : 0;
+  CHECK(kept_two_id == first_two_id);
+  CHECK(new_two_id != 0 && new_two_id != first_two_id &&
+        new_two_id != second_two_id && new_two_id != zero_id);
+  strip->set_mark(0, make_tab_strip_mark_draw(5, &calls), "two-ready");
+  strip->set_items({"Two"});
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 1 && tabs[0].second == kept_two_id &&
+        tabs[0].first == "Two, two-ready");
+  strip->set_items({"Two", "Two"});
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 2 && tabs[0].second == kept_two_id &&
+        tabs[0].first == "Two, two-ready");
+  CHECK(tabs.size() == 2 && tabs[1].second != new_two_id);
+
+  // Titles-only updates match by title even after set_tabs, clear the app
+  // id, and a later set_tabs with ids starts fresh because no old id
+  // matches.
+  strip->set_tabs({{"app", "Title"}, {"", "Other"}}, 0);
+  const auto mixed_tabs = snapshot_tabs();
+  CHECK(mixed_tabs.size() == 2);
+  const uint64_t title_id = mixed_tabs.size() == 2 ? mixed_tabs[0].second : 0;
+  const uint64_t other_id = mixed_tabs.size() == 2 ? mixed_tabs[1].second : 0;
+  strip->set_mark("app", make_tab_strip_mark_draw(6, &calls), "ready");
+  strip->set_items({"Title", "Other"});
+  CHECK(strip->item_id(0).empty());
+  CHECK(strip->item_id(1).empty());
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 2 && tabs[0].second == title_id &&
+        tabs[0].first == "Title, ready");
+  CHECK(tabs.size() == 2 && tabs[1].second == other_id);
+  strip->set_tabs({{"app", "Title"}, {"other", "Other"}}, 0);
+  tabs = snapshot_tabs();
+  CHECK(tabs.size() == 2);
+  CHECK(id_for(tabs, "Title, ready") == 0);
+  CHECK(id_for(tabs, "Title") != 0 && id_for(tabs, "Title") != title_id);
+  CHECK(id_for(tabs, "Other") != 0 && id_for(tabs, "Other") != other_id);
+
+  set_ui_scale(old_scale);
+}
+
+void test_tab_strip_state_follows_ids() {
+  RootView root;
+  root.set_size({420, 100});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({10, 10, 340, 30});
+  int closed = -1;
+  strip->set_on_close([&](int index) { closed = index; });
+  strip->set_tabs({{"a", "Alpha"}, {"b", "Beta"}, {"c", "Gamma"}}, 0);
+  const auto root_point = [&](Point local) {
+    return Point{10.0f + local.x, 10.0f + local.y};
+  };
+  const auto tab_center = [&](int index) {
+    const Rect tr = strip->tab_rect(index);
+    return root_point({tr.x + tr.w * 0.5f, tr.y + tr.h * 0.5f});
+  };
+  const auto close_center = [&](int index) {
+    const Rect cr = strip->close_rect(index);
+    return root_point({cr.x + cr.w * 0.5f, cr.y + cr.h * 0.5f});
+  };
+
+  // A middle-click press belongs to the tab id and resolves its current
+  // index after a reorder.
+  {
+    const Point p = tab_center(2);
+    root.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Middle));
+    strip->set_tabs({{"c", "Gamma"}, {"a", "Alpha"}, {"b", "Beta"}}, 0);
+    const Point moved = tab_center(0);
+    root.dispatch_mouse(mouse(MouseKind::Up, moved.x, moved.y,
+                              MouseButton::Middle));
+    CHECK(closed == 0);
+  }
+
+  // If the pressed tab disappears, releasing over the tab now at that
+  // position does not close it.
+  closed = -1;
+  {
+    strip->set_tabs({{"a", "Alpha"}, {"b", "Beta"}, {"c", "Gamma"}}, 0);
+    const Point p = tab_center(1);
+    root.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Middle));
+    strip->set_tabs({{"a", "Alpha"}, {"c", "Gamma"}}, 0);
+    const Point at_same = tab_center(1);
+    root.dispatch_mouse(mouse(MouseKind::Up, at_same.x, at_same.y,
+                              MouseButton::Middle));
+    CHECK(closed == -1);
+  }
+
+  // A left press on a close button follows its tab through a reorder and
+  // the close button keeps the same accessibility id.
+  closed = -1;
+  {
+    strip->set_tabs({{"a", "Alpha"}, {"b", "Beta"}, {"c", "Gamma"}}, 0);
+    const a11y::Node before = a11y::snapshot(root);
+    const a11y::Node* close_beta =
+        find_a11y_node(before, a11y::Role::Button, "Close Beta");
+    CHECK(close_beta != nullptr);
+    const uint64_t close_beta_id = close_beta ? close_beta->id : 0;
+    const Point p = close_center(1);
+    root.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Left));
+    strip->set_tabs({{"a", "Alpha"}, {"c", "Gamma"}, {"b", "Beta"}}, 0);
+    const Point moved = close_center(2);
+    root.dispatch_mouse(mouse(MouseKind::Up, moved.x, moved.y,
+                              MouseButton::Left));
+    CHECK(closed == 2);
+    const a11y::Node after = a11y::snapshot(root);
+    const a11y::Node* close_beta_after =
+        find_a11y_node(after, a11y::Role::Button, "Close Beta");
+    CHECK(close_beta_after != nullptr && close_beta_after->id == close_beta_id);
+  }
+
+}
+
+void test_tab_strip_hover_pointer() {
+  Theme::Scope theme(classic_modern_theme());
+  using Item = TabStrip::Item;
+  const ThemeColors& t = Theme::colors();
+  const Color hover_fill = mix(t.button_hover, t.panel, 0.55f);
+  const Color plain_fill = mix(t.button, t.panel, 0.55f);
+  const Color hot_close_fill = mix(t.button_hover, t.danger, 0.18f);
+
+  const auto fill_at = [](TabStrip* strip, Point p) {
+    NullCanvas canvas;
+    strip->paint_tree(canvas);
+    for (int i = static_cast<int>(canvas.fill_bounds.size()) - 1; i >= 0;
+         --i) {
+      if (canvas.fill_bounds[static_cast<size_t>(i)].contains(p))
+        return canvas.fill_colors[static_cast<size_t>(i)];
+    }
+    return Color::rgba(0, 0, 0, 0);
+  };
+  const auto has_hot_close_at = [&](TabStrip* strip, Point p) {
+    NullCanvas canvas;
+    strip->paint_tree(canvas);
+    for (size_t i = 0; i < canvas.rounded_bounds.size(); ++i) {
+      if (canvas.rounded_bounds[i].contains(p) &&
+          canvas.rounded_colors[i] == hot_close_fill)
+        return true;
+    }
+    return false;
+  };
+
+  // Closing with the close button recomputes the hover from the pointer,
+  // so the close button that moves under it keeps the highlight. Leave
+  // forgets the pointer and later list changes do not restore it.
+  {
+    RootView root;
+    root.set_size({520, 120});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 10, 460, 30});
+    std::vector<Item> items = {{"a", "Tab A"}, {"b", "Tab B"},
+                               {"c", "Tab C"}, {"d", "Tab D"}};
+    strip->set_on_close([&](int index) {
+      if (index < 0 || index >= static_cast<int>(items.size())) return;
+      items.erase(items.begin() + index);
+      strip->set_tabs(items);
+    });
+    strip->set_tabs(items, 0);
+    const Rect cr = strip->close_rect(1);
+    const Point local{cr.x + cr.w * 0.5f, cr.y + cr.h * 0.5f};
+    const Point p{10.0f + local.x, 10.0f + local.y};
+    root.dispatch_mouse(mouse(MouseKind::Down, p.x, p.y, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Up, p.x, p.y, MouseButton::Left));
+    CHECK(strip->item_count() == 3);
+    CHECK(strip->title(1) == "Tab C");
+    CHECK(has_hot_close_at(strip, local));
+
+    root.dispatch_mouse(mouse(MouseKind::Move, p.x, p.y));
+    CHECK(has_hot_close_at(strip, local));
+    root.dispatch_mouse({MouseKind::Leave, {}, MouseButton::None, 0});
+    CHECK(!has_hot_close_at(strip, local));
+    strip->set_tabs({{"x", "Tab X"}, {"a", "Tab A"}, {"c", "Tab C"}}, 0);
+    CHECK(!has_hot_close_at(strip, local));
+  }
+
+  // The Up position is remembered too: a press that follows its tab and
+  // closes it at its new position leaves the hover at that release point.
+  {
+    RootView root;
+    root.set_size({520, 120});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 10, 460, 30});
+    std::vector<Item> items = {{"a", "Tab A"}, {"b", "Tab B"},
+                               {"c", "Tab C"}};
+    int closed = -1;
+    strip->set_on_close([&](int index) {
+      closed = index;
+      if (index < 0 || index >= static_cast<int>(items.size())) return;
+      items.erase(items.begin() + index);
+      strip->set_tabs(items);
+    });
+    strip->set_tabs(items, 0);
+    const Rect old_close = strip->close_rect(1);
+    const Point old_local{old_close.x + old_close.w * 0.5f,
+                          old_close.y + old_close.h * 0.5f};
+    const Point down{10.0f + old_local.x, 10.0f + old_local.y};
+    root.dispatch_mouse(mouse(MouseKind::Down, down.x, down.y,
+                              MouseButton::Left));
+    items = {{"z", "Tab Z"}, {"a", "Tab A"}, {"c", "Tab C"},
+             {"b", "Tab B"}};
+    strip->set_tabs(items, 0);
+    const Rect moved_close = strip->close_rect(3);
+    const Point moved{10.0f + moved_close.x + moved_close.w * 0.5f,
+                      10.0f + moved_close.y + moved_close.h * 0.5f};
+    root.dispatch_mouse(mouse(MouseKind::Up, moved.x, moved.y,
+                              MouseButton::Left));
+    CHECK(closed == 3);
+    CHECK(strip->item_count() == 3);
+    CHECK(strip->title(2) == "Tab C");
+    CHECK(!has_hot_close_at(strip, old_local));
+  }
+
+  // Inserting in front keeps the highlight under the pointer rather than
+  // moving it with the old tab.
+  {
+    RootView root;
+    root.set_size({420, 100});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 10, 340, 30});
+    strip->set_tabs({{"a", "Tab A"}, {"b", "Tab B"}, {"c", "Tab C"}}, 0);
+    const Rect tr = strip->tab_rect(1);
+    const Point local{tr.x + tr.w * 0.5f, tr.y + tr.h * 0.5f};
+    const Point root_pt{10.0f + local.x, 10.0f + local.y};
+    root.dispatch_mouse(mouse(MouseKind::Move, root_pt.x, root_pt.y));
+    CHECK(fill_at(strip, local) == hover_fill);
+    strip->set_tabs({{"z", "Tab Z"}, {"a", "Tab A"}, {"b", "Tab B"},
+                     {"c", "Tab C"}},
+                    0);
+    CHECK(fill_at(strip, local) == hover_fill);
+    const Rect old_b = strip->tab_rect(2);
+    const Point old_b_center{old_b.x + old_b.w * 0.5f,
+                             old_b.y + old_b.h * 0.5f};
+    CHECK(fill_at(strip, old_b_center) == plain_fill);
+    root.dispatch_mouse({MouseKind::Leave, {}, MouseButton::None, 0});
+    CHECK(fill_at(strip, local) == plain_fill);
+    strip->set_tabs({{"z", "Tab Z"}, {"a", "Tab A"}, {"b", "Tab B"}}, 0);
+    CHECK(fill_at(strip, local) == plain_fill);
+  }
+
+  // Adding a mark before the hovered tab shifts it under the pointer.
+  {
+    RootView root;
+    root.set_size({420, 100});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 10, 340, 30});
+    strip->set_on_close([](int) {});
+    strip->set_tabs({{"a", "Tab A"}, {"b", "Tab B"}, {"c", "Tab C"}}, 0);
+    const Rect cr = strip->close_rect(1);
+    const Point local{cr.x + cr.w * 0.5f, cr.y + cr.h * 0.5f};
+    const Point root_pt{10.0f + local.x, 10.0f + local.y};
+    root.dispatch_mouse(mouse(MouseKind::Move, root_pt.x, root_pt.y));
+    CHECK(has_hot_close_at(strip, local));
+    CHECK(fill_at(strip, local) == plain_fill);
+    std::vector<TabStripMarkCall> calls;
+    strip->set_mark("a", make_tab_strip_mark_draw(1, &calls), "m");
+    CHECK(fill_at(strip, local) == hover_fill);
+    CHECK(!has_hot_close_at(strip, local));
+    const Rect new_cr = strip->close_rect(1);
+    const Point new_close{new_cr.x + new_cr.w * 0.5f,
+                          new_cr.y + new_cr.h * 0.5f};
+    CHECK(!has_hot_close_at(strip, new_close));
+  }
+
+  // Scrolling moves a different tab under the pointer.
+  {
+    RootView root;
+    root.set_size({420, 100});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 10, 160, 30});
+    strip->set_tabs({{"a", "Long document one"},
+                     {"b", "Long document two"},
+                     {"c", "Long document three"}},
+                    0);
+    CHECK(strip->max_scroll_offset() > 80.0f);
+    const Point local{102.0f, 15.0f};
+    const Point root_pt{10.0f + local.x, 10.0f + local.y};
+    root.dispatch_mouse(mouse(MouseKind::Move, root_pt.x, root_pt.y));
+    CHECK(fill_at(strip, local) == hover_fill);
+    root.dispatch_mouse(
+        {MouseKind::Wheel, root_pt, MouseButton::None, -1.5f});
+    CHECK(strip->scroll_offset() > 60.0f);
+    CHECK(fill_at(strip, local) == hover_fill);
+  }
+
+  // Resizing reflows the tabs; the tab under the pointer changes.
+  {
+    RootView root;
+    root.set_size({600, 100});
+    auto* strip = root.add_child(std::make_unique<TabStrip>());
+    strip->set_bounds({10, 10, 500, 30});
+    strip->set_tabs({{"a", "Tab A"}, {"b", "Tab B"}, {"c", "Tab C"}}, 0);
+    const Point local{160.0f, 15.0f};
+    const Point root_pt{10.0f + local.x, 10.0f + local.y};
+    root.dispatch_mouse(mouse(MouseKind::Move, root_pt.x, root_pt.y));
+    CHECK(fill_at(strip, local) == hover_fill);
+    strip->set_bounds({10, 10, 200, 30});
+    CHECK(strip->max_scroll_offset() > 0.0f);
+    CHECK(strip->scroll_offset() == 0.0f);
+    CHECK(fill_at(strip, local) == hover_fill);
+  }
+}
+
+void test_tab_strip_title_rename_in_place() {
+  Theme::Scope theme(classic_modern_theme());
+  const float old_scale = ui_scale();
+  set_ui_scale(1.0f);
+
+  RootView root;
+  root.set_size({520, 120});
+  auto* strip = root.add_child(std::make_unique<TabStrip>());
+  strip->set_bounds({10, 10, 460, 30});
+  strip->set_on_close([](int) {});
+  strip->set_items({"notes", "other", "third"}, 0);
+  const auto node_id = [&](a11y::Role role, std::string_view name) {
+    const a11y::Node snap = a11y::snapshot(root);
+    const a11y::Node* node = find_a11y_node(snap, role, name);
+    return node ? node->id : uint64_t{0};
+  };
+  const uint64_t notes_id = node_id(a11y::Role::Tab, "notes");
+  const uint64_t other_id = node_id(a11y::Role::Tab, "other");
+  const uint64_t third_id = node_id(a11y::Role::Tab, "third");
+  const uint64_t close_notes_id =
+      node_id(a11y::Role::Button, "Close notes");
+  const uint64_t close_other_id =
+      node_id(a11y::Role::Button, "Close other");
+  CHECK(notes_id != 0 && other_id != 0 && third_id != 0);
+  CHECK(close_notes_id != 0 && close_other_id != 0);
+
+  std::vector<TabStripMarkCall> calls;
+  strip->set_mark(0, make_tab_strip_mark_draw(1, &calls), "dirty");
+  strip->set_mark(1, make_tab_strip_mark_draw(2, &calls), "busy");
+
+  TabStripTestSink sink;
+  a11y::set_change_sink(&sink);
+  const auto pump = [] {
+    detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+  const auto has_event = [&](uint64_t id, a11y::Change bit) {
+    for (const auto& batch : sink.batches)
+      for (const a11y::ChangeEvent& event : batch)
+        if (event.node_id == id && a11y::has_change(event.changes, bit))
+          return true;
+    return false;
+  };
+  root.set_focus(strip);
+  pump();
+  sink.batches.clear();
+
+  // A selected focused tab renamed in place keeps its element, clears its
+  // mark and reports a name change instead of a selection or focus change.
+  strip->set_items({"notes *", "other", "third"});
+  pump();
+  CHECK(node_id(a11y::Role::Tab, "notes *") == notes_id);
+  CHECK(node_id(a11y::Role::Tab, "notes *, dirty") == 0);
+  CHECK(node_id(a11y::Role::Button, "Close notes *") == close_notes_id);
+  CHECK(node_id(a11y::Role::Tab, "other, busy") == other_id);
+  CHECK(node_id(a11y::Role::Tab, "third") == third_id);
+  CHECK(has_event(notes_id, a11y::Change::Name));
+  CHECK(has_event(close_notes_id, a11y::Change::Name));
+  CHECK(!has_event(notes_id, a11y::Change::Selected));
+  CHECK(!has_event(strip->a11y_id(), a11y::Change::Selection));
+  CHECK(has_event(strip->a11y_id(), a11y::Change::Structure));
+  const a11y::Node focused_snap = a11y::snapshot(root);
+  const a11y::Node* notes =
+      find_a11y_node(focused_snap, a11y::Role::Tab, "notes *");
+  CHECK(notes && notes->id == notes_id && notes->selected && notes->focused);
+  CHECK(root.focused() == strip);
+  calls.clear();
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(find_mark_call(calls, 1) == nullptr);
+  CHECK(find_mark_call(calls, 2) != nullptr);
+  sink.batches.clear();
+
+  // Several in-place renames in one call each keep their identity and clear
+  // their mark; a title-matched tab keeps its mark.
+  strip->set_mark(0, make_tab_strip_mark_draw(3, &calls), "dirty2");
+  strip->set_mark(2, make_tab_strip_mark_draw(4, &calls), "third-mark");
+  pump();
+  sink.batches.clear();
+  strip->set_items({"final", "other *", "third"});
+  pump();
+  CHECK(node_id(a11y::Role::Tab, "final") == notes_id);
+  CHECK(node_id(a11y::Role::Tab, "other *") == other_id);
+  CHECK(node_id(a11y::Role::Tab, "third, third-mark") == third_id);
+  CHECK(node_id(a11y::Role::Button, "Close final") == close_notes_id);
+  CHECK(node_id(a11y::Role::Button, "Close other *") == close_other_id);
+  CHECK(has_event(notes_id, a11y::Change::Name));
+  CHECK(has_event(other_id, a11y::Change::Name));
+  CHECK(has_event(close_notes_id, a11y::Change::Name));
+  CHECK(has_event(close_other_id, a11y::Change::Name));
+  CHECK(!has_event(strip->a11y_id(), a11y::Change::Selection));
+  calls.clear();
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(find_mark_call(calls, 3) == nullptr);
+  CHECK(find_mark_call(calls, 4) != nullptr);
+
+  // An item with an id never takes part in positional matching.
+  strip->set_tabs({{"new-id", "final *"}, {"", "other *"}, {"", "third"}},
+                  0);
+  CHECK(strip->item_id(0) == "new-id");
+  CHECK(strip->item_id(1).empty());
+  CHECK(node_id(a11y::Role::Tab, "final *") != 0);
+  CHECK(node_id(a11y::Role::Tab, "final *") != notes_id);
+  CHECK(node_id(a11y::Role::Tab, "other *") == other_id);
+  CHECK(node_id(a11y::Role::Tab, "third, third-mark") == third_id);
+
+  // An old tab that had an app id also does not take part in positional
+  // matching when a titles-only call changes its title.
+  strip->set_tabs({{"keep-a", "Alpha"}, {"keep-b", "Beta"}}, 0);
+  const uint64_t alpha_id = node_id(a11y::Role::Tab, "Alpha");
+  const uint64_t beta_id = node_id(a11y::Role::Tab, "Beta");
+  strip->set_mark("keep-a", make_tab_strip_mark_draw(5, &calls), "a-mark");
+  strip->set_items({"Alpha *", "Beta"});
+  CHECK(strip->item_id(0).empty());
+  CHECK(strip->item_id(1).empty());
+  CHECK(node_id(a11y::Role::Tab, "Beta") == beta_id);
+  CHECK(node_id(a11y::Role::Tab, "Alpha *") != 0);
+  CHECK(node_id(a11y::Role::Tab, "Alpha *") != alpha_id);
+  CHECK(node_id(a11y::Role::Tab, "Alpha *, a-mark") == 0);
+  calls.clear();
+  {
+    TabStripMarkCanvas canvas;
+    strip->paint_tree(canvas);
+  }
+  CHECK(find_mark_call(calls, 5) == nullptr);
+
+  a11y::set_change_sink(nullptr);
+  set_ui_scale(old_scale);
+}
+
 int main() {
 #ifdef _WIN32
   // No WER dialog on crash: let the process die so CI/ssh runs see it.
@@ -11739,6 +15822,7 @@ int main() {
   RUN(test_toolbar_button_mouse_focus_keyboard);
   RUN(test_toolbar_button_space_arming);
   RUN(test_toolbar_button_narrow_layout);
+  RUN(test_toolbar_button_preferred_size);
   RUN(test_toolbar_button_disabled_image);
   RUN(test_toolbar_button_lifetimes);
   RUN(test_toolbar_button_checkable_a11y);
@@ -11751,7 +15835,16 @@ int main() {
   RUN(test_tab_strip_set_items_selection_and_notifications);
   RUN(test_tab_strip_visibility_and_empty_focus);
   RUN(test_tab_strip_theme_and_scale);
+  RUN(test_tab_strip_marks);
+  RUN(test_tab_strip_mark_visibility);
+  RUN(test_tab_strip_mark_a11y);
+  RUN(test_tab_strip_ids_and_marks);
+  RUN(test_tab_strip_title_matching_and_marks);
+  RUN(test_tab_strip_state_follows_ids);
+  RUN(test_tab_strip_hover_pointer);
+  RUN(test_tab_strip_title_rename_in_place);
   RUN(test_textfield_editing);
+  RUN(test_private_use_chars_type_in_text_widgets);
   RUN(test_textfield_selection_clipboard);
   RUN(test_textfield_password_masking);
   RUN(test_textfield_mouse_selection);
@@ -11760,8 +15853,15 @@ int main() {
   RUN(test_text_area_replace_and_set_caret);
   RUN(test_text_field_replace_set_caret_and_set_text_caret);
   RUN(test_text_area_utf8_and_navigation);
+  RUN(test_click_counter);
+  RUN(test_root_click_count_reset);
+  RUN(test_other_widgets_ignore_click_count);
   RUN(test_text_area_mouse_selection_and_scroll);
+  RUN(test_text_area_click_counts);
+  RUN(test_text_area_click_reset_is_per_view);
+  RUN(test_text_area_click_widgets_and_popup);
   RUN(test_text_area_growth_wrap_ime_and_cost);
+  RUN(test_text_area_base_style);
   RUN(test_text_layout_move_copy);
   RUN(test_text_edit_efficiency_and_word_range);
   RUN(test_text_edit_grapheme_boundaries_match_layout);
@@ -11777,6 +15877,8 @@ int main() {
   RUN(test_theme_override);
   RUN(test_a11y_snapshot);
   RUN(test_a11y_actions);
+  RUN(test_a11y_dialogs);
+  RUN(test_a11y_password_and_names);
   RUN(test_a11y_change_notifications);
   RUN(test_ime_composition);
   RUN(test_loop_core_one_shot_ordering);
@@ -11833,6 +15935,8 @@ int main() {
   RUN(test_text_layout_emoji_clusters);
   RUN(test_text_view_selection);
   RUN(test_text_view_links);
+  RUN(test_text_view_click_callback);
+  RUN(test_text_view_empty_line_clicks);
   RUN(test_text_view_preferred_height);
   RUN(test_code_view);
   RUN(test_theme_scope);
@@ -11868,9 +15972,15 @@ int main() {
   RUN(test_image_from_rgba);
   RUN(test_native_folder_icon_loader);
   RUN(test_xsettings_icon_theme_parser);
+  RUN(test_xsettings_double_click_parser);
   RUN(test_image_view);
   RUN(test_dialog_modal);
   RUN(test_confirm_dialog);
+  RUN(test_space_focus_change_dialogs_and_button);
+  RUN(test_space_focus_change_press_lifetime);
+  RUN(test_space_focus_change_ime_state);
+  RUN(test_space_focus_change_lifetimes);
+  RUN(test_widget_close_requests);
   RUN(test_tree_row_style);
   RUN(test_native_tree_icon_provider);
   RUN(test_checkbox_radio_switch);

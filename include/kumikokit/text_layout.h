@@ -76,6 +76,8 @@ class Layout {
 
   // Caret index in [0, glyph_count] for a layout-local point.
   uint32_t caret_pos_for(Point p) const;
+  // UTF-8 byte offset in text() for a caret index in [0, glyph_count].
+  uint32_t byte_offset_for_glyph(uint32_t glyph) const;
   // Fragments whose bounds contain p (e.g. link hit-testing).
   std::vector<const Fragment*> fragments_at(Point p) const;
   // UTF-8 for the caret range [begin, end).

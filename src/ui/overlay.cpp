@@ -25,7 +25,7 @@ bool OverlayLayer::on_mouse(const MouseEvent& e) {
   if (e.kind == MouseKind::Down && dismiss_on_outside_press()) {
     RootView* r = root();  // `this` dies inside dismiss(); keep the root
     dismiss();
-    if (r) r->dispatch_mouse(e);  // layer is at the origin: pos is root
+    if (r) r->dispatch_mouse_forwarded(e);  // layer is at the origin
   }
   return true;
 }

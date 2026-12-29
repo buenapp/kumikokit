@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <utility>
 
 #include "image_impl.h"
+#include "platform_text.h"
 
 namespace kumiko {
 
@@ -56,12 +59,71 @@ CFAttributedStringRef attributed_string(std::string_view utf8, CTFontRef font) {
   return attr;
 }
 
+struct CoreTextFontData {
+  CTFontRef font = nullptr;  // owned
+  float line_height_px = 0.0f;
+  bool synthetic_italic = false;
+};
+
+bool create_core_text_font(const FontSpec& font, float px,
+                           CoreTextFontData* out) {
+  CTFontUIFontType type = kCTFontUIFontSystem;
+  if (!font.monospace && font.bold) type = kCTFontUIFontEmphasizedSystem;
+  CTFontRef base = font.monospace
+                       ? CTFontCreateWithName(CFSTR("Menlo"), px, nullptr)
+                       : CTFontCreateUIFontForLanguage(type, px, nullptr);
+  if (!base) return false;
+  CoreTextFontData result;
+  result.font = base;
+  if (font.monospace && font.bold) {
+    CTFontRef bold = CTFontCreateCopyWithSymbolicTraits(
+        result.font, px, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
+    if (bold) {
+      CFRelease(result.font);
+      result.font = bold;
+    }
+  }
+  if (font.italic) {
+    CTFontRef italic = CTFontCreateCopyWithSymbolicTraits(
+        result.font, px, nullptr, kCTFontItalicTrait, kCTFontItalicTrait);
+    if (italic &&
+        (CTFontGetSymbolicTraits(italic) & kCTFontItalicTrait) != 0) {
+      CFRelease(result.font);
+      result.font = italic;
+    } else {
+      if (italic) CFRelease(italic);
+      result.synthetic_italic = true;
+    }
+  }
+  result.line_height_px = static_cast<float>(
+      std::round(CTFontGetAscent(result.font) +
+                 CTFontGetDescent(result.font) +
+                 CTFontGetLeading(result.font)));
+  *out = result;
+  return true;
+}
+
+bool core_text_width(CTFontRef font, std::string_view utf8, float* out) {
+  if (utf8.empty()) {
+    *out = 0.0f;
+    return true;
+  }
+  CFAttributedStringRef attr = attributed_string(utf8, font);
+  if (!attr) return false;
+  CTLineRef line = CTLineCreateWithAttributedString(attr);
+  CFRelease(attr);
+  if (!line) return false;
+  *out = static_cast<float>(
+      CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr));
+  CFRelease(line);
+  return true;
+}
+
 }  // namespace
 
 CGCanvas::CGCanvas() { cs_ = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); }
 
 CGCanvas::~CGCanvas() {
-  set_ui_text_measurer(nullptr);
   if (image_) CGImageRelease(image_);
   if (ctx_) CGContextRelease(ctx_);
   if (cs_) CGColorSpaceRelease(cs_);
@@ -74,7 +136,6 @@ CGCanvas::~CGCanvas() {
 bool CGCanvas::attach(int width_px, int height_px, float scale) {
   scale_ = scale > 0 ? scale : 1.0f;
   set_ui_scale(scale_);
-  set_ui_text_measurer(this);
   if (width_px <= 0 || height_px <= 0) return false;
   if (ctx_ && width_px == width_px_ && height_px == height_px_) return true;
 
@@ -159,37 +220,12 @@ const CGCanvas::TextFont* CGCanvas::font_for(const FontSpec& font) {
   auto it = fonts_.find(key);
   if (it != fonts_.end()) return &it->second;
 
-  CTFontUIFontType type = kCTFontUIFontSystem;
-  if (!font.monospace && font.bold) type = kCTFontUIFontEmphasizedSystem;
-  CTFontRef base = font.monospace
-                       ? CTFontCreateWithName(CFSTR("Menlo"), px, nullptr)
-                       : CTFontCreateUIFontForLanguage(type, px, nullptr);
-  if (!base) return nullptr;
+  CoreTextFontData built;
+  if (!create_core_text_font(font, px, &built)) return nullptr;
   TextFont tf;
-  tf.font = base;
-  if (font.monospace && font.bold) {
-    CTFontRef bold = CTFontCreateCopyWithSymbolicTraits(
-        tf.font, px, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
-    if (bold) {
-      CFRelease(tf.font);
-      tf.font = bold;
-    }
-  }
-  if (font.italic) {
-    CTFontRef italic = CTFontCreateCopyWithSymbolicTraits(
-        tf.font, px, nullptr, kCTFontItalicTrait, kCTFontItalicTrait);
-    if (italic &&
-        (CTFontGetSymbolicTraits(italic) & kCTFontItalicTrait) != 0) {
-      CFRelease(tf.font);
-      tf.font = italic;
-    } else {
-      if (italic) CFRelease(italic);
-      tf.synthetic_italic = true;
-    }
-  }
-  tf.line_height_px = static_cast<float>(
-      std::round(CTFontGetAscent(tf.font) + CTFontGetDescent(tf.font) +
-                 CTFontGetLeading(tf.font)));
+  tf.font = built.font;
+  tf.line_height_px = built.line_height_px;
+  tf.synthetic_italic = built.synthetic_italic;
   return &fonts_.emplace(key, tf).first->second;
 }
 
@@ -325,22 +361,12 @@ void CGCanvas::draw_text(std::string_view utf8, Point origin,
   CFRelease(line);
 }
 
-float CGCanvas::measure(std::string_view utf8, const FontSpec& font) {
-  const TextFont* tf = font_for(font);
-  if (!tf || utf8.empty()) return 0;
-  CFAttributedStringRef attr = attributed_string(utf8, tf->font);
-  if (!attr) return 0;
-  CTLineRef line = CTLineCreateWithAttributedString(attr);
-  CFRelease(attr);
-  if (!line) return 0;
-  const double width =
-      CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
-  CFRelease(line);
-  return static_cast<float>(width) / scale_;
-}
-
 float CGCanvas::measure_text(std::string_view utf8, const FontSpec& font) {
-  return measure(utf8, font);
+  const TextFont* tf = font_for(font);
+  if (!tf) return 0;
+  float width_px = 0.0f;
+  if (!core_text_width(tf->font, utf8, &width_px)) return 0;
+  return width_px / scale_;
 }
 
 float CGCanvas::line_height(const FontSpec& font) {
@@ -403,5 +429,90 @@ void CGCanvas::translate(Point d) {
   space_.tx += std::round(space_.sx * d.x);
   space_.ty += std::round(space_.sy * d.y);
 }
+
+#if KUMIKOKIT_MACOS_NATIVE_CANVAS
+namespace {
+
+// Process-lifetime Core Text metrics. Font objects are immutable and Core
+// Text calls are thread-safe; the cache is still serialized so entries are
+// never created or mutated concurrently.
+class CoreTextMetrics {
+ public:
+  bool measure(std::string_view utf8, const FontSpec& font, float scale,
+               float* width) {
+    if (!(scale > 0.0f)) scale = 1.0f;
+    if (utf8.empty()) {
+      *width = 0.0f;
+      return true;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    const CoreTextFontData* tf = font_for(font, scale);
+    if (!tf) return false;
+    float width_px = 0.0f;
+    if (!core_text_width(tf->font, utf8, &width_px)) {
+      *width = 0.0f;  // unconvertible text draws nothing, as on the canvas
+      return true;
+    }
+    *width = width_px / scale;
+    return true;
+  }
+
+  bool line_height(const FontSpec& font, float scale, float* height) {
+    if (!(scale > 0.0f)) scale = 1.0f;
+    std::lock_guard<std::mutex> lock(mu_);
+    const CoreTextFontData* tf = font_for(font, scale);
+    if (!tf) return false;
+    *height = tf->line_height_px / scale;
+    return true;
+  }
+
+ private:
+  const CoreTextFontData* font_for(const FontSpec& font, float scale) {
+    const float px = raster::device_font_size(font.size, scale);
+    const auto key = std::make_tuple(static_cast<int>(px), font.bold,
+                                     font.monospace, font.italic);
+    auto it = fonts_.find(key);
+    if (it != fonts_.end()) return &it->second;
+    CoreTextFontData built;
+    if (!create_core_text_font(font, px, &built)) return nullptr;
+    return &fonts_.emplace(key, built).first->second;
+  }
+
+  // Deliberately leaked so cached Core Foundation objects outlive static
+  // destruction order; they live for the process lifetime.
+  std::mutex mu_;
+  std::map<std::tuple<int, bool, bool, bool>, CoreTextFontData> fonts_;
+};
+
+CoreTextMetrics& core_text_metrics() {
+  static CoreTextMetrics* metrics = new CoreTextMetrics();
+  return *metrics;
+}
+
+}  // namespace
+
+namespace raster {
+
+bool native_measure_text(std::string_view utf8, const FontSpec& font,
+                         float scale, float* width) {
+  return core_text_metrics().measure(utf8, font, scale, width);
+}
+
+bool native_line_height(const FontSpec& font, float scale, float* height) {
+  return core_text_metrics().line_height(font, scale, height);
+}
+
+}  // namespace raster
+#else
+namespace raster {
+
+bool native_measure_text(std::string_view, const FontSpec&, float, float*) {
+  return false;
+}
+
+bool native_line_height(const FontSpec&, float, float*) { return false; }
+
+}  // namespace raster
+#endif
 
 }  // namespace kumiko

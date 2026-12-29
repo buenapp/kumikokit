@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
 #include <string_view>
+#include <utility>
 
 #include "kumikokit/canvas.h"
 #include "kumikokit/events.h"
@@ -22,6 +24,9 @@ constexpr float kTabMinWidth = 72.0f;
 constexpr float kTabMaxWidth = 200.0f;
 constexpr float kTabPadLeft = 8.0f;
 constexpr float kTabPadRight = 8.0f;
+constexpr float kMarkSize = 12.0f;
+constexpr float kMarkGap = 5.0f;
+constexpr float kMarkSpace = kMarkSize + kMarkGap;
 constexpr float kTextCloseGap = 4.0f;
 constexpr float kCloseSize = 16.0f;
 constexpr float kCloseMargin = 4.0f;
@@ -34,14 +39,18 @@ constexpr float kTabOverhead =
     kTabPadLeft + kTextCloseGap + kCloseSize + kCloseMargin;
 constexpr float kTabNoCloseOverhead = kTabPadLeft + kTabPadRight;
 
-float tab_overhead(bool has_close) {
-  return has_close ? kTabOverhead : kTabNoCloseOverhead;
+float tab_overhead(bool has_close, bool has_mark) {
+  return (has_close ? kTabOverhead : kTabNoCloseOverhead) +
+         (has_mark ? kMarkSpace : 0.0f);
 }
 
-constexpr uint32_t kCloseVirtualFlag = 0x40000000u;
 constexpr uint32_t kAddVirtualId = 0x80000000u;
 constexpr uint32_t kScrollLeftVirtualId = 0x80000001u;
 constexpr uint32_t kScrollRightVirtualId = 0x80000002u;
+constexpr uint32_t kCloseVirtualBase = 0x80000003u;
+constexpr uint32_t kMaxTabVirtualPayload = 0x7ffffffcu;
+constexpr uint64_t kMaxTabSlots = 0x7ffffffdull;
+constexpr uint64_t kNoTabSlot = ~uint64_t{0};
 
 std::string ellipsize(Canvas& canvas, std::string_view text,
                       const FontSpec& font, float max_width) {
@@ -93,32 +102,184 @@ void TabStrip::set_items(std::vector<std::string> titles) {
 }
 
 void TabStrip::set_items(std::vector<std::string> titles, int selected) {
-  const int new_count = static_cast<int>(titles.size());
+  std::vector<Item> items;
+  items.reserve(titles.size());
+  for (std::string& title : titles) {
+    Item item;
+    item.title = std::move(title);
+    items.push_back(std::move(item));
+  }
+  set_tabs(std::move(items), selected);
+}
+
+void TabStrip::set_tabs(std::vector<Item> items) {
+  set_tabs(std::move(items), selected_);
+}
+
+void TabStrip::set_tabs(std::vector<Item> items, int selected) {
+  const int new_count = static_cast<int>(items.size());
   int next_selected = -1;
   if (new_count > 0)
     next_selected = std::clamp(selected, 0, new_count - 1);
-  if (titles == items_ && next_selected == selected_) return;
-  const bool keep_visible = selected_tab_visible();
-  const bool focused = root() && root()->focused() == this;
-  const int old_selected = selected_;
-  const std::vector<std::string> old_items = items_;
-  items_ = std::move(titles);
-  selected_ = next_selected;
-  pressed_ = {};
-  update_geometry();
-  const bool selection_changed = selected_ != old_selected;
-  if (selection_changed || keep_visible) ensure_selected_visible();
-  if (selection_changed) notify_selection_change(old_selected);
+  bool titles_only = true;
+  for (const Item& item : items) {
+    if (!item.id.empty()) {
+      titles_only = false;
+      break;
+    }
+  }
+
+  // The first occurrence owns a non-empty app id; later duplicates become
+  // new unnamed tabs and are not matched by title.
+  std::vector<bool> duplicate(items.size(), false);
+  std::set<std::string> seen_ids;
   for (int i = 0; i < new_count; ++i) {
-    const bool added = i >= static_cast<int>(old_items.size());
-    if (!added && old_items[i] == items_[i]) continue;
-    a11y::notify_node(tab_virtual_id(i), a11y::Change::Name);
-    if (on_close_)
-      a11y::notify_node(close_virtual_id(i), a11y::Change::Name);
+    std::string& id = items[static_cast<size_t>(i)].id;
+    if (id.empty()) continue;
+    if (!seen_ids.insert(id).second) {
+      duplicate[static_cast<size_t>(i)] = true;
+      id.clear();
+    }
+  }
+
+  const int old_count = static_cast<int>(tabs_.size());
+  const int old_selected = selected_;
+  const bool focused = root() && root()->focused() == this;
+  const bool keep_visible = selected_tab_visible();
+  const uint64_t old_selected_slot =
+      old_selected >= 0 && old_selected < old_count
+          ? tabs_[static_cast<size_t>(old_selected)].slot
+          : kNoTabSlot;
+  bool same = new_count == old_count && next_selected == selected_;
+  if (same) {
+    for (int i = 0; i < new_count; ++i) {
+      const Tab& tab = tabs_[static_cast<size_t>(i)];
+      const Item& item = items[static_cast<size_t>(i)];
+      if (tab.id != item.id || tab.title != item.title) {
+        same = false;
+        break;
+      }
+    }
+  }
+  if (same) return;
+
+  std::vector<Tab> old_tabs = std::move(tabs_);
+  std::vector<Tab> next(static_cast<size_t>(new_count));
+  std::vector<bool> has_next(static_cast<size_t>(new_count), false);
+  std::vector<int> origin(static_cast<size_t>(new_count), -1);
+  std::vector<bool> old_used(static_cast<size_t>(old_count), false);
+
+  // Non-empty ids match the old tab with the same id.
+  for (int i = 0; i < new_count; ++i) {
+    if (duplicate[static_cast<size_t>(i)] ||
+        items[static_cast<size_t>(i)].id.empty())
+      continue;
+    for (int j = 0; j < old_count; ++j) {
+      if (old_used[static_cast<size_t>(j)] ||
+          old_tabs[static_cast<size_t>(j)].id !=
+              items[static_cast<size_t>(i)].id)
+        continue;
+      old_used[static_cast<size_t>(j)] = true;
+      has_next[static_cast<size_t>(i)] = true;
+      origin[static_cast<size_t>(i)] = j;
+      Tab& dst = next[static_cast<size_t>(i)];
+      Tab& src = old_tabs[static_cast<size_t>(j)];
+      dst.slot = src.slot;
+      dst.id = std::move(items[static_cast<size_t>(i)].id);
+      dst.title = std::move(items[static_cast<size_t>(i)].title);
+      dst.mark = std::move(src.mark);
+      break;
+    }
+  }
+
+  // Empty ids (including titles-only calls) match by exact title in old
+  // order; matching clears any app id on the tab.
+  for (int i = 0; i < new_count; ++i) {
+    if (has_next[static_cast<size_t>(i)] ||
+        duplicate[static_cast<size_t>(i)] ||
+        !items[static_cast<size_t>(i)].id.empty())
+      continue;
+    for (int j = 0; j < old_count; ++j) {
+      if (old_used[static_cast<size_t>(j)] ||
+          old_tabs[static_cast<size_t>(j)].title !=
+              items[static_cast<size_t>(i)].title)
+        continue;
+      old_used[static_cast<size_t>(j)] = true;
+      has_next[static_cast<size_t>(i)] = true;
+      origin[static_cast<size_t>(i)] = j;
+      Tab& dst = next[static_cast<size_t>(i)];
+      Tab& src = old_tabs[static_cast<size_t>(j)];
+      dst.slot = src.slot;
+      dst.title = std::move(items[static_cast<size_t>(i)].title);
+      dst.mark = std::move(src.mark);
+      break;
+    }
+  }
+
+  // A titles-only call with equal counts keeps the old identity for an
+  // unmatched unnamed position on both sides, clearing the mark as a rename.
+  if (titles_only && new_count == old_count) {
+    for (int i = 0; i < new_count; ++i) {
+      if (has_next[static_cast<size_t>(i)] ||
+          old_used[static_cast<size_t>(i)])
+        continue;
+      if (!items[static_cast<size_t>(i)].id.empty() ||
+          !old_tabs[static_cast<size_t>(i)].id.empty())
+        continue;
+      old_used[static_cast<size_t>(i)] = true;
+      has_next[static_cast<size_t>(i)] = true;
+      origin[static_cast<size_t>(i)] = i;
+      Tab& dst = next[static_cast<size_t>(i)];
+      const Tab& src = old_tabs[static_cast<size_t>(i)];
+      dst.slot = src.slot;
+      dst.title = std::move(items[static_cast<size_t>(i)].title);
+    }
+  }
+
+  for (int i = 0; i < new_count; ++i) {
+    if (has_next[static_cast<size_t>(i)]) continue;
+    Tab& dst = next[static_cast<size_t>(i)];
+    dst.slot = allocate_tab_slot();
+    dst.id = duplicate[static_cast<size_t>(i)]
+                 ? std::string{}
+                 : std::move(items[static_cast<size_t>(i)].id);
+    dst.title = std::move(items[static_cast<size_t>(i)].title);
+  }
+
+  tabs_ = std::move(next);
+  selected_ = next_selected;
+  update_geometry();
+  const bool selection_index_changed = selected_ != old_selected;
+  const uint64_t new_selected_slot =
+      selected_ >= 0 && selected_ < new_count
+          ? tabs_[static_cast<size_t>(selected_)].slot
+          : kNoTabSlot;
+  const bool selection_identity_changed =
+      old_selected_slot != new_selected_slot;
+  const bool selection_changed =
+      selection_index_changed || selection_identity_changed;
+  if (selection_changed || keep_visible) ensure_selected_visible();
+  if (selection_changed) notify_selection_change(old_selected_slot);
+  for (int i = 0; i < new_count; ++i) {
+    const bool is_new = origin[static_cast<size_t>(i)] < 0;
+    const bool title_changed =
+        is_new ||
+        old_tabs[static_cast<size_t>(origin[static_cast<size_t>(i)])].title !=
+            tabs_[static_cast<size_t>(i)].title;
+    if (!title_changed) continue;
+    const uint64_t tab_node = tab_virtual_id(tabs_[static_cast<size_t>(i)]);
+    if (tab_node) a11y::notify_node(tab_node, a11y::Change::Name);
+    if (on_close_) {
+      const uint64_t close_node =
+          close_virtual_id(tabs_[static_cast<size_t>(i)]);
+      if (close_node) a11y::notify_node(close_node, a11y::Change::Name);
+    }
   }
   if (focused) {
-    if (selected_ >= 0 && selected_ < new_count) {
-      a11y::notify_node(tab_virtual_id(selected_), a11y::Change::Focused);
+    if (selected_ >= 0 && selected_ < new_count &&
+        tabs_[static_cast<size_t>(selected_)].slot != kNoTabSlot) {
+      a11y::notify_node(tab_virtual_id(tabs_[static_cast<size_t>(selected_)]),
+                        a11y::Change::Focused);
     } else {
       a11y::notify_node(a11y_id(), a11y::Change::Focused);
     }
@@ -129,19 +290,62 @@ void TabStrip::set_items(std::vector<std::string> titles, int selected) {
   invalidate();
 }
 
+void TabStrip::set_mark(int index, MarkDraw draw, std::string text) {
+  if (index < 0 || index >= item_count()) return;
+  const bool keep_visible = selected_tab_visible();
+  Tab& tab = tabs_[static_cast<size_t>(index)];
+  TabMark& mark = tab.mark;
+  const bool had_mark = static_cast<bool>(mark.draw);
+  const bool has_draw = static_cast<bool>(draw);
+  const std::string old_text = mark.text;
+  const std::string new_text = has_draw ? std::move(text) : std::string{};
+  const bool name_changed = old_text != new_text;
+  mark.draw = std::move(draw);
+  mark.text = std::move(new_text);
+  if (had_mark != has_draw) {
+    update_geometry();
+    if (keep_visible) ensure_selected_visible();
+  }
+  if (name_changed) {
+    const uint64_t tab_node = tab_virtual_id(tab);
+    if (tab_node) a11y::notify_node(tab_node, a11y::Change::Name);
+  }
+  invalidate();
+}
+
+void TabStrip::set_mark(std::string_view id, MarkDraw draw, std::string text) {
+  const int index = index_of(id);
+  if (index < 0) return;
+  set_mark(index, std::move(draw), std::move(text));
+}
+
 const std::string& TabStrip::title(int index) const {
   static const std::string empty;
-  if (index < 0 || index >= static_cast<int>(items_.size())) return empty;
-  return items_[index];
+  if (index < 0 || index >= static_cast<int>(tabs_.size())) return empty;
+  return tabs_[static_cast<size_t>(index)].title;
+}
+
+const std::string& TabStrip::item_id(int index) const {
+  static const std::string empty;
+  if (index < 0 || index >= static_cast<int>(tabs_.size())) return empty;
+  return tabs_[static_cast<size_t>(index)].id;
+}
+
+int TabStrip::index_of(std::string_view id) const {
+  if (id.empty()) return -1;
+  for (int i = 0; i < static_cast<int>(tabs_.size()); ++i)
+    if (tabs_[static_cast<size_t>(i)].id == id) return i;
+  return -1;
 }
 
 void TabStrip::set_selected(int index) {
   if (index < 0 || index >= item_count() || selected_ == index) return;
-  const int old_selected = selected_;
+  const uint64_t old_slot =
+      selected_ >= 0 ? tabs_[static_cast<size_t>(selected_)].slot : kNoTabSlot;
   selected_ = index;
   update_geometry();
   ensure_selected_visible();
-  notify_selection_change(old_selected);
+  notify_selection_change(old_slot);
   a11y::notify(*this, a11y::Change::Selection | a11y::Change::Value);
   invalidate();
 }
@@ -229,7 +433,7 @@ bool TabStrip::selected_tab_visible() const {
 
 void TabStrip::update_geometry() {
   const Size s = size();
-  const int count = static_cast<int>(items_.size());
+  const int count = static_cast<int>(tabs_.size());
   add_rect_ = {};
   scroll_left_rect_ = {};
   scroll_right_rect_ = {};
@@ -259,8 +463,14 @@ void TabStrip::update_geometry() {
   const float base_w = std::max(0.0f, base_right - base_left);
   const float gaps =
       count > 1 ? static_cast<float>(count - 1) * kTabGap : 0.0f;
-  const float min_total =
-      count > 0 ? static_cast<float>(count) * kTabMinWidth + gaps : 0.0f;
+  std::vector<float> min_w(static_cast<size_t>(count), kTabMinWidth);
+  float min_sum = 0.0f;
+  for (int i = 0; i < count; ++i) {
+    min_w[static_cast<size_t>(i)] =
+        kTabMinWidth + (has_mark(i) ? kMarkSpace : 0.0f);
+    min_sum += min_w[static_cast<size_t>(i)];
+  }
+  const float min_total = count > 0 ? min_sum + gaps : 0.0f;
   std::vector<float> widths(static_cast<size_t>(count), 0.0f);
 
   if (count > 0 && min_total > base_w + 0.01f) {
@@ -274,7 +484,8 @@ void TabStrip::update_geometry() {
     const float view_right = scroll_right_rect_.x - kTabGap;
     const float view_w = std::max(0.0f, view_right - view_left);
     viewport_rect_ = {view_left, 0.0f, view_w, s.h};
-    for (float& width : widths) width = kTabMinWidth;
+    for (int i = 0; i < count; ++i)
+      widths[static_cast<size_t>(i)] = min_w[static_cast<size_t>(i)];
     max_scroll_ = std::max(0.0f, min_total - view_w);
   } else {
     const float view_left = base_left;
@@ -282,29 +493,35 @@ void TabStrip::update_geometry() {
     const float view_w = std::max(0.0f, view_right - view_left);
     viewport_rect_ = {view_left, 0.0f, view_w, s.h};
     if (count > 0) {
-      const float overhead = tab_overhead(static_cast<bool>(on_close_));
+      const bool close = static_cast<bool>(on_close_);
       const FontSpec bold_font{kFontSize, true};
       std::vector<float> pref(static_cast<size_t>(count), kTabMinWidth);
       float total_pref = gaps;
       for (int i = 0; i < count; ++i) {
         const float natural =
-            measure_ui_text(items_[i], bold_font) + overhead;
-        pref[i] = std::clamp(natural, kTabMinWidth, kTabMaxWidth);
-        total_pref += pref[i];
-        widths[i] = pref[i];
+            measure_ui_text(tabs_[static_cast<size_t>(i)].title, bold_font) +
+            tab_overhead(close, has_mark(i));
+        pref[static_cast<size_t>(i)] =
+            std::clamp(natural, min_w[static_cast<size_t>(i)],
+                       kTabMaxWidth);
+        total_pref += pref[static_cast<size_t>(i)];
+        widths[static_cast<size_t>(i)] = pref[static_cast<size_t>(i)];
       }
       if (total_pref > view_w + 0.01f) {
         const float target = std::max(0.0f, view_w - gaps);
-        const float min_sum =
-            static_cast<float>(count) * kTabMinWidth;
         const float extra = std::max(0.0f, target - min_sum);
         float pool = 0.0f;
         for (int i = 0; i < count; ++i)
-          pool += pref[i] - kTabMinWidth;
+          pool += pref[static_cast<size_t>(i)] -
+                  min_w[static_cast<size_t>(i)];
         const float factor =
             pool > 0.0f ? std::min(1.0f, extra / pool) : 0.0f;
         for (int i = 0; i < count; ++i)
-          widths[i] = kTabMinWidth + (pref[i] - kTabMinWidth) * factor;
+          widths[static_cast<size_t>(i)] =
+              min_w[static_cast<size_t>(i)] +
+              (pref[static_cast<size_t>(i)] -
+               min_w[static_cast<size_t>(i)]) *
+                  factor;
       }
     }
   }
@@ -323,24 +540,19 @@ void TabStrip::update_geometry() {
     x += widths[i] + kTabGap;
   }
 
-  if ((hover_.kind == HitKind::Tab || hover_.kind == HitKind::Close) &&
-      (hover_.index < 0 || hover_.index >= count))
-    hover_ = {};
-  if (hover_.kind == HitKind::Close && !on_close_) hover_ = {};
-  if (hover_.kind == HitKind::Add && add_rect_.w <= 0.0f) hover_ = {};
-  if ((hover_.kind == HitKind::ScrollLeft ||
-       hover_.kind == HitKind::ScrollRight) &&
-      !overflow_)
-    hover_ = {};
-  if (pressed_.kind == HitKind::Close || pressed_.kind == HitKind::Tab) {
-    if (pressed_.index < 0 || pressed_.index >= count) pressed_ = {};
-  }
+  const auto slot_exists = [&](uint64_t slot) {
+    return slot != kNoTabSlot && index_for_slot(slot) >= 0;
+  };
+  if ((pressed_.kind == HitKind::Close || pressed_.kind == HitKind::Tab) &&
+      !slot_exists(pressed_.slot))
+    pressed_ = {};
   if (pressed_.kind == HitKind::Close && !on_close_) pressed_ = {};
   if (pressed_.kind == HitKind::Add && add_rect_.w <= 0.0f) pressed_ = {};
   if ((pressed_.kind == HitKind::ScrollLeft ||
        pressed_.kind == HitKind::ScrollRight) &&
       !overflow_)
     pressed_ = {};
+  hover_ = has_pointer_ ? hit_target(point_from_root(pointer_)) : HitTarget{};
 }
 
 void TabStrip::ensure_selected_visible() {
@@ -362,24 +574,39 @@ void TabStrip::ensure_selected_visible() {
   }
 }
 
-void TabStrip::notify_selection_change(int old_selected) {
+void TabStrip::notify_selection_change(uint64_t old_selected_slot) {
   const bool focused = root() && root()->focused() == this;
   const a11y::Change changes =
       focused ? (a11y::Change::Selected | a11y::Change::Focused)
               : a11y::Change::Selected;
-  if (old_selected >= 0)
-    a11y::notify_node(tab_virtual_id(old_selected), changes);
-  if (selected_ >= 0)
-    a11y::notify_node(tab_virtual_id(selected_), changes);
+  const uint64_t new_selected_slot =
+      selected_ >= 0 && selected_ < item_count()
+          ? tabs_[static_cast<size_t>(selected_)].slot
+          : kNoTabSlot;
+  if (old_selected_slot != kNoTabSlot &&
+      old_selected_slot != new_selected_slot &&
+      has_slot(old_selected_slot)) {
+    const uint64_t id =
+        a11y::make_virtual_id(a11y_id(),
+                              static_cast<uint32_t>(old_selected_slot));
+    a11y::notify_node(id, changes);
+  }
+  if (new_selected_slot != kNoTabSlot) {
+    const uint64_t id =
+        a11y::make_virtual_id(a11y_id(),
+                              static_cast<uint32_t>(new_selected_slot));
+    a11y::notify_node(id, changes);
+  }
 }
 
 void TabStrip::select_from_input(int index) {
   if (index < 0 || index >= item_count() || selected_ == index) return;
-  const int old_selected = selected_;
+  const uint64_t old_slot =
+      selected_ >= 0 ? tabs_[static_cast<size_t>(selected_)].slot : kNoTabSlot;
   selected_ = index;
   update_geometry();
   ensure_selected_visible();
-  notify_selection_change(old_selected);
+  notify_selection_change(old_slot);
   a11y::notify(*this, a11y::Change::Selection | a11y::Change::Value);
   invalidate();
   if (on_changed_) {
@@ -400,53 +627,99 @@ bool TabStrip::scroll_by(float delta) {
   return true;
 }
 
-uint64_t TabStrip::tab_virtual_id(int index) const {
-  return a11y::make_virtual_id(a11y_id(), static_cast<uint32_t>(index));
+bool TabStrip::has_mark(int index) const {
+  return index >= 0 && index < static_cast<int>(tabs_.size()) &&
+         static_cast<bool>(
+             tabs_[static_cast<size_t>(index)].mark.draw);
 }
 
-uint64_t TabStrip::close_virtual_id(int index) const {
+bool TabStrip::has_slot(uint64_t slot) const {
+  return index_for_slot(slot) >= 0;
+}
+
+int TabStrip::index_for_slot(uint64_t slot) const {
+  if (slot == kNoTabSlot) return -1;
+  for (int i = 0; i < static_cast<int>(tabs_.size()); ++i)
+    if (tabs_[static_cast<size_t>(i)].slot == slot) return i;
+  return -1;
+}
+
+uint64_t TabStrip::allocate_tab_slot() {
+  if (next_tab_slot_ >= kMaxTabSlots) return kNoTabSlot;
+  return next_tab_slot_++;
+}
+
+std::string TabStrip::tab_a11y_name(int index) const {
+  if (index < 0 || index >= static_cast<int>(tabs_.size())) return {};
+  const Tab& tab = tabs_[static_cast<size_t>(index)];
+  if (!has_mark(index)) return tab.title;
+  const std::string& text = tab.mark.text;
+  if (text.empty()) return tab.title;
+  if (tab.title.empty()) return text;
+  return tab.title + ", " + text;
+}
+
+uint64_t TabStrip::tab_virtual_id(const Tab& tab) const {
+  if (tab.slot == kNoTabSlot ||
+      tab.slot > kMaxTabVirtualPayload)
+    return 0;
+  return a11y::make_virtual_id(a11y_id(),
+                               static_cast<uint32_t>(tab.slot));
+}
+
+uint64_t TabStrip::close_virtual_id(const Tab& tab) const {
+  if (tab.slot == kNoTabSlot ||
+      tab.slot > kMaxTabVirtualPayload)
+    return 0;
   return a11y::make_virtual_id(
-      a11y_id(), kCloseVirtualFlag | static_cast<uint32_t>(index));
+      a11y_id(),
+      kCloseVirtualBase + static_cast<uint32_t>(tab.slot));
 }
 
 TabStrip::HitTarget TabStrip::hit_target(Point p) const {
   const Size s = size();
   if (!Rect{0.0f, 0.0f, s.w, s.h}.contains(p)) return {};
   if (add_rect_.w > 0.0f && add_rect_.contains(p))
-    return {HitKind::Add, -1};
+    return {HitKind::Add, kNoTabSlot};
   if (overflow_) {
     if (scroll_left_rect_.w > 0.0f && scroll_left_rect_.contains(p))
-      return {HitKind::ScrollLeft, -1};
+      return {HitKind::ScrollLeft, kNoTabSlot};
     if (scroll_right_rect_.w > 0.0f && scroll_right_rect_.contains(p))
-      return {HitKind::ScrollRight, -1};
+      return {HitKind::ScrollRight, kNoTabSlot};
   }
   if (!viewport_rect_.contains(p)) return {};
   for (int i = 0; i < static_cast<int>(tab_rects_.size()); ++i) {
     if (!tab_rects_[i].contains(p)) continue;
-    if (close_rects_[i].contains(p)) return {HitKind::Close, i};
-    return {HitKind::Tab, i};
+    const uint64_t slot =
+        i < static_cast<int>(tabs_.size()) ? tabs_[static_cast<size_t>(i)].slot
+                                           : kNoTabSlot;
+    if (close_rects_[i].contains(p)) return {HitKind::Close, slot};
+    return {HitKind::Tab, slot};
   }
   return {};
 }
 
 bool TabStrip::on_mouse(const MouseEvent& e) {
   const auto set_hover = [&](HitTarget hit) {
-    if (hover_.kind == hit.kind && hover_.index == hit.index) return;
+    if (hover_.kind == hit.kind && hover_.slot == hit.slot) return;
     hover_ = hit;
     invalidate();
   };
   switch (e.kind) {
     case MouseKind::Move: {
+      pointer_ = point_to_root(e.pos);
+      has_pointer_ = true;
       const HitTarget hit = hit_target(e.pos);
       set_hover(hit);
       if (pressed_.kind != HitKind::None &&
-          (hit.kind != pressed_.kind || hit.index != pressed_.index)) {
+          (hit.kind != pressed_.kind || hit.slot != pressed_.slot)) {
         pressed_ = {};
         invalidate();
       }
       return true;
     }
     case MouseKind::Leave: {
+      has_pointer_ = false;
       const bool had_hover = hover_.kind != HitKind::None;
       const bool had_press = pressed_.kind != HitKind::None;
       if (had_hover) hover_ = {};
@@ -455,11 +728,14 @@ bool TabStrip::on_mouse(const MouseEvent& e) {
       return had_hover || had_press;
     }
     case MouseKind::Down: {
+      pointer_ = point_to_root(e.pos);
+      has_pointer_ = true;
       const HitTarget hit = hit_target(e.pos);
       set_hover(hit);
       if (e.button == MouseButton::Left) {
         if (hit.kind == HitKind::Tab) {
-          select_from_input(hit.index);
+          const int index = index_for_slot(hit.slot);
+          if (index >= 0) select_from_input(index);
           return true;
         }
         if (hit.kind == HitKind::Close || hit.kind == HitKind::Add ||
@@ -468,7 +744,7 @@ bool TabStrip::on_mouse(const MouseEvent& e) {
           if (pressed_.kind != HitKind::None &&
               pressed_.button != e.button)
             return true;
-          pressed_ = {hit.kind, hit.index, e.button};
+          pressed_ = {hit.kind, hit.slot, e.button};
           invalidate();
           return true;
         }
@@ -481,7 +757,7 @@ bool TabStrip::on_mouse(const MouseEvent& e) {
           if (pressed_.kind != HitKind::None &&
               pressed_.button != e.button)
             return true;
-          pressed_ = {hit.kind, hit.index, e.button};
+          pressed_ = {hit.kind, hit.slot, e.button};
           invalidate();
           return true;
         }
@@ -489,9 +765,9 @@ bool TabStrip::on_mouse(const MouseEvent& e) {
       }
       if (e.button == MouseButton::Right) {
         if (hit.kind == HitKind::Tab || hit.kind == HitKind::Close) {
-          const int index = hit.index;
+          const int index = index_for_slot(hit.slot);
           const Point root_point = point_to_root(e.pos);
-          if (on_context_) {
+          if (index >= 0 && on_context_) {
             const auto cb = on_context_;
             cb(index, root_point);
           }
@@ -502,18 +778,21 @@ bool TabStrip::on_mouse(const MouseEvent& e) {
       return false;
     }
     case MouseKind::Up: {
+      pointer_ = point_to_root(e.pos);
+      has_pointer_ = true;
+      const HitTarget hit = hit_target(e.pos);
+      set_hover(hit);
       const PressState press = pressed_;
       if (press.kind == HitKind::None) return false;
       if (e.button != press.button) return true;
-      const HitTarget hit = hit_target(e.pos);
       pressed_ = {};
       invalidate();
-      if (hit.kind != press.kind || hit.index != press.index) return true;
+      if (hit.kind != press.kind || hit.slot != press.slot) return true;
       switch (press.kind) {
         case HitKind::Tab:
         case HitKind::Close: {
-          const int index = press.index;
-          if (on_close_) {
+          const int index = index_for_slot(press.slot);
+          if (index >= 0 && on_close_) {
             const auto cb = on_close_;
             cb(index);
           }
@@ -587,16 +866,22 @@ bool TabStrip::on_key(const KeyEvent& e) {
 }
 
 void TabStrip::on_focus() {
-  if (selected_ >= 0 && selected_ < item_count())
-    a11y::notify_node(tab_virtual_id(selected_), a11y::Change::Focused);
-  else
+  if (selected_ >= 0 && selected_ < item_count()) {
+    const uint64_t id =
+        tab_virtual_id(tabs_[static_cast<size_t>(selected_)]);
+    if (id) a11y::notify_node(id, a11y::Change::Focused);
+  } else {
     a11y::notify_node(a11y_id(), a11y::Change::Focused);
+  }
 }
 
 void TabStrip::on_blur() {
   pressed_ = {};
-  if (selected_ >= 0 && selected_ < item_count())
-    a11y::notify_node(tab_virtual_id(selected_), a11y::Change::Focused);
+  if (selected_ >= 0 && selected_ < item_count()) {
+    const uint64_t id =
+        tab_virtual_id(tabs_[static_cast<size_t>(selected_)]);
+    if (id) a11y::notify_node(id, a11y::Change::Focused);
+  }
 }
 
 void TabStrip::on_paint(Canvas& canvas) {
@@ -617,9 +902,10 @@ void TabStrip::on_paint(Canvas& canvas) {
       if (tr.is_empty() || tr.right() <= viewport_rect_.x ||
           tr.x >= viewport_rect_.right())
         continue;
+      const uint64_t slot = tabs_[static_cast<size_t>(i)].slot;
       const bool active = i == selected_;
       const bool hover_tab =
-          hover_.kind == HitKind::Tab && hover_.index == i;
+          hover_.kind == HitKind::Tab && hover_.slot == slot;
       const Rect vr = active
                           ? tr
                           : Rect{tr.x, tr.y + 2.0f, tr.w,
@@ -633,16 +919,26 @@ void TabStrip::on_paint(Canvas& canvas) {
       fill_top_rounded(canvas, vr, 4.0f, t.control_border);
       fill_top_rounded(canvas, vr.inset(1.0f), 3.0f, fill);
 
+      const bool marked = has_mark(i);
+      const Color fg = active ? t.text : t.text_dim;
+      if (marked) {
+        const Rect mark_box{
+            tr.x + kTabPadLeft,
+            tr.y + std::max(0.0f, (tr.h - kMarkSize) * 0.5f), kMarkSize,
+            kMarkSize};
+        tabs_[static_cast<size_t>(i)].mark.draw(canvas, mark_box, fg);
+      }
       const FontSpec font{kFontSize, active, false};
-      const float max_text_w =
-          std::max(0.0f,
-                   tr.w - tab_overhead(static_cast<bool>(on_close_)));
+      const float max_text_w = std::max(
+          0.0f, tr.w - tab_overhead(static_cast<bool>(on_close_), marked));
       const std::string shown =
-          ellipsize(canvas, items_[i], font, max_text_w);
+          ellipsize(canvas, tabs_[static_cast<size_t>(i)].title, font,
+                    max_text_w);
       if (!shown.empty()) {
+        const float title_x =
+            tr.x + kTabPadLeft + (marked ? kMarkSpace : 0.0f);
         const float baseline = tr.y + tr.h * 0.5f + kFontSize * 0.35f;
-        canvas.draw_text(shown, {tr.x + kTabPadLeft, baseline}, font,
-                         active ? t.text : t.text_dim);
+        canvas.draw_text(shown, {title_x, baseline}, font, fg);
       }
 
       if (on_close_) {
@@ -651,7 +947,7 @@ void TabStrip::on_paint(Canvas& canvas) {
                             : Rect{};
         if (cr.w > 0.0f && cr.h > 0.0f) {
           const bool hot_close =
-              hover_.kind == HitKind::Close && hover_.index == i;
+              hover_.kind == HitKind::Close && hover_.slot == slot;
           if (hot_close)
             canvas.fill_rounded_rect(
                 cr, 3.0f, mix(t.button_hover, t.danger, 0.18f));
@@ -728,7 +1024,7 @@ std::string TabStrip::a11y_name() const {
 
 std::string TabStrip::a11y_value() const {
   if (selected_ < 0 || selected_ >= item_count()) return {};
-  return items_[selected_];
+  return tabs_[static_cast<size_t>(selected_)].title;
 }
 
 a11y::Action TabStrip::a11y_actions() const {
@@ -756,10 +1052,13 @@ void TabStrip::a11y_virtual_children(const RootView& root, Point origin,
     const Rect tr = i < static_cast<int>(tab_rects_.size())
                         ? tab_rects_[i]
                         : Rect{};
+    const Tab& current = tabs_[static_cast<size_t>(i)];
+    const uint64_t tab_node = tab_virtual_id(current);
+    if (!tab_node) continue;
     a11y::Node tab;
-    tab.id = tab_virtual_id(i);
+    tab.id = tab_node;
     tab.role = a11y::Role::Tab;
-    tab.name = items_[i];
+    tab.name = tab_a11y_name(i);
     tab.bounds = {origin.x + tr.x, origin.y + tr.y, tr.w, tr.h};
     tab.enabled = true;
     tab.selected = i == selected_;
@@ -773,10 +1072,13 @@ void TabStrip::a11y_virtual_children(const RootView& root, Point origin,
       const Rect cr = i < static_cast<int>(close_rects_.size())
                           ? close_rects_[i]
                           : Rect{};
+      const uint64_t close_node = close_virtual_id(current);
+      if (!close_node) continue;
       a11y::Node close;
-      close.id = close_virtual_id(i);
+      close.id = close_node;
       close.role = a11y::Role::Button;
-      close.name = items_[i].empty() ? "Close tab" : "Close " + items_[i];
+      close.name =
+          current.title.empty() ? "Close tab" : "Close " + current.title;
       close.bounds = {origin.x + cr.x, origin.y + cr.y, cr.w, cr.h};
       close.enabled = true;
       close.actions = a11y::Action::Press;
@@ -838,16 +1140,18 @@ bool TabStrip::a11y_perform_virtual(uint64_t id, a11y::Action action,
     scroll_by(left ? -kScrollStep : kScrollStep);
     return true;
   }
-  if (low & kCloseVirtualFlag) {
+  if (low >= kCloseVirtualBase) {
     if (action != a11y::Action::Press) return false;
-    const int index = static_cast<int>(low & ~kCloseVirtualFlag);
-    if (index < 0 || index >= item_count() || !on_close_) return false;
+    const int index =
+        index_for_slot(static_cast<uint64_t>(low - kCloseVirtualBase));
+    if (index < 0 || !on_close_) return false;
     const auto cb = on_close_;
     cb(index);
     return true;
   }
-  const int index = static_cast<int>(low);
-  if (index < 0 || index >= item_count()) return false;
+  if (low > kMaxTabVirtualPayload) return false;
+  const int index = index_for_slot(static_cast<uint64_t>(low));
+  if (index < 0) return false;
   if (action != a11y::Action::Press && action != a11y::Action::Select)
     return false;
   if (selected_ != index) select_from_input(index);

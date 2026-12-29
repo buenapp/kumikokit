@@ -2,6 +2,12 @@
 // 77 when no accessibility bus is available. Run under dbus-run-session
 // with at-spi-bus-launcher (see tests/run_atspi_runtime.sh).
 #include <dbus/dbus.h>
+#include <algorithm>
+#if defined(KUMIKOKIT_TEST_X11)
+#include <xcb/xcb.h>
+#elif defined(KUMIKOKIT_TEST_WAYLAND)
+#include "wayland_test_server.h"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -21,10 +27,13 @@
 
 #include "kumikokit/a11y.h"
 #include "kumikokit/app.h"
+#include "kumikokit/ui/dialog.h"
 #include "kumikokit/ui/label.h"
 #include "kumikokit/ui/listview.h"
 #include "kumikokit/ui/scrollview.h"
+#include "kumikokit/ui/tab_strip.h"
 #include "kumikokit/ui/tabs.h"
+#include "kumikokit/ui/textarea.h"
 #include "kumikokit/ui/textfield.h"
 #include "kumikokit/ui/view.h"
 #include "kumikokit/ui/widget.h"
@@ -33,14 +42,29 @@ namespace {
 
 constexpr int kSkipped = 77;
 constexpr const char* kTitle = "atspi runtime";
+constexpr const char* kSecondTitle = "atspi runtime second";
 
 constexpr const char* kAccessible = "org.a11y.atspi.Accessible";
+constexpr const char* kProperties = "org.freedesktop.DBus.Properties";
+constexpr const char* kObjectEvent = "org.a11y.atspi.Event.Object";
+constexpr const char* kWindowEvent = "org.a11y.atspi.Event.Window";
+constexpr uint32_t kStateActive = 1;
+constexpr uint32_t kStateFocused = 12;
+constexpr uint32_t kStateModal = 16;
+constexpr uint32_t kStateSingleLine = 26;
+constexpr uint32_t kStateSelectableText = 38;
+constexpr uint32_t kRoleDialog = 16;
+constexpr uint32_t kRoleFrame = 23;
 constexpr uint32_t kRoleLabel = 29;
 constexpr uint32_t kRoleList = 31;
 constexpr uint32_t kRoleListItem = 32;
+constexpr uint32_t kRolePageTab = 37;
 constexpr uint32_t kRolePageTabList = 38;
 constexpr uint32_t kRoleGroup = 39;
+constexpr uint32_t kRolePasswordText = 40;
+constexpr uint32_t kRoleButton = 43;
 constexpr uint32_t kRoleEntry = 79;
+constexpr int kFocusWaitMs = 3000;
 
 class TestGroup final : public kumiko::View {
  public:
@@ -116,6 +140,7 @@ class OwnRowModel final : public kumiko::ListView::Model {
 };
 
 struct CapturedEvent {
+  std::string interface;
   std::string path;
   std::string member;
   std::string detail;
@@ -126,6 +151,10 @@ struct CapturedEvent {
   int32_t b = 0;
   bool has_text = false;
   bool has_child = false;
+  std::string variant_text;
+  bool has_variant_text = false;
+  uint32_t variant_uint = 0;
+  bool has_variant_uint = false;
 };
 
 struct EventLog {
@@ -147,6 +176,151 @@ struct TestState {
   EventLog log;
   std::atomic<uint64_t> added_label_id{0};
 };
+
+struct TestWindowHandle {
+  uintptr_t native = 0;
+  int index = 0;
+};
+
+// Drives real platform keyboard focus. Wayland uses the in-process
+// compositor; X11 sets input focus on its own connection.
+class FocusController {
+ public:
+  bool init() {
+#if defined(KUMIKOKIT_TEST_X11)
+    int screen_number = 0;
+    conn_ = xcb_connect(nullptr, &screen_number);
+    if (!conn_ || xcb_connection_has_error(conn_)) return false;
+    const xcb_setup_t* setup = xcb_get_setup(conn_);
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(setup);
+    if (!it.rem) return false;
+    xcb_screen_t* screen = it.data;
+    dummy_ = xcb_generate_id(conn_);
+    uint32_t values[] = {1, XCB_EVENT_MASK_FOCUS_CHANGE};
+    xcb_create_window(conn_, XCB_COPY_FROM_PARENT, dummy_, screen->root, -10,
+                      -10, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                      screen->root_visual,
+                      XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK, values);
+    xcb_get_window_attributes_cookie_t attributes_cookie =
+        xcb_get_window_attributes(conn_, dummy_);
+    xcb_get_window_attributes_reply_t* attributes =
+        xcb_get_window_attributes_reply(conn_, attributes_cookie, nullptr);
+    const bool override_redirect =
+        attributes && attributes->override_redirect != 0;
+    free(attributes);
+    if (!override_redirect) return false;
+    xcb_map_window(conn_, dummy_);
+    free(xcb_get_input_focus_reply(conn_, xcb_get_input_focus(conn_),
+                                   nullptr));
+#endif
+    return true;
+  }
+
+  bool focus(const TestWindowHandle& window) {
+#if defined(KUMIKOKIT_TEST_WAYLAND)
+    wayland_test_server::focus_window(window.index);
+    return true;
+#elif defined(KUMIKOKIT_TEST_X11)
+    if (window.native == 0) return false;
+    return set_focus_stable(static_cast<xcb_window_t>(window.native));
+#else
+    (void)window;
+    return true;
+#endif
+  }
+
+  bool blur() {
+#if defined(KUMIKOKIT_TEST_WAYLAND)
+    wayland_test_server::blur();
+    return true;
+#elif defined(KUMIKOKIT_TEST_X11)
+    if (dummy_ == 0) return false;
+    return set_focus_stable(dummy_);
+#else
+    return true;
+#endif
+  }
+
+  void refocus_same(const TestWindowHandle& window) {
+#if defined(KUMIKOKIT_TEST_WAYLAND)
+    wayland_test_server::refocus_window(window.index);
+#elif defined(KUMIKOKIT_TEST_X11)
+    focus(window);
+#else
+    (void)window;
+#endif
+  }
+
+  bool grab_keyboard(const TestWindowHandle& window) {
+#if defined(KUMIKOKIT_TEST_X11)
+    if (window.native == 0) return false;
+    xcb_grab_keyboard_cookie_t cookie = xcb_grab_keyboard(
+        conn_, 0, static_cast<xcb_window_t>(window.native), XCB_CURRENT_TIME,
+        XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+    xcb_grab_keyboard_reply_t* reply =
+        xcb_grab_keyboard_reply(conn_, cookie, nullptr);
+    const bool ok = reply && reply->status == XCB_GRAB_STATUS_SUCCESS;
+    free(reply);
+    xcb_flush(conn_);
+    return ok;
+#else
+    (void)window;
+    return false;
+#endif
+  }
+
+  void ungrab_keyboard() {
+#if defined(KUMIKOKIT_TEST_X11)
+    xcb_ungrab_keyboard(conn_, XCB_CURRENT_TIME);
+    xcb_flush(conn_);
+#endif
+  }
+
+ private:
+#if defined(KUMIKOKIT_TEST_X11)
+  bool input_focus(xcb_window_t* out) {
+    xcb_get_input_focus_cookie_t cookie = xcb_get_input_focus(conn_);
+    xcb_get_input_focus_reply_t* reply =
+        xcb_get_input_focus_reply(conn_, cookie, nullptr);
+    if (!reply) return false;
+    *out = reply->focus;
+    free(reply);
+    return true;
+  }
+
+  // Ask for `target` until the X server reports it focused and keeps it so
+  // for a settle interval, with a deadline. A window manager may move focus
+  // asynchronously after a window is mapped or closed.
+  bool set_focus_stable(xcb_window_t target) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    auto stable_since = std::chrono::steady_clock::time_point{};
+    while (std::chrono::steady_clock::now() < deadline) {
+      xcb_window_t focus = 0;
+      if (!input_focus(&focus)) return false;
+      if (focus == target) {
+        const auto now = std::chrono::steady_clock::now();
+        if (stable_since == std::chrono::steady_clock::time_point{})
+          stable_since = now;
+        if (now - stable_since >= std::chrono::milliseconds(150))
+          return true;
+      } else {
+        stable_since = std::chrono::steady_clock::time_point{};
+        xcb_set_input_focus(conn_, XCB_INPUT_FOCUS_PARENT, target,
+                            XCB_CURRENT_TIME);
+        xcb_flush(conn_);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return false;
+  }
+
+  xcb_connection_t* conn_ = nullptr;
+  xcb_window_t dummy_ = 0;
+#endif
+};
+
+FocusController g_focus;
 
 std::string read_string(DBusMessageIter* it) {
   const char* value = "";
@@ -185,19 +359,39 @@ DBusHandlerResult event_filter(DBusConnection*, DBusMessage* msg,
   if (dbus_message_get_type(msg) != DBUS_MESSAGE_TYPE_SIGNAL)
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
   const char* iface = dbus_message_get_interface(msg);
-  if (!iface || std::strcmp(iface, "org.a11y.atspi.Event.Object") != 0)
+  const bool object_event = iface && std::strcmp(iface, kObjectEvent) == 0;
+  const bool window_event = iface && std::strcmp(iface, kWindowEvent) == 0;
+  if (!object_event && !window_event)
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
   CapturedEvent event;
+  event.interface = iface;
   event.path =
       dbus_message_get_path(msg) ? dbus_message_get_path(msg) : "";
   event.member =
       dbus_message_get_member(msg) ? dbus_message_get_member(msg) : "";
   DBusMessageIter it;
   if (!dbus_message_iter_init(msg, &it)) return DBUS_HANDLER_RESULT_HANDLED;
-  if (event.member == "PropertyChange") {
+  if (window_event) {
     event.detail = read_string(&it);
     if (dbus_message_iter_next(&it)) dbus_message_iter_get_basic(&it, &event.a);
     if (dbus_message_iter_next(&it)) dbus_message_iter_get_basic(&it, &event.b);
+  } else if (event.member == "PropertyChange") {
+    event.detail = read_string(&it);
+    if (dbus_message_iter_next(&it)) dbus_message_iter_get_basic(&it, &event.a);
+    if (dbus_message_iter_next(&it)) dbus_message_iter_get_basic(&it, &event.b);
+    if (dbus_message_iter_next(&it) &&
+        dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_VARIANT) {
+      DBusMessageIter var;
+      dbus_message_iter_recurse(&it, &var);
+      const int type = dbus_message_iter_get_arg_type(&var);
+      if (type == DBUS_TYPE_STRING) {
+        event.variant_text = read_string(&var);
+        event.has_variant_text = true;
+      } else if (type == DBUS_TYPE_UINT32) {
+        dbus_message_iter_get_basic(&var, &event.variant_uint);
+        event.has_variant_uint = true;
+      }
+    }
   } else if (event.member == "StateChanged") {
     event.detail = read_string(&it);
     if (dbus_message_iter_next(&it)) dbus_message_iter_get_basic(&it, &event.a);
@@ -263,6 +457,24 @@ bool wait_for(DBusConnection* conn, EventLog& log, int timeout_ms,
   return false;
 }
 
+bool wait_for_log(
+    DBusConnection* conn, EventLog& log, int timeout_ms,
+    const std::function<bool(const std::vector<CapturedEvent>&)>& match) {
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < end) {
+    {
+      std::lock_guard<std::mutex> lock(log.mu);
+      if (match(log.events)) return true;
+    }
+    dbus_connection_read_write(conn, 20);
+    while (dbus_connection_dispatch(conn) == DBUS_DISPATCH_DATA_REMAINS) {
+    }
+  }
+  std::lock_guard<std::mutex> lock(log.mu);
+  return match(log.events);
+}
+
 DBusMessage* call_method(DBusConnection* conn, const char* bus,
                          const char* path, const char* iface,
                          const char* member, bool with_args,
@@ -288,10 +500,62 @@ DBusMessage* call_method(DBusConnection* conn, const char* bus,
   return reply;
 }
 
+std::string get_property_string(DBusConnection* conn, const std::string& bus,
+                                const std::string& path, const char* iface,
+                                const char* prop) {
+  DBusMessage* reply = call_method(
+      conn, bus.c_str(), path.c_str(), kProperties, "Get", true,
+      [iface, prop](DBusMessageIter* it) {
+        dbus_message_iter_append_basic(it, DBUS_TYPE_STRING, &iface);
+        dbus_message_iter_append_basic(it, DBUS_TYPE_STRING, &prop);
+      });
+  if (!reply) return {};
+  DBusMessageIter it;
+  std::string value;
+  if (dbus_message_iter_init(reply, &it)) value = read_variant_string(&it);
+  dbus_message_unref(reply);
+  return value;
+}
+
 std::string get_name(DBusConnection* conn, const std::string& bus,
                      const std::string& path) {
+  return get_property_string(conn, bus, path, kAccessible, "Name");
+}
+
+std::string get_description(DBusConnection* conn, const std::string& bus,
+                            const std::string& path) {
+  return get_property_string(conn, bus, path, kAccessible, "Description");
+}
+
+bool get_property_int32(DBusConnection* conn, const std::string& bus,
+                        const std::string& path, const char* iface,
+                        const char* prop, int32_t* out) {
+  DBusMessage* reply = call_method(
+      conn, bus.c_str(), path.c_str(), kProperties, "Get", true,
+      [iface, prop](DBusMessageIter* it) {
+        dbus_message_iter_append_basic(it, DBUS_TYPE_STRING, &iface);
+        dbus_message_iter_append_basic(it, DBUS_TYPE_STRING, &prop);
+      });
+  if (!reply) return false;
+  bool ok = false;
+  DBusMessageIter it;
+  if (dbus_message_iter_init(reply, &it) &&
+      dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_VARIANT) {
+    DBusMessageIter var;
+    dbus_message_iter_recurse(&it, &var);
+    if (dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_INT32) {
+      dbus_message_iter_get_basic(&var, out);
+      ok = true;
+    }
+  }
+  dbus_message_unref(reply);
+  return ok;
+}
+
+std::string get_role_name(DBusConnection* conn, const std::string& bus,
+                          const std::string& path) {
   DBusMessage* reply =
-      call_method(conn, bus.c_str(), path.c_str(), kAccessible, "GetName",
+      call_method(conn, bus.c_str(), path.c_str(), kAccessible, "GetRoleName",
                   false, nullptr);
   if (!reply) return {};
   DBusMessageIter it;
@@ -299,6 +563,64 @@ std::string get_name(DBusConnection* conn, const std::string& bus,
   if (dbus_message_iter_init(reply, &it)) name = read_string(&it);
   dbus_message_unref(reply);
   return name;
+}
+
+std::string get_text_slice(DBusConnection* conn, const std::string& bus,
+                           const std::string& path, int32_t start,
+                           int32_t end) {
+  DBusMessage* reply = call_method(
+      conn, bus.c_str(), path.c_str(), "org.a11y.atspi.Text", "GetText", true,
+      [start, end](DBusMessageIter* it) {
+        dbus_message_iter_append_basic(it, DBUS_TYPE_INT32, &start);
+        dbus_message_iter_append_basic(it, DBUS_TYPE_INT32, &end);
+      });
+  if (!reply) return "error";
+  DBusMessageIter it;
+  std::string text;
+  if (dbus_message_iter_init(reply, &it)) text = read_string(&it);
+  dbus_message_unref(reply);
+  return text;
+}
+
+bool cache_entry_role(DBusConnection* conn, const std::string& bus,
+                      const std::string& target_path, uint32_t* out_role) {
+  DBusMessage* reply = call_method(
+      conn, bus.c_str(), "/org/a11y/atspi/cache", "org.a11y.atspi.Cache",
+      "GetItems", false, nullptr);
+  if (!reply) return false;
+  bool found = false;
+  DBusMessageIter it;
+  if (dbus_message_iter_init(reply, &it) &&
+      dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_ARRAY) {
+    DBusMessageIter arr;
+    dbus_message_iter_recurse(&it, &arr);
+    while (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_STRUCT) {
+      DBusMessageIter item;
+      dbus_message_iter_recurse(&arr, &item);
+      std::string path;
+      if (dbus_message_iter_get_arg_type(&item) == DBUS_TYPE_STRUCT) {
+        DBusMessageIter ref;
+        dbus_message_iter_recurse(&item, &ref);
+        read_string(&ref);
+        if (dbus_message_iter_next(&ref) &&
+            dbus_message_iter_get_arg_type(&ref) == DBUS_TYPE_OBJECT_PATH) {
+          const char* p = nullptr;
+          dbus_message_iter_get_basic(&ref, &p);
+          path = p ? p : "";
+        }
+      }
+      for (int i = 0; i < 7; ++i) dbus_message_iter_next(&item);
+      if (path == target_path &&
+          dbus_message_iter_get_arg_type(&item) == DBUS_TYPE_UINT32) {
+        dbus_message_iter_get_basic(&item, out_role);
+        found = true;
+        break;
+      }
+      if (!dbus_message_iter_next(&arr)) break;
+    }
+  }
+  dbus_message_unref(reply);
+  return found;
 }
 
 uint32_t get_role(DBusConnection* conn, const std::string& bus,
@@ -478,6 +800,62 @@ int32_t read_reply_int32(DBusMessage* reply) {
   return value;
 }
 
+bool get_state(DBusConnection* conn, const std::string& bus,
+               const std::string& path, uint32_t* lo, uint32_t* hi) {
+  DBusMessage* reply =
+      call_method(conn, bus.c_str(), path.c_str(), kAccessible, "GetState",
+                  false, nullptr);
+  if (!reply) return false;
+  bool have_lo = false;
+  bool have_hi = false;
+  DBusMessageIter it;
+  if (dbus_message_iter_init(reply, &it) &&
+      dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_ARRAY) {
+    DBusMessageIter arr;
+    dbus_message_iter_recurse(&it, &arr);
+    while (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_UINT32) {
+      uint32_t value = 0;
+      dbus_message_iter_get_basic(&arr, &value);
+      if (!have_lo) {
+        *lo = value;
+        have_lo = true;
+      } else if (!have_hi) {
+        *hi = value;
+        have_hi = true;
+        break;
+      }
+      if (!dbus_message_iter_next(&arr)) break;
+    }
+  }
+  dbus_message_unref(reply);
+  return have_lo && have_hi;
+}
+
+bool path_has_state(DBusConnection* conn, const std::string& bus,
+                    const std::string& path, uint32_t state, bool* ok = nullptr) {
+  uint32_t lo = 0;
+  uint32_t hi = 0;
+  const bool have = get_state(conn, bus, path, &lo, &hi);
+  if (ok) *ok = have;
+  if (!have) return false;
+  return state < 32 ? (lo & (1u << state)) != 0
+                    : (hi & (1u << (state - 32))) != 0;
+}
+
+bool wait_for_state(DBusConnection* conn, const std::string& bus,
+                    const std::string& path, uint32_t state, bool expected,
+                    int timeout_ms) {
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (true) {
+    bool ok = false;
+    const bool value = path_has_state(conn, bus, path, state, &ok);
+    if (ok && value == expected) return true;
+    if (std::chrono::steady_clock::now() >= end) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
 bool selection_call_bool(DBusConnection* conn, const std::string& bus,
                          const std::string& path, const char* method,
                          bool with_arg = false, int32_t arg = 0) {
@@ -599,12 +977,22 @@ struct Ui {
   std::unique_ptr<kumiko::Widget> widget;
   kumiko::TextField* field = nullptr;
   kumiko::Tabs* tabs = nullptr;
+  kumiko::TabStrip* strip = nullptr;
   TestGroup* group = nullptr;
   TestItem* item = nullptr;
   ListRowModel simple_model;
   OwnRowModel own_model;
   kumiko::ListView* simple_list = nullptr;
   kumiko::ListView* own_list = nullptr;
+  TestWindowHandle main_window;
+  std::unique_ptr<kumiko::Widget> second;
+  kumiko::TextField* second_field = nullptr;
+  kumiko::TextField* second_other = nullptr;
+  TestWindowHandle second_window;
+  kumiko::TextField* password_field = nullptr;
+  kumiko::TextField* name_field = nullptr;
+  kumiko::TextArea* notes_area = nullptr;
+  kumiko::DialogLayer* confirm_dialog = nullptr;
 };
 
 bool build_ui(Ui* ui) {
@@ -646,11 +1034,50 @@ bool build_ui(Ui* ui) {
   ui->own_list->set_row_factory([] { return std::make_unique<OwnRow>(); });
   own_scroll->layout();
 
+  ui->strip = box->add_child(std::make_unique<kumiko::TabStrip>());
+  ui->strip->set_bounds({10, 320, 260, 34});
+  ui->strip->set_accessible_name("Document tabs");
+  ui->strip->set_items({"Doc One", "Doc Two"});
+
+  ui->password_field = box->add_child(std::make_unique<kumiko::TextField>());
+  ui->password_field->set_placeholder("Password placeholder");
+  ui->password_field->set_accessible_name("Password");
+  ui->password_field->set_text("Hidden-密碼-42");
+  ui->password_field->set_bounds({10, 360, 200, 28});
+  ui->name_field = box->add_child(std::make_unique<kumiko::TextField>());
+  ui->name_field->set_accessible_name("Account name");
+  ui->name_field->set_bounds({220, 360, 200, 28});
+  ui->notes_area = box->add_child(std::make_unique<kumiko::TextArea>());
+  ui->notes_area->set_placeholder("Notes placeholder");
+  ui->notes_area->set_bounds({10, 400, 260, 60});
+
   ui->widget->show();
+  ui->main_window.native = ui->widget->window()->native_handle();
+  ui->main_window.index = 0;
   return true;
 }
 
-int run_client(TestState* state, const Ui& ui) {
+bool create_second_window(Ui* ui) {
+  kumiko::WindowDesc desc;
+  desc.title = kSecondTitle;
+  desc.width = 360;
+  desc.height = 160;
+  ui->second = kumiko::Widget::create(desc);
+  if (!ui->second) return false;
+  auto* box = ui->second->set_contents(std::make_unique<kumiko::View>());
+  ui->second_field = box->add_child(std::make_unique<kumiko::TextField>());
+  ui->second_field->set_placeholder("Second field");
+  ui->second_field->set_bounds({10, 10, 200, 28});
+  ui->second_other = box->add_child(std::make_unique<kumiko::TextField>());
+  ui->second_other->set_placeholder("Second other");
+  ui->second_other->set_bounds({10, 50, 200, 28});
+  ui->second->show();
+  ui->second_window.native = ui->second->window()->native_handle();
+  ui->second_window.index = 1;
+  return true;
+}
+
+int run_client(TestState* state, Ui& ui) {
   const std::string address = get_bus_address();
   if (address.empty()) {
     std::printf("no accessibility bus, skipped\n");
@@ -674,10 +1101,12 @@ int run_client(TestState* state, const Ui& ui) {
     return kSkipped;
   }
   dbus_connection_add_filter(conn, &event_filter, state, nullptr);
-  const char* match =
-      "type='signal',interface='org.a11y.atspi.Event.Object'";
-  dbus_bus_add_match(conn, match, &error);
-  dbus_error_free(&error);
+  for (const char* match :
+       {"type='signal',interface='org.a11y.atspi.Event.Object'",
+        "type='signal',interface='org.a11y.atspi.Event.Window'"}) {
+    dbus_bus_add_match(conn, match, &error);
+    dbus_error_free(&error);
+  }
 
   // Find our application through the registry's desktop object.
   std::vector<NodeInfo> nodes;
@@ -726,13 +1155,40 @@ int run_client(TestState* state, const Ui& ui) {
     dbus_connection_unref(conn);
     return 1;
   }
-  (void)app_path;
+  const NodeInfo* main_frame = find_node(nodes, kRoleFrame, kTitle);
+  const NodeInfo* strip = find_node(nodes, kRolePageTabList, "Document tabs");
   const std::string field_path = field->path;
   const std::string tabs_path = tabs->path;
   const std::string group_path = group->path;
   const std::string item_path = item->path;
   const std::string simple_list_path = lists[0]->path;
   const std::string own_list_path = lists[1]->path;
+  const std::string main_path = main_frame ? main_frame->path : "";
+  const std::string strip_path = strip ? strip->path : "";
+  const NodeInfo* password_node = find_node(nodes, kRoleEntry, "Password");
+  const NodeInfo* name_node = find_node(nodes, kRoleEntry, "Account name");
+  const NodeInfo* notes_node =
+      find_node(nodes, kRoleEntry, "Notes placeholder");
+  const std::string password_path = password_node ? password_node->path : "";
+  const std::string name_path = name_node ? name_node->path : "";
+  const std::string notes_path = notes_node ? notes_node->path : "";
+  int failures = 0;
+  if (password_path.empty() || name_path.empty() || notes_path.empty()) {
+    std::printf("FAIL: named or password fields not found in application "
+                "tree\n");
+    ++failures;
+  }
+  if (main_path.empty()) {
+    std::printf("FAIL: main frame not found in application tree\n");
+    for (const NodeInfo& node : nodes)
+      std::printf("  node role=%u parent=%u name='%s' path=%s\n", node.role,
+                  node.parent_role, node.name.c_str(), node.path.c_str());
+    ++failures;
+  }
+  if (strip_path.empty()) {
+    std::printf("FAIL: document tab strip not found in application tree\n");
+    ++failures;
+  }
 
   // Without any registered listener no object events are emitted.
   drain(conn, 150);
@@ -754,11 +1210,44 @@ int run_client(TestState* state, const Ui& ui) {
     return 1;
   }
 
+  // Window focus updates the active state even with no listener, and sends
+  // no window events.
+  if (!main_path.empty()) {
+    state->log.clear();
+    g_focus.focus(ui.main_window);
+    drain(conn, 300);
+    if (!wait_for_state(conn, app_bus, main_path, kStateActive, true,
+                        kFocusWaitMs)) {
+      std::printf("FAIL: focused window did not report active state\n");
+      ++failures;
+    }
+    if (path_has_state(conn, app_bus, app_path, kStateActive)) {
+      std::printf("FAIL: application root reported active state\n");
+      ++failures;
+    }
+    if (!state->log.snapshot().empty()) {
+      std::printf("FAIL: window focus sent events with no listener\n");
+      ++failures;
+    }
+    g_focus.blur();
+    drain(conn, 300);
+    if (!wait_for_state(conn, app_bus, main_path, kStateActive, false,
+                        kFocusWaitMs)) {
+      std::printf("FAIL: blurred window kept active state\n");
+      ++failures;
+    }
+    if (!state->log.snapshot().empty()) {
+      std::printf("FAIL: window blur sent events with no listener\n");
+      ++failures;
+    }
+  }
+
   // Register the events a screen reader listens to.
   for (const char* event :
        {"object:property-change", "object:state-changed",
         "object:selection-changed", "object:children-changed",
-        "object:text-changed", "object:text-caret-moved"}) {
+        "object:text-changed", "object:text-caret-moved",
+        "window:activate", "window:deactivate"}) {
     register_event(conn, event);
     drain(conn, 60);
   }
@@ -771,7 +1260,6 @@ int run_client(TestState* state, const Ui& ui) {
   }
   drain(conn, 350);
   state->log.clear();
-  int failures = 0;
 
   // Text insert, delivered without stalling the UI thread on the bus.
   const auto insert_start = std::chrono::steady_clock::now();
@@ -1165,6 +1653,1447 @@ int run_client(TestState* state, const Ui& ui) {
     state->log.clear();
   }
 
+  // --- Window activation, focus speech and GrabFocus ---------------------
+
+  auto is_window_event = [](const CapturedEvent& e, const std::string& path,
+                            const char* member) {
+    return e.interface == kWindowEvent && e.path == path &&
+           e.member == member;
+  };
+  auto is_state_event = [](const CapturedEvent& e, const std::string& path,
+                           const char* detail, int32_t value) {
+    return e.interface == kObjectEvent && e.path == path &&
+           e.member == "StateChanged" && e.detail == detail &&
+           e.a == value;
+  };
+  auto count_events = [](const std::vector<CapturedEvent>& events,
+                         const auto& predicate) {
+    int count = 0;
+    for (const CapturedEvent& event : events)
+      if (predicate(event)) ++count;
+    return count;
+  };
+  auto first_event_index = [](const std::vector<CapturedEvent>& events,
+                              const auto& predicate) {
+    for (size_t i = 0; i < events.size(); ++i)
+      if (predicate(events[i])) return static_cast<int>(i);
+    return -1;
+  };
+  auto window_change_count = [&](const std::vector<CapturedEvent>& events,
+                                 const std::string& path, bool active) {
+    return count_events(events, [&](const CapturedEvent& e) {
+      return active ? is_window_event(e, path, "Activate")
+                    : is_window_event(e, path, "Deactivate");
+    });
+  };
+  auto state_active_count = [&](const std::vector<CapturedEvent>& events,
+                                const std::string& path, int32_t value) {
+    return count_events(events, [&](const CapturedEvent& e) {
+      return is_state_event(e, path, "active", value);
+    });
+  };
+  // Each active change sends StateChanged active followed by the matching
+  // Window event. Extra activate/deactivate pairs are allowed (a window
+  // manager can move focus in between), but they must alternate and end in
+  // the expected state.
+  auto valid_window_focus_sequence =
+      [&](const std::vector<CapturedEvent>& events, const std::string& path,
+          bool starts_active, bool ends_active) {
+        bool active = starts_active;
+        bool have_pending_state = false;
+        bool pending_active = false;
+        int transitions = 0;
+        for (const CapturedEvent& e : events) {
+          if (e.path != path) continue;
+          const bool state_active =
+              e.interface == kObjectEvent && e.member == "StateChanged" &&
+              e.detail == "active";
+          const bool window_change =
+              e.interface == kWindowEvent &&
+              (e.member == "Activate" || e.member == "Deactivate");
+          if (!state_active && !window_change) continue;
+          if (state_active) {
+            if (have_pending_state) return false;
+            const bool next = e.a != 0;
+            if (next == active) return false;
+            have_pending_state = true;
+            pending_active = next;
+          } else {
+            const bool next = e.member == "Activate";
+            if (!have_pending_state || next != pending_active) return false;
+            active = next;
+            have_pending_state = false;
+            ++transitions;
+          }
+        }
+        return !have_pending_state && transitions > 0 &&
+               active == ends_active;
+      };
+  auto first_transition_index = [&](const std::vector<CapturedEvent>& events,
+                                    const std::string& path, bool active) {
+    int state_idx = -1;
+    int window_idx = -1;
+    for (size_t i = 0; i < events.size(); ++i) {
+      if (is_state_event(events[i], path, "active", active ? 1 : 0)) {
+        if (state_idx < 0) state_idx = static_cast<int>(i);
+      }
+      if (active ? is_window_event(events[i], path, "Activate")
+                 : is_window_event(events[i], path, "Deactivate")) {
+        if (state_idx >= 0) {
+          window_idx = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    if (state_idx < 0 || window_idx < 0) return -1;
+    return std::max(state_idx, window_idx);
+  };
+  auto last_transition_index = [&](const std::vector<CapturedEvent>& events,
+                                   const std::string& path, bool active) {
+    int state_idx = -1;
+    int window_idx = -1;
+    for (size_t i = 0; i < events.size(); ++i) {
+      if (is_state_event(events[i], path, "active", active ? 1 : 0))
+        state_idx = static_cast<int>(i);
+      if (active ? is_window_event(events[i], path, "Activate")
+                 : is_window_event(events[i], path, "Deactivate"))
+        window_idx = static_cast<int>(i);
+    }
+    if (state_idx < 0 || window_idx < 0) return -1;
+    return std::max(state_idx, window_idx);
+  };
+  // A focused control may only report focus while its frame is active, no
+  // earlier than its first activation, and the last activation is followed
+  // by exactly one focused event for that control.
+  auto valid_active_focus_speech =
+      [&](const std::vector<CapturedEvent>& events,
+          const std::string& window_path, const std::string& control_path) {
+        if (!valid_window_focus_sequence(events, window_path, false, true))
+          return false;
+        const int first_activation =
+            first_transition_index(events, window_path, true);
+        const int last_activation =
+            last_transition_index(events, window_path, true);
+        if (first_activation < 0 || last_activation < 0) return false;
+        bool active = false;
+        int first_focus = -1;
+        int last_focus_count = 0;
+        for (size_t i = 0; i < events.size(); ++i) {
+          const CapturedEvent& e = events[i];
+          if (is_window_event(e, window_path, "Activate"))
+            active = true;
+          else if (is_window_event(e, window_path, "Deactivate"))
+            active = false;
+          if (is_state_event(e, control_path, "focused", 1)) {
+            if (!active) return false;
+            if (first_focus < 0) first_focus = static_cast<int>(i);
+            if (static_cast<int>(i) > last_activation) ++last_focus_count;
+          }
+        }
+        return first_focus > first_activation && last_focus_count == 1;
+      };
+
+  if (!main_path.empty()) {
+    // One window: active state, activation signal, and focused control
+    // speech after the frame became active, never before it.
+    if (!on_ui([&] { ui.widget->root().set_focus(ui.field); })) ++failures;
+    drain(conn, 200);
+    state->log.clear();
+    g_focus.focus(ui.main_window);
+    const auto has_one_window_activation =
+        [&](const std::vector<CapturedEvent>& events) {
+          return valid_active_focus_speech(events, main_path, field_path);
+        };
+    if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                      has_one_window_activation)) {
+      std::printf("FAIL: focusing one window did not send activate, active "
+                  "and focused events\n");
+      ++failures;
+    }
+    drain(conn, 120);
+    {
+      const auto events = state->log.snapshot();
+      const int activate_count = window_change_count(events, main_path, true);
+      const int deactivate_count =
+          window_change_count(events, main_path, false);
+      const int active_count = state_active_count(events, main_path, 1);
+      const int focused_count = count_events(events, [&](const auto& e) {
+        return is_state_event(e, field_path, "focused", 1);
+      });
+      if (!valid_active_focus_speech(events, main_path, field_path) ||
+          active_count != activate_count) {
+        std::printf("FAIL: one-window activation sent wrong event sequence\n");
+        ++failures;
+      }
+      if (deactivate_count == 0) {
+        if (activate_count != 1 || active_count != 1 ||
+            focused_count != 1) {
+          std::printf("FAIL: one-window activation sent wrong event "
+                      "counts\n");
+          ++failures;
+        }
+        const int activate_idx = first_event_index(events, [&](const auto& e) {
+          return is_window_event(e, main_path, "Activate");
+        });
+        const int active_idx = first_event_index(events, [&](const auto& e) {
+          return is_state_event(e, main_path, "active", 1);
+        });
+        const int focused_idx = first_event_index(events, [&](const auto& e) {
+          return is_state_event(e, field_path, "focused", 1);
+        });
+        if (focused_idx < 0 || activate_idx < 0 || active_idx < 0 ||
+            focused_idx <= std::max(activate_idx, active_idx)) {
+          std::printf("FAIL: focused control event preceded active frame "
+                      "events\n");
+          ++failures;
+        }
+      }
+    }
+    if (!wait_for_state(conn, app_bus, main_path, kStateActive, true,
+                        kFocusWaitMs)) {
+      std::printf("FAIL: active frame state not set on focus gain\n");
+      ++failures;
+    }
+    if (path_has_state(conn, app_bus, app_path, kStateActive)) {
+      std::printf("FAIL: application root active while frame focused\n");
+      ++failures;
+    }
+
+#if defined(KUMIKOKIT_TEST_WAYLAND)
+    // Extra leave+enter for the already focused surface must not announce a
+    // deactivate/activate pair or drop the active state.
+    state->log.clear();
+    g_focus.refocus_same(ui.main_window);
+    drain(conn, 300);
+    {
+      const auto events = state->log.snapshot();
+      if (count_events(events, [&](const auto& e) {
+            return is_window_event(e, main_path, "Activate") ||
+                   is_window_event(e, main_path, "Deactivate") ||
+                   is_state_event(e, main_path, "active", 1) ||
+                   is_state_event(e, main_path, "active", 0);
+          }) != 0) {
+        std::printf("FAIL: refocusing the same window sent extra activation "
+                    "events\n");
+        ++failures;
+      }
+    }
+    if (!path_has_state(conn, app_bus, main_path, kStateActive)) {
+      std::printf("FAIL: refocusing the same window lost active state\n");
+      ++failures;
+    }
+#elif defined(KUMIKOKIT_TEST_X11)
+    // A keyboard grab (popup menu) sends focus events with Grab/Ungrab mode
+    // and must not deactivate the window.
+    const auto has_no_active_change =
+        [&](const std::vector<CapturedEvent>& events) {
+          return count_events(events, [&](const auto& e) {
+                   return is_window_event(e, main_path, "Activate") ||
+                          is_window_event(e, main_path, "Deactivate") ||
+                          is_state_event(e, main_path, "active", 1) ||
+                          is_state_event(e, main_path, "active", 0);
+                 }) == 0;
+        };
+    state->log.clear();
+    if (!g_focus.grab_keyboard(ui.main_window)) {
+      std::printf("FAIL: could not grab keyboard for focus test\n");
+      ++failures;
+    } else {
+      drain(conn, 250);
+      if (!has_no_active_change(state->log.snapshot())) {
+        std::printf("FAIL: keyboard grab changed window active state\n");
+        ++failures;
+      }
+      if (!path_has_state(conn, app_bus, main_path, kStateActive)) {
+        std::printf("FAIL: keyboard grab cleared active state\n");
+        ++failures;
+      }
+      g_focus.ungrab_keyboard();
+      drain(conn, 200);
+      if (!has_no_active_change(state->log.snapshot())) {
+        std::printf("FAIL: keyboard ungrab changed window active state\n");
+        ++failures;
+      }
+      if (!path_has_state(conn, app_bus, main_path, kStateActive)) {
+        std::printf("FAIL: keyboard ungrab cleared active state\n");
+        ++failures;
+      }
+
+      // Moving focus away from the grabbed Kit window is a real
+      // WhileGrabbed focus change. It must deactivate once, and the
+      // following ungrab must add nothing.
+      state->log.clear();
+      if (!g_focus.grab_keyboard(ui.main_window)) {
+        std::printf("FAIL: could not grab keyboard for focus loss test\n");
+        ++failures;
+      } else {
+        g_focus.blur();
+        if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                          [&](const std::vector<CapturedEvent>& events) {
+                            return count_events(events, [&](const auto& e) {
+                                     return is_window_event(e, main_path,
+                                                            "Deactivate");
+                                   }) == 1 &&
+                                   count_events(events, [&](const auto& e) {
+                                     return is_state_event(e, main_path,
+                                                           "active", 0);
+                                   }) == 1;
+                          })) {
+          std::printf("FAIL: focus loss during keyboard grab did not send "
+                      "deactivate and active false events\n");
+          ++failures;
+        }
+        if (!wait_for_state(conn, app_bus, main_path, kStateActive, false,
+                            kFocusWaitMs)) {
+          std::printf("FAIL: window stayed active after focus loss during "
+                      "keyboard grab\n");
+          ++failures;
+        }
+        g_focus.ungrab_keyboard();
+        drain(conn, 150);
+        const auto events = state->log.snapshot();
+        if (count_events(events, [&](const auto& e) {
+              return is_window_event(e, main_path, "Deactivate");
+            }) != 1 ||
+            count_events(events, [&](const auto& e) {
+              return is_state_event(e, main_path, "active", 0);
+            }) != 1 ||
+            count_events(events, [&](const auto& e) {
+              return is_window_event(e, main_path, "Activate") ||
+                     is_state_event(e, main_path, "active", 1);
+            }) != 0) {
+          std::printf("FAIL: focus loss during keyboard grab sent wrong "
+                      "window events\n");
+          ++failures;
+        }
+        if (path_has_state(conn, app_bus, main_path, kStateActive)) {
+          std::printf("FAIL: window active after focus lost during grab\n");
+          ++failures;
+        }
+      }
+
+      // Moving focus back to the inactive Kit window during a grab is a
+      // real WhileGrabbed focus change. It must activate once and announce
+      // the remembered focused control once, then ungrab adds nothing.
+      state->log.clear();
+      if (!g_focus.grab_keyboard(ui.main_window)) {
+        std::printf("FAIL: could not grab keyboard for focus gain test\n");
+        ++failures;
+      } else {
+        g_focus.focus(ui.main_window);
+        const auto has_grab_activation =
+            [&](const std::vector<CapturedEvent>& events) {
+              return count_events(events, [&](const auto& e) {
+                       return is_window_event(e, main_path, "Activate");
+                     }) == 1 &&
+                     count_events(events, [&](const auto& e) {
+                       return is_state_event(e, main_path, "active", 1);
+                     }) == 1 &&
+                     count_events(events, [&](const auto& e) {
+                       return is_state_event(e, field_path, "focused", 1);
+                     }) == 1;
+            };
+        if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                          has_grab_activation)) {
+          std::printf("FAIL: focus gain during keyboard grab did not send "
+                      "activate, active and focused events\n");
+          ++failures;
+        }
+        if (!wait_for_state(conn, app_bus, main_path, kStateActive, true,
+                            kFocusWaitMs)) {
+          std::printf("FAIL: window not active after focus gain during "
+                      "keyboard grab\n");
+          ++failures;
+        }
+        g_focus.ungrab_keyboard();
+        drain(conn, 150);
+        const auto events = state->log.snapshot();
+        if (!has_grab_activation(events)) {
+          std::printf("FAIL: ungrab changed activation event counts after "
+                      "focus gain during keyboard grab\n");
+          ++failures;
+        }
+        if (count_events(events, [&](const auto& e) {
+              return is_window_event(e, main_path, "Deactivate") ||
+                     is_state_event(e, main_path, "active", 0);
+            }) != 0) {
+          std::printf("FAIL: focus gain during keyboard grab sent "
+                      "deactivation events\n");
+          ++failures;
+        }
+        const int activate_idx =
+            first_event_index(events, [&](const auto& e) {
+              return is_window_event(e, main_path, "Activate");
+            });
+        const int active_idx =
+            first_event_index(events, [&](const auto& e) {
+              return is_state_event(e, main_path, "active", 1);
+            });
+        const int focused_idx =
+            first_event_index(events, [&](const auto& e) {
+              return is_state_event(e, field_path, "focused", 1);
+            });
+        if (focused_idx < 0 || activate_idx < 0 || active_idx < 0 ||
+            focused_idx <= std::max(activate_idx, active_idx)) {
+          std::printf("FAIL: focused control preceded active frame after "
+                      "focus gain during keyboard grab\n");
+          ++failures;
+        }
+        if (!path_has_state(conn, app_bus, main_path, kStateActive)) {
+          std::printf("FAIL: window lost active state at ungrab after "
+                      "focus gain during grab\n");
+          ++failures;
+        }
+      }
+    }
+#endif
+
+    // Focus loss: deactivate signal and active false. Extra alternating
+    // pairs are allowed if a window manager moves focus in between; without
+    // such movement it must be exactly one pair.
+    state->log.clear();
+    g_focus.blur();
+    if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                      [&](const std::vector<CapturedEvent>& events) {
+                        return valid_window_focus_sequence(
+                            events, main_path, true, false);
+                      })) {
+      std::printf("FAIL: losing window focus did not send deactivate and "
+                  "active false events\n");
+      ++failures;
+    }
+    drain(conn, 120);
+    {
+      const auto events = state->log.snapshot();
+      const int activate_count = window_change_count(events, main_path, true);
+      const int deactivate_count =
+          window_change_count(events, main_path, false);
+      if (!valid_window_focus_sequence(events, main_path, true, false)) {
+        std::printf("FAIL: focus loss sent wrong window events\n");
+        ++failures;
+      } else if (activate_count == 0 &&
+                 (deactivate_count != 1 ||
+                  state_active_count(events, main_path, 0) != 1)) {
+        std::printf("FAIL: focus loss sent wrong window event counts\n");
+        ++failures;
+      }
+    }
+    if (!wait_for_state(conn, app_bus, main_path, kStateActive, false,
+                        kFocusWaitMs)) {
+      std::printf("FAIL: window kept active state after focus loss\n");
+      ++failures;
+    }
+    if (path_has_state(conn, app_bus, app_path, kStateActive)) {
+      std::printf("FAIL: application root active after focus loss\n");
+      ++failures;
+    }
+
+    // Two windows: old window deactivates before the new one activates,
+    // the new frame is active before its focused control event, and
+    // switching back repeats the sequence.
+    bool second_created = false;
+    if (!on_ui([&] { second_created = create_second_window(&ui); })) {
+      ++failures;
+    }
+    if (!second_created) {
+      std::printf("FAIL: could not create second window\n");
+      ++failures;
+    } else {
+      std::string second_path;
+      auto find_frame = [&](const std::string& title) -> std::string {
+        for (const Ref& frame : get_children(conn, app_bus, app_path))
+          if (get_name(conn, frame.bus, frame.path) == title)
+            return frame.path;
+        return {};
+      };
+      wait_until(
+          [&] {
+            second_path = find_frame(kSecondTitle);
+            return !second_path.empty();
+          },
+          5000);
+      std::string second_field_path;
+      std::string second_other_path;
+      wait_until(
+          [&] {
+            if (second_path.empty()) return false;
+            std::vector<NodeInfo> second_nodes;
+            walk_tree(conn, app_bus, second_path, 0, 0, second_nodes);
+            const NodeInfo* f1 =
+                find_node(second_nodes, kRoleEntry, "Second field");
+            const NodeInfo* f2 =
+                find_node(second_nodes, kRoleEntry, "Second other");
+            if (!f1 || !f2) return false;
+            second_field_path = f1->path;
+            second_other_path = f2->path;
+            return true;
+          },
+          5000);
+      if (second_path.empty() || second_field_path.empty() ||
+          second_other_path.empty()) {
+        std::printf("FAIL: second window did not appear on accessibility "
+                    "bus\n");
+        ++failures;
+      }
+
+      if (!second_path.empty() && !second_field_path.empty()) {
+        // A window manager may focus a newly mapped window. Make the first
+        // window active and wait until the second is inactive before
+        // testing control focus in an inactive window.
+        g_focus.focus(ui.main_window);
+        if (!wait_for_state(conn, app_bus, second_path, kStateActive, false,
+                            kFocusWaitMs) ||
+            !wait_for_state(conn, app_bus, main_path, kStateActive, true,
+                            kFocusWaitMs)) {
+          std::printf("FAIL: could not make second window inactive before "
+                      "inactive focus test\n");
+          ++failures;
+        }
+        drain(conn, 150);
+        state->log.clear();
+        if (!on_ui([&] {
+              ui.second->root().set_focus(ui.second_field);
+            })) {
+          ++failures;
+        }
+        if (!wait_for_state(conn, app_bus, second_field_path, kStateFocused,
+                            true, kFocusWaitMs)) {
+          std::printf("FAIL: inactive window did not update focused control "
+                      "state\n");
+          ++failures;
+        }
+        drain(conn, 150);
+        {
+          const auto events = state->log.snapshot();
+          if (count_events(events, [&](const auto& e) {
+                return is_state_event(e, second_field_path, "focused", 1);
+              }) != 0) {
+            std::printf("FAIL: focused control event sent for inactive "
+                        "window\n");
+            ++failures;
+          }
+        }
+        state->log.clear();
+
+        // Deactivate the first window, then reactivating it speaks its
+        // remembered focused control again after the frame is active.
+        state->log.clear();
+        g_focus.blur();
+        if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                          [&](const std::vector<CapturedEvent>& events) {
+                            return valid_window_focus_sequence(
+                                events, main_path, true, false);
+                          }) ||
+            !wait_for_state(conn, app_bus, main_path, kStateActive, false,
+                            kFocusWaitMs)) {
+          std::printf("FAIL: first window did not deactivate before "
+                      "reactivation test\n");
+          ++failures;
+        }
+        drain(conn, 120);
+        {
+          const auto events = state->log.snapshot();
+          if (!valid_window_focus_sequence(events, main_path, true, false)) {
+            std::printf("FAIL: first window deactivation sent wrong "
+                        "events\n");
+            ++failures;
+          }
+        }
+        state->log.clear();
+        g_focus.focus(ui.main_window);
+        if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                          [&](const std::vector<CapturedEvent>& events) {
+                            return valid_active_focus_speech(
+                                events, main_path, field_path);
+                          })) {
+          std::printf("FAIL: reactivating window did not announce focused "
+                      "control\n");
+          ++failures;
+        }
+        drain(conn, 150);
+        {
+          const auto events = state->log.snapshot();
+          const int deactivate_count =
+              window_change_count(events, main_path, false);
+          const int activate_count =
+              window_change_count(events, main_path, true);
+          const int focused_count = count_events(events, [&](const auto& e) {
+            return is_state_event(e, field_path, "focused", 1);
+          });
+          if (!valid_active_focus_speech(events, main_path, field_path) ||
+              (deactivate_count == 0 &&
+               (activate_count != 1 || focused_count != 1))) {
+            std::printf("FAIL: reactivating window sent wrong activation "
+                        "events\n");
+            ++failures;
+          }
+        }
+        state->log.clear();
+
+        // Switch main -> second. Extra alternating pairs are allowed if a
+        // window manager moves focus in between; without such movement each
+        // window must transition exactly once.
+        g_focus.focus(ui.second_window);
+        const auto has_switch_to_second =
+            [&](const std::vector<CapturedEvent>& events) {
+              if (!valid_window_focus_sequence(events, main_path, true,
+                                               false) ||
+                  !valid_active_focus_speech(events, second_path,
+                                             second_field_path))
+                return false;
+              const int old_last =
+                  last_transition_index(events, main_path, false);
+              const int new_last =
+                  last_transition_index(events, second_path, true);
+              return old_last >= 0 && new_last >= 0 && old_last < new_last;
+            };
+        if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                          has_switch_to_second)) {
+          std::printf("FAIL: switching to second window did not send "
+                      "deactivate/activate/focused events\n");
+          ++failures;
+        }
+        drain(conn, 150);
+        {
+          const auto events = state->log.snapshot();
+          const bool main_sequence = valid_window_focus_sequence(
+              events, main_path, true, false);
+          const bool second_speech = valid_active_focus_speech(
+              events, second_path, second_field_path);
+          const int old_last =
+              last_transition_index(events, main_path, false);
+          const int new_last =
+              last_transition_index(events, second_path, true);
+          if (!main_sequence || !second_speech || old_last < 0 ||
+              new_last < 0) {
+            std::printf("FAIL: two-window switch missed expected events\n");
+            ++failures;
+          } else if (old_last >= new_last) {
+            std::printf("FAIL: new window signals preceded old window "
+                        "signals\n");
+            ++failures;
+          }
+          const int second_activations =
+              window_change_count(events, second_path, true);
+          const int second_deactivations =
+              window_change_count(events, second_path, false);
+          const int second_focus_count = count_events(events, [&](const auto& e) {
+            return is_state_event(e, second_field_path, "focused", 1);
+          });
+          if (second_deactivations == 0 &&
+              (second_activations != 1 || second_focus_count != 1)) {
+            std::printf("FAIL: focused control announced more than once on "
+                        "window switch\n");
+            ++failures;
+          }
+        }
+        if (!wait_for_state(conn, app_bus, second_path, kStateActive, true,
+                            kFocusWaitMs) ||
+            path_has_state(conn, app_bus, main_path, kStateActive) ||
+            path_has_state(conn, app_bus, app_path, kStateActive)) {
+          std::printf("FAIL: active state did not move to second window\n");
+          ++failures;
+        }
+
+        // A real control focus change while active emits one focused event
+        // and no extra synthetic announcement.
+        state->log.clear();
+        if (!on_ui([&] {
+              ui.second->root().set_focus(ui.second_other);
+            })) {
+          ++failures;
+        }
+        const auto has_second_other_focus =
+            [&](const std::vector<CapturedEvent>& events) {
+              return count_events(events, [&](const auto& e) {
+                       return is_state_event(e, second_other_path, "focused",
+                                             1);
+                     }) == 1;
+            };
+        if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                          has_second_other_focus)) {
+          std::printf("FAIL: focusing another control sent no focused "
+                      "event\n");
+          ++failures;
+        }
+        drain(conn, 150);
+        {
+          const auto events = state->log.snapshot();
+          if (count_events(events, [&](const auto& e) {
+                return is_state_event(e, second_other_path, "focused", 1);
+              }) != 1 ||
+              count_events(events, [&](const auto& e) {
+                return is_state_event(e, second_field_path, "focused", 1);
+              }) != 0) {
+            std::printf("FAIL: control focus change announced twice\n");
+            ++failures;
+          }
+        }
+
+        // Switch second -> main: old signals precede new, and main's
+        // remembered control is announced after activation.
+        state->log.clear();
+        g_focus.focus(ui.main_window);
+        const auto has_switch_to_main =
+            [&](const std::vector<CapturedEvent>& events) {
+              if (!valid_window_focus_sequence(events, second_path, true,
+                                               false) ||
+                  !valid_active_focus_speech(events, main_path, field_path))
+                return false;
+              const int old_last =
+                  last_transition_index(events, second_path, false);
+              const int new_last =
+                  last_transition_index(events, main_path, true);
+              return old_last >= 0 && new_last >= 0 && old_last < new_last;
+            };
+        if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                          has_switch_to_main)) {
+          std::printf("FAIL: switching back to first window missed expected "
+                      "events\n");
+          ++failures;
+        }
+        drain(conn, 150);
+        {
+          const auto events = state->log.snapshot();
+          const bool old_sequence = valid_window_focus_sequence(
+              events, second_path, true, false);
+          const bool new_speech =
+              valid_active_focus_speech(events, main_path, field_path);
+          const int old_last =
+              last_transition_index(events, second_path, false);
+          const int new_last =
+              last_transition_index(events, main_path, true);
+          if (!old_sequence || !new_speech || old_last < 0 ||
+              new_last < 0) {
+            std::printf("FAIL: switching back had wrong signal order\n");
+            ++failures;
+          } else if (old_last >= new_last) {
+            std::printf("FAIL: switching back had wrong signal order\n");
+            ++failures;
+          }
+          const int main_activations =
+              window_change_count(events, main_path, true);
+          const int main_deactivations =
+              window_change_count(events, main_path, false);
+          const int main_focus_count = count_events(events, [&](const auto& e) {
+            return is_state_event(e, field_path, "focused", 1);
+          });
+          if (main_deactivations == 0 &&
+              (main_activations != 1 || main_focus_count != 1)) {
+            std::printf("FAIL: switching back sent wrong activation "
+                        "counts\n");
+            ++failures;
+          }
+        }
+        if (!wait_for_state(conn, app_bus, main_path, kStateActive, true,
+                            kFocusWaitMs) ||
+            path_has_state(conn, app_bus, second_path, kStateActive)) {
+          std::printf("FAIL: active state did not return to first window\n");
+          ++failures;
+        }
+
+        // A late-starting screen reader sees the active frame without
+        // receiving any events.
+        DBusError late_error;
+        dbus_error_init(&late_error);
+        DBusConnection* late =
+            dbus_connection_open_private(address.c_str(), &late_error);
+        if (!late || !dbus_bus_register(late, &late_error)) {
+          dbus_error_free(&late_error);
+          if (late) {
+            dbus_connection_close(late);
+            dbus_connection_unref(late);
+          }
+          std::printf("FAIL: could not open late accessibility client\n");
+          ++failures;
+        } else {
+          std::string late_app_bus;
+          std::string late_app_path;
+          std::string late_main_path;
+          std::string late_second_path;
+          for (int attempt = 0; attempt < 50; ++attempt) {
+            late_main_path.clear();
+            late_second_path.clear();
+            for (const Ref& app : get_children(
+                     late, "org.a11y.atspi.Registry",
+                     "/org/a11y/atspi/accessible/root")) {
+              std::vector<NodeInfo> late_nodes;
+              walk_tree(late, app.bus, app.path, 0, 0, late_nodes);
+              const NodeInfo* m = find_node(late_nodes, kRoleFrame, kTitle);
+              const NodeInfo* s =
+                  find_node(late_nodes, kRoleFrame, kSecondTitle);
+              if (m && s) {
+                late_app_bus = app.bus;
+                late_app_path = app.path;
+                late_main_path = m->path;
+                late_second_path = s->path;
+                break;
+              }
+            }
+            if (!late_main_path.empty() && !late_second_path.empty()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          }
+          if (late_main_path.empty() || late_second_path.empty()) {
+            std::printf("FAIL: late client did not find both frames\n");
+            ++failures;
+          } else {
+            bool ok = false;
+            const bool main_active =
+                path_has_state(late, late_app_bus, late_main_path,
+                               kStateActive, &ok);
+            if (!ok || !main_active) {
+              std::printf("FAIL: late client did not see active frame\n");
+              ++failures;
+            }
+            const bool second_active = path_has_state(
+                late, late_app_bus, late_second_path, kStateActive);
+            if (second_active) {
+              std::printf("FAIL: late client saw inactive frame active\n");
+              ++failures;
+            }
+            const bool root_active = path_has_state(
+                late, late_app_bus, late_app_path, kStateActive);
+            if (root_active) {
+              std::printf("FAIL: late client saw application root active\n");
+              ++failures;
+            }
+          }
+          dbus_connection_close(late);
+          dbus_connection_unref(late);
+        }
+
+        // GrabFocus on a document tab must report false because the virtual
+        // tab has no Focus action; focus stays in the text field. A
+        // focusable field returns true and takes focus.
+        if (!strip_path.empty()) {
+          std::vector<NodeInfo> strip_nodes;
+          walk_tree(conn, app_bus, strip_path, 0, 0, strip_nodes);
+          const NodeInfo* doc_tab =
+              find_node(strip_nodes, kRolePageTab, "Doc One");
+          if (!doc_tab) {
+            std::printf("FAIL: document tab node not found\n");
+            ++failures;
+          } else {
+            const std::string tab_path = doc_tab->path;
+            if (!on_ui([&] { ui.widget->root().set_focus(ui.field); }))
+              ++failures;
+            if (!wait_for_state(conn, app_bus, field_path, kStateFocused,
+                                true, kFocusWaitMs)) {
+              std::printf("FAIL: field did not regain focus before "
+                          "GrabFocus test\n");
+              ++failures;
+            }
+            DBusMessage* grab_tab = call_method(
+                conn, app_bus.c_str(), tab_path.c_str(),
+                "org.a11y.atspi.Component", "GrabFocus", false, nullptr);
+            const bool tab_grab = read_reply_bool(grab_tab);
+            if (tab_grab) {
+              std::printf("FAIL: GrabFocus on document tab returned true\n");
+              ++failures;
+            }
+            if (!path_has_state(conn, app_bus, field_path, kStateFocused) ||
+                path_has_state(conn, app_bus, tab_path, kStateFocused)) {
+              std::printf("FAIL: rejected tab GrabFocus moved focus\n");
+              ++failures;
+            }
+            if (!on_ui([&] { ui.widget->root().set_focus(ui.strip); }))
+              ++failures;
+            if (!wait_for_state(conn, app_bus, tab_path, kStateFocused, true,
+                                kFocusWaitMs)) {
+              std::printf("FAIL: document tab did not take focus\n");
+              ++failures;
+            }
+            DBusMessage* grab_field = call_method(
+                conn, app_bus.c_str(), field_path.c_str(),
+                "org.a11y.atspi.Component", "GrabFocus", false, nullptr);
+            const bool field_grab = read_reply_bool(grab_field);
+            if (!field_grab) {
+              std::printf("FAIL: GrabFocus on text field returned false\n");
+              ++failures;
+            } else if (!wait_for_state(conn, app_bus, field_path,
+                                       kStateFocused, true, kFocusWaitMs) ||
+                       path_has_state(conn, app_bus, tab_path,
+                                      kStateFocused)) {
+              std::printf("FAIL: field GrabFocus did not move focus\n");
+              ++failures;
+            }
+          }
+        }
+
+        // Closing the focused second window clears active state; focusing
+        // the first window again makes it active without stale state.
+        if (!g_focus.focus(ui.second_window) ||
+            !wait_for_state(conn, app_bus, second_path, kStateActive, true,
+                            kFocusWaitMs)) {
+          std::printf("FAIL: second window did not become active before "
+                      "close test\n");
+          ++failures;
+        }
+        drain(conn, 150);
+        state->log.clear();
+        if (!on_ui([&] {
+              ui.second.reset();
+              ui.second_field = nullptr;
+              ui.second_other = nullptr;
+            })) {
+          ++failures;
+        }
+        wait_until(
+            [&] { return find_frame(kSecondTitle).empty(); }, 5000);
+        if (path_has_state(conn, app_bus, app_path, kStateActive)) {
+          std::printf("FAIL: closing focused window left root active\n");
+          ++failures;
+        }
+        // A window manager may return focus to the first window on close,
+        // and may move it again while handling the destroy. Keep asking
+        // until the server reports the main window focused and stable.
+        if (!g_focus.focus(ui.main_window)) {
+          std::printf("FAIL: first window focus did not settle after "
+                      "closing focused window\n");
+          ++failures;
+        }
+        if (!wait_for_log(conn, state->log, kFocusWaitMs,
+                          [&](const std::vector<CapturedEvent>& events) {
+                            return valid_active_focus_speech(
+                                events, main_path, field_path);
+                          }) ||
+            !wait_for_state(conn, app_bus, main_path, kStateActive, true,
+                            kFocusWaitMs)) {
+          std::printf("FAIL: focus did not return to first window after "
+                      "closing focused window\n");
+          ++failures;
+        }
+        drain(conn, 150);
+        {
+          const auto events = state->log.snapshot();
+          const int activate_count = window_change_count(events, main_path, true);
+          const int deactivate_count =
+              window_change_count(events, main_path, false);
+          const int active_count = state_active_count(events, main_path, 1);
+          const int focused_count = count_events(events, [&](const auto& e) {
+            return is_state_event(e, field_path, "focused", 1);
+          });
+          if (!valid_active_focus_speech(events, main_path, field_path) ||
+              active_count != activate_count) {
+            std::printf("FAIL: focus return after closing focused window "
+                        "sent wrong events\n");
+            ++failures;
+          } else if (deactivate_count == 0 &&
+                     (activate_count != 1 || active_count != 1 ||
+                      focused_count != 1)) {
+            std::printf("FAIL: focus return after closing focused window "
+                        "sent wrong event counts\n");
+            ++failures;
+          }
+        }
+        if (path_has_state(conn, app_bus, app_path, kStateActive)) {
+          std::printf("FAIL: root active after focus returned\n");
+          ++failures;
+        }
+      }
+    }
+  }
+
+  auto wait_for_dialog = [&](const std::string& wanted_name,
+                             std::string* path_out) -> bool {
+    for (int attempt = 0; attempt < 60; ++attempt) {
+      std::vector<NodeInfo> tree;
+      walk_tree(conn, app_bus, main_path, 0, 0, tree);
+      for (const NodeInfo& node : tree) {
+        if (node.role != kRoleDialog) continue;
+        if (!wanted_name.empty() && node.name != wanted_name) continue;
+        *path_out = node.path;
+        return true;
+      }
+      drain(conn, 50);
+    }
+    return false;
+  };
+  auto wait_for_dialog_gone = [&]() -> bool {
+    for (int attempt = 0; attempt < 60; ++attempt) {
+      std::vector<NodeInfo> tree;
+      walk_tree(conn, app_bus, main_path, 0, 0, tree);
+      bool any = false;
+      for (const NodeInfo& node : tree)
+        if (node.role == kRoleDialog) any = true;
+      if (!any) return true;
+      drain(conn, 50);
+    }
+    return false;
+  };
+
+  // --- Dialog role, name, description and modal state --------------------
+  if (!main_path.empty()) {
+    std::string confirm_path;
+    state->log.clear();
+    if (!on_ui([&] {
+          ui.confirm_dialog = kumiko::show_confirm(
+              ui.widget->root(), "Confirm delete",
+              "Delete key session:abc123?",
+              {.ok_label = "Delete", .cancel_label = "Cancel"});
+        })) {
+      ++failures;
+    }
+    if (!wait_for_dialog("Confirm delete", &confirm_path)) {
+      std::printf("FAIL: confirm dialog did not appear on accessibility "
+                  "bus\n");
+      ++failures;
+    } else {
+      if (get_role(conn, app_bus, confirm_path) != kRoleDialog ||
+          get_role_name(conn, app_bus, confirm_path) != "dialog") {
+        std::printf("FAIL: confirm dialog role was not dialog\n");
+        ++failures;
+      }
+      if (get_name(conn, app_bus, confirm_path) != "Confirm delete") {
+        std::printf("FAIL: confirm dialog name missing\n");
+        ++failures;
+      }
+      if (get_description(conn, app_bus, confirm_path) !=
+          "Delete key session:abc123?") {
+        std::printf("FAIL: confirm dialog description missing\n");
+        ++failures;
+      }
+      if (!path_has_state(conn, app_bus, confirm_path, kStateModal)) {
+        std::printf("FAIL: confirm dialog not modal\n");
+        ++failures;
+      }
+      std::string delete_button;
+      for (const Ref& child : get_children(conn, app_bus, confirm_path)) {
+        if (get_role(conn, child.bus, child.path) == kRoleButton &&
+            get_name(conn, child.bus, child.path) == "Delete") {
+          delete_button = child.path;
+        }
+      }
+      if (delete_button.empty() ||
+          !wait_for_state(conn, app_bus, delete_button, kStateFocused, true,
+                          kFocusWaitMs) ||
+          !wait_for(conn, state->log, 10000,
+                    [&](const CapturedEvent& e) {
+                      return e.path == delete_button &&
+                             e.member == "StateChanged" &&
+                             e.detail == "focused" && e.a == 1;
+                    })) {
+        std::printf("FAIL: confirm dialog button did not receive focus\n");
+        ++failures;
+      }
+    }
+    if (!on_ui([&] {
+          if (ui.confirm_dialog) ui.confirm_dialog->close();
+          ui.confirm_dialog = nullptr;
+        })) {
+      ++failures;
+    }
+    wait_for_dialog_gone();
+    drain(conn, 100);
+    state->log.clear();
+
+    std::string custom_path;
+    kumiko::DialogLayer* custom_dialog = nullptr;
+    if (!on_ui([&] {
+          kumiko::DialogLayer::Options opts;
+          opts.panel_size = {220, 100};
+          opts.name = "Custom dialog";
+          opts.description = "Custom description";
+          custom_dialog = kumiko::DialogLayer::show(
+              ui.widget->root(), std::make_unique<kumiko::View>(), opts);
+        })) {
+      ++failures;
+    }
+    if (!wait_for_dialog("Custom dialog", &custom_path)) {
+      std::printf("FAIL: custom dialog did not appear on accessibility bus\n");
+      ++failures;
+    } else {
+      if (get_name(conn, app_bus, custom_path) != "Custom dialog" ||
+          get_description(conn, app_bus, custom_path) !=
+              "Custom description" ||
+          !path_has_state(conn, app_bus, custom_path, kStateModal) ||
+          !path_has_state(conn, app_bus, custom_path, kStateFocused)) {
+        std::printf("FAIL: custom dialog properties or state wrong\n");
+        ++failures;
+      }
+      state->log.clear();
+      if (!on_ui([&] {
+            if (!custom_dialog) return;
+            custom_dialog->set_accessible_name("Renamed dialog");
+            custom_dialog->set_accessible_description("Renamed description");
+          })) {
+        ++failures;
+      }
+      const bool got_name = wait_for(
+          conn, state->log, 10000, [&](const CapturedEvent& e) {
+            return e.path == custom_path &&
+                   e.member == "PropertyChange" &&
+                   e.detail == "accessible-name" &&
+                   e.has_variant_text &&
+                   e.variant_text == "Renamed dialog";
+          });
+      const bool got_desc = wait_for(
+          conn, state->log, 10000, [&](const CapturedEvent& e) {
+            return e.path == custom_path &&
+                   e.member == "PropertyChange" &&
+                   e.detail == "accessible-description" &&
+                   e.has_variant_text &&
+                   e.variant_text == "Renamed description";
+          });
+      if (!got_name || !got_desc) {
+        std::printf("FAIL: dialog name or description property change "
+                    "missing\n");
+        ++failures;
+      }
+      if (get_name(conn, app_bus, custom_path) != "Renamed dialog" ||
+          get_description(conn, app_bus, custom_path) !=
+              "Renamed description") {
+        std::printf("FAIL: renamed dialog properties not updated\n");
+        ++failures;
+      }
+    }
+    if (!on_ui([&] {
+          if (custom_dialog) custom_dialog->close();
+        })) {
+      ++failures;
+    }
+    wait_for_dialog_gone();
+    drain(conn, 100);
+    state->log.clear();
+
+    std::string unnamed_path;
+    kumiko::DialogLayer* unnamed_dialog = nullptr;
+    if (!on_ui([&] {
+          unnamed_dialog = kumiko::DialogLayer::show(
+              ui.widget->root(), std::make_unique<kumiko::View>(),
+              kumiko::DialogLayer::Options{});
+        })) {
+      ++failures;
+    }
+    if (!wait_for_dialog("", &unnamed_path)) {
+      std::printf("FAIL: unnamed dialog did not appear on accessibility bus\n");
+      ++failures;
+    } else if (get_role(conn, app_bus, unnamed_path) != kRoleDialog ||
+               !get_name(conn, app_bus, unnamed_path).empty() ||
+               !get_description(conn, app_bus, unnamed_path).empty() ||
+               !path_has_state(conn, app_bus, unnamed_path, kStateModal)) {
+      std::printf("FAIL: unnamed dialog role, name, description or modal "
+                  "state wrong\n");
+      ++failures;
+    }
+    if (!on_ui([&] {
+          if (unnamed_dialog) unnamed_dialog->close();
+        })) {
+      ++failures;
+    }
+    wait_for_dialog_gone();
+    drain(conn, 100);
+    state->log.clear();
+
+    std::string outer_path;
+    std::string inner_path;
+    kumiko::DialogLayer* outer_dialog = nullptr;
+    kumiko::DialogLayer* inner_dialog = nullptr;
+    if (!on_ui([&] {
+          kumiko::DialogLayer::Options outer_opts;
+          outer_opts.panel_size = {240, 120};
+          outer_opts.name = "Outer dialog";
+          outer_opts.description = "Outer description";
+          outer_dialog = kumiko::DialogLayer::show(
+              ui.widget->root(), std::make_unique<kumiko::View>(), outer_opts);
+          kumiko::DialogLayer::Options inner_opts;
+          inner_opts.panel_size = {180, 80};
+          inner_opts.name = "Inner dialog";
+          inner_opts.description = "Inner description";
+          inner_dialog = kumiko::DialogLayer::show(
+              ui.widget->root(), std::make_unique<kumiko::View>(), inner_opts);
+        })) {
+      ++failures;
+    }
+    if (!wait_for_dialog("Outer dialog", &outer_path) ||
+        !wait_for_dialog("Inner dialog", &inner_path)) {
+      std::printf("FAIL: nested dialogs did not both appear\n");
+      ++failures;
+    } else if (get_role(conn, app_bus, outer_path) != kRoleDialog ||
+               get_role(conn, app_bus, inner_path) != kRoleDialog ||
+               get_description(conn, app_bus, outer_path) !=
+                   "Outer description" ||
+               get_description(conn, app_bus, inner_path) !=
+                   "Inner description" ||
+               !path_has_state(conn, app_bus, inner_path, kStateFocused)) {
+      std::printf("FAIL: nested dialog roles, descriptions or focus wrong\n");
+      ++failures;
+    }
+    if (!on_ui([&] {
+          if (inner_dialog) inner_dialog->close();
+          if (outer_dialog) outer_dialog->close();
+        })) {
+      ++failures;
+    }
+    wait_for_dialog_gone();
+    drain(conn, 100);
+    state->log.clear();
+  }
+
+  // --- Password state, hidden text, and field names ----------------------
+  const std::string password_secret = "Hidden-密碼-42";
+  const std::string new_password = "Changed-密碼-99";
+  if (!password_path.empty()) {
+    if (get_name(conn, app_bus, password_path) != "Password" ||
+        get_name(conn, app_bus, name_path) != "Account name" ||
+        get_name(conn, app_bus, notes_path) != "Notes placeholder") {
+      std::printf("FAIL: field accessible names did not match\n");
+      ++failures;
+    }
+    state->log.clear();
+    if (!on_ui([&] { ui.password_field->set_password(true); })) ++failures;
+    if (!wait_for(conn, state->log, 10000,
+                  [&](const CapturedEvent& e) {
+                    return e.path == password_path &&
+                           e.member == "PropertyChange" &&
+                           e.detail == "accessible-role" &&
+                           e.has_variant_uint &&
+                           e.variant_uint == kRolePasswordText;
+                  })) {
+      std::printf("FAIL: password switch sent no accessible-role change\n");
+      ++failures;
+    }
+    const bool got_delete = wait_for(
+        conn, state->log, 10000, [&](const CapturedEvent& e) {
+          return e.path == password_path && e.member == "TextChanged" &&
+                 e.detail == "delete";
+        });
+    drain(conn, 150);
+    if (!got_delete) {
+      std::printf("FAIL: password switch sent no text-changed delete\n");
+      ++failures;
+    }
+    if (get_role(conn, app_bus, password_path) != kRolePasswordText ||
+        get_role_name(conn, app_bus, password_path) != "password text") {
+      std::printf("FAIL: password field role or role name wrong\n");
+      ++failures;
+    }
+    uint32_t cached_role = 0;
+    if (!cache_entry_role(conn, app_bus, password_path, &cached_role) ||
+        cached_role != kRolePasswordText) {
+      std::printf("FAIL: cache did not report password text role\n");
+      ++failures;
+    }
+    if (!path_has_state(conn, app_bus, password_path, kStateSingleLine) ||
+        path_has_state(conn, app_bus, password_path, kStateSelectableText)) {
+      std::printf("FAIL: password field states wrong\n");
+      ++failures;
+    }
+    int32_t char_count = -1;
+    int32_t caret_offset = -1;
+    if (get_text_slice(conn, app_bus, password_path, 0, 1000) != "" ||
+        !get_property_int32(conn, app_bus, password_path,
+                            "org.a11y.atspi.Text", "CharacterCount",
+                            &char_count) ||
+        char_count != 0 ||
+        !get_property_int32(conn, app_bus, password_path,
+                            "org.a11y.atspi.Text", "CaretOffset",
+                            &caret_offset) ||
+        caret_offset != 0) {
+      std::printf("FAIL: password text or length exposed through Text\n");
+      ++failures;
+    }
+    for (const CapturedEvent& e : state->log.snapshot()) {
+      if ((e.has_text && e.text.find(password_secret) != std::string::npos) ||
+          (e.has_variant_text &&
+           e.variant_text.find(password_secret) != std::string::npos) ||
+          (e.path == password_path && e.member == "TextCaretMoved") ||
+          (e.path == password_path && e.member == "TextSelectionChanged")) {
+        std::printf("FAIL: password switch event leaked text or selection\n");
+        ++failures;
+        break;
+      }
+      if (e.path == password_path && e.member == "TextChanged" &&
+          e.detail == "delete" && (!e.has_text || !e.text.empty())) {
+        std::printf("FAIL: password delete event carried removed text\n");
+        ++failures;
+        break;
+      }
+    }
+    state->log.clear();
+    DBusMessage* set_reply = call_method(
+        conn, app_bus.c_str(), password_path.c_str(),
+        "org.a11y.atspi.EditableText", "SetTextContents", true,
+        [&](DBusMessageIter* it) {
+          const char* value = new_password.c_str();
+          dbus_message_iter_append_basic(it, DBUS_TYPE_STRING, &value);
+        });
+    if (!read_reply_bool(set_reply)) {
+      std::printf("FAIL: EditableText.SetTextContents failed on password\n");
+      ++failures;
+    }
+    drain(conn, 250);
+    std::string field_text;
+    if (!on_ui([&] { field_text = ui.password_field->text(); }) ||
+        field_text != new_password) {
+      std::printf("FAIL: password SetTextContents did not update field\n");
+      ++failures;
+    }
+    if (get_text_slice(conn, app_bus, password_path, 0, 1000) != "" ||
+        get_role(conn, app_bus, password_path) != kRolePasswordText) {
+      std::printf("FAIL: password field exposed value after SetTextContents\n");
+      ++failures;
+    }
+    for (const CapturedEvent& e : state->log.snapshot()) {
+      if ((e.has_text && e.text.find(new_password) != std::string::npos) ||
+          (e.has_variant_text &&
+           e.variant_text.find(new_password) != std::string::npos) ||
+          (e.path == password_path && e.member == "TextChanged" &&
+           e.has_text && !e.text.empty()) ||
+          (e.path == password_path &&
+           (e.member == "TextCaretMoved" ||
+            e.member == "TextSelectionChanged"))) {
+        std::printf("FAIL: password edit event leaked text or selection\n");
+        ++failures;
+        break;
+      }
+    }
+    state->log.clear();
+    if (!on_ui([&] { ui.password_field->set_password(false); })) ++failures;
+    if (!wait_for(conn, state->log, 10000,
+                  [&](const CapturedEvent& e) {
+                    return e.path == password_path &&
+                           e.member == "PropertyChange" &&
+                           e.detail == "accessible-role" &&
+                           e.has_variant_uint &&
+                           e.variant_uint == kRoleEntry;
+                  })) {
+      std::printf("FAIL: leaving password mode sent no role change\n");
+      ++failures;
+    }
+    drain(conn, 120);
+    if (get_role(conn, app_bus, password_path) != kRoleEntry ||
+        get_role_name(conn, app_bus, password_path) != "entry" ||
+        get_text_slice(conn, app_bus, password_path, 0, 1000) !=
+            new_password) {
+      std::printf("FAIL: visible field after password mode wrong\n");
+      ++failures;
+    }
+    state->log.clear();
+
+    if (!on_ui([&] { ui.name_field->set_accessible_name("Renamed account"); }))
+      ++failures;
+    if (!wait_for(conn, state->log, 10000,
+                  [&](const CapturedEvent& e) {
+                    return e.path == name_path &&
+                           e.member == "PropertyChange" &&
+                           e.detail == "accessible-name" &&
+                           e.has_variant_text &&
+                           e.variant_text == "Renamed account";
+                  }) ||
+        get_name(conn, app_bus, name_path) != "Renamed account") {
+      std::printf("FAIL: TextField accessible name did not update\n");
+      ++failures;
+    }
+    drain(conn, 120);
+    state->log.clear();
+    if (!on_ui([&] {
+          ui.notes_area->set_accessible_name("Message notes");
+        }))
+      ++failures;
+    if (!wait_for(conn, state->log, 10000,
+                  [&](const CapturedEvent& e) {
+                    return e.path == notes_path &&
+                           e.member == "PropertyChange" &&
+                           e.detail == "accessible-name" &&
+                           e.has_variant_text &&
+                           e.variant_text == "Message notes";
+                  }) ||
+        get_name(conn, app_bus, notes_path) != "Message notes") {
+      std::printf("FAIL: TextArea accessible name did not update\n");
+      ++failures;
+    }
+    drain(conn, 120);
+    state->log.clear();
+    if (!on_ui([&] {
+          ui.notes_area->set_placeholder("Other notes");
+        }))
+      ++failures;
+    drain(conn, 250);
+    if (has_event(state->log, notes_path, "PropertyChange",
+                  "accessible-name") ||
+        get_name(conn, app_bus, notes_path) != "Message notes") {
+      std::printf("FAIL: placeholder change below set name notified\n");
+      ++failures;
+    }
+    state->log.clear();
+    if (!on_ui([&] { ui.notes_area->set_accessible_name(""); })) ++failures;
+    if (!wait_for(conn, state->log, 10000,
+                  [&](const CapturedEvent& e) {
+                    return e.path == notes_path &&
+                           e.member == "PropertyChange" &&
+                           e.detail == "accessible-name" &&
+                           e.has_variant_text &&
+                           e.variant_text == "Other notes";
+                  }) ||
+        get_name(conn, app_bus, notes_path) != "Other notes") {
+      std::printf("FAIL: clearing accessible name did not restore "
+                  "placeholder\n");
+      ++failures;
+    }
+    drain(conn, 120);
+    state->log.clear();
+  }
+
+  // A window title change updates the frame name once and announces it once.
+  if (!main_path.empty()) {
+    const std::string new_title = "Документ 42";
+    state->log.clear();
+    if (!on_ui([&] { ui.widget->window()->set_title(new_title); })) {
+      ++failures;
+    }
+    if (!wait_for(conn, state->log, 10000,
+                  [&](const CapturedEvent& e) {
+                    return e.path == main_path &&
+                           e.member == "PropertyChange" &&
+                           e.detail == "accessible-name" &&
+                           e.has_variant_text &&
+                           e.variant_text == new_title;
+                  }) ||
+        get_name(conn, app_bus, main_path) != new_title) {
+      std::printf("FAIL: window title did not update frame name\n");
+      ++failures;
+    }
+    drain(conn, 150);
+    size_t title_events = 0;
+    for (const CapturedEvent& e : state->log.snapshot()) {
+      if (e.path == main_path && e.member == "PropertyChange" &&
+          e.detail == "accessible-name")
+        ++title_events;
+    }
+    if (title_events != 1) {
+      std::printf("FAIL: window title sent %zu name changes, expected 1\n",
+                  title_events);
+      ++failures;
+    }
+    state->log.clear();
+    if (!on_ui([&] { ui.widget->window()->set_title(new_title); })) {
+      ++failures;
+    }
+    drain(conn, 150);
+    if (has_event(state->log, main_path, "PropertyChange",
+                  "accessible-name") ||
+        get_name(conn, app_bus, main_path) != new_title) {
+      std::printf("FAIL: repeated window title announced again\n");
+      ++failures;
+    }
+  }
+
+  if (!on_ui([&] { ui.field->set_text("Before"); })) ++failures;
+  drain(conn, 250);
+  state->log.clear();
+  if (!on_ui([&] {
+        kumiko::post_to_ui([&] { ui.widget->window()->set_title("Edited"); });
+        ui.field->set_text("Before and after");
+      }))
+    ++failures;
+  if (!wait_for(conn, state->log, 2000, [&](const CapturedEvent& e) {
+        return e.member == "TextChanged";
+      })) {
+    std::printf("FAIL: title change swallowed a text change\n");
+    ++failures;
+  }
+
   dbus_connection_close(conn);
   dbus_connection_unref(conn);
   if (failures == 0) std::printf("atspi runtime: all checks passed\n");
@@ -1175,10 +3104,21 @@ int run_client(TestState* state, const Ui& ui) {
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(KUMIKOKIT_TEST_WAYLAND)
+  unsetenv("WAYLAND_DISPLAY");
+  if (!wayland_test_server::start()) {
+    std::printf("FAIL: Wayland test server did not start\n");
+    return 1;
+  }
+#endif
   Ui ui;
   if (!build_ui(&ui)) {
     std::printf("no display, skipped\n");
     return kSkipped;
+  }
+  if (!g_focus.init()) {
+    std::printf("FAIL: focus controller did not start\n");
+    return 1;
   }
   TestState state;
   int client_rc = 1;

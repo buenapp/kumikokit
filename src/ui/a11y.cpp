@@ -46,6 +46,7 @@ void walk(const View& v, const RootView& root, Point origin,
     self.expanded = v.a11y_expanded();
     self.editable = v.a11y_editable();
     self.read_only = v.a11y_read_only();
+    self.password = v.a11y_password();
     self.modal = v.a11y_modal();
     self.default_action = v.a11y_default_action();
     self.actions = v.a11y_actions();

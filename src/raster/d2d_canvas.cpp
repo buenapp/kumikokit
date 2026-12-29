@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <utility>
 
 #include "image_impl.h"
+#include "platform_text.h"
 
 namespace kumiko {
 
@@ -85,6 +88,82 @@ bool font_metrics(IDWriteFactory* dwrite, const wchar_t* family,
   return true;
 }
 
+struct DWriteFormatData {
+  Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
+  float ascent_px = 0.0f;
+  float line_height_px = 0.0f;
+  bool synthetic_italic = false;
+};
+
+bool create_dwrite_format(IDWriteFactory* dwrite, const FontSpec& font,
+                          float px, DWriteFormatData* out) {
+  if (!dwrite) return false;
+  const wchar_t* family = font.monospace ? L"Consolas" : L"Segoe UI";
+  const DWRITE_FONT_WEIGHT weight =
+      font.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+  DWRITE_FONT_STYLE style =
+      font.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+  DWriteFormatData tf;
+  if (font.italic &&
+      !has_exact_face(dwrite, family, weight, style)) {
+    // No real italic face: use the upright face and shear it while drawing.
+    style = DWRITE_FONT_STYLE_NORMAL;
+    tf.synthetic_italic = true;
+  }
+  HRESULT hr = dwrite->CreateTextFormat(
+      family, nullptr, weight, style, DWRITE_FONT_STRETCH_NORMAL, px, L"",
+      tf.format.GetAddressOf());
+  if (FAILED(hr) && style != DWRITE_FONT_STYLE_NORMAL) {
+    style = DWRITE_FONT_STYLE_NORMAL;
+    tf.synthetic_italic = true;
+    hr = dwrite->CreateTextFormat(
+        family, nullptr, weight, style, DWRITE_FONT_STRETCH_NORMAL, px, L"",
+        tf.format.GetAddressOf());
+  }
+  if (FAILED(hr)) return false;
+  tf.format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+  tf.format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+  tf.format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+  DWRITE_FONT_METRICS fm{};
+  if (font_metrics(dwrite, family, weight, style, &fm) &&
+      fm.designUnitsPerEm != 0) {
+    const float units = px / static_cast<float>(fm.designUnitsPerEm);
+    tf.ascent_px = static_cast<float>(fm.ascent) * units;
+    tf.line_height_px =
+        std::round(static_cast<float>(fm.ascent + fm.descent + fm.lineGap) *
+                   units);
+  } else {
+    tf.ascent_px = px * 0.8f;
+    tf.line_height_px = std::round(px * 1.2f);
+  }
+  *out = std::move(tf);
+  return true;
+}
+
+bool dwrite_width(IDWriteFactory* dwrite, IDWriteTextFormat* format,
+                  std::string_view utf8, float scale, float* width) {
+  if (!dwrite || !format) return false;
+  if (utf8.empty()) {
+    *width = 0.0f;
+    return true;
+  }
+  const std::wstring wide = wide_of(utf8);
+  if (wide.empty()) {
+    *width = 0.0f;
+    return true;
+  }
+  Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+  if (FAILED(dwrite->CreateTextLayout(
+          wide.data(), static_cast<UINT32>(wide.size()), format,
+          kLayoutExtent, kLayoutExtent, layout.GetAddressOf())))
+    return false;
+  DWRITE_TEXT_METRICS tm{};
+  layout->GetMetrics(&tm);
+  *width = static_cast<float>(tm.widthIncludingTrailingWhitespace) / scale;
+  return true;
+}
+
 }  // namespace
 
 D2DCanvas::D2DCanvas() {
@@ -94,13 +173,12 @@ D2DCanvas::D2DCanvas() {
                       reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()));
 }
 
-D2DCanvas::~D2DCanvas() { set_ui_text_measurer(nullptr); }
+D2DCanvas::~D2DCanvas() = default;
 
 bool D2DCanvas::attach(HDC hdc, int width_px, int height_px, float scale) {
   if (!factory_ || !dwrite_) return false;
   scale_ = scale > 0 ? scale : 1.0f;
   set_ui_scale(scale_);
-  set_ui_text_measurer(this);
 
   if (!rt_) {
     // 96 DPI keeps DirectWrite's DIP space identical to device pixels; the
@@ -156,45 +234,13 @@ const D2DCanvas::TextFormat* D2DCanvas::format_for(const FontSpec& font) {
   auto it = formats_.find(key);
   if (it != formats_.end()) return &it->second;
 
-  const wchar_t* family = font.monospace ? L"Consolas" : L"Segoe UI";
-  const DWRITE_FONT_WEIGHT weight =
-      font.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
-  DWRITE_FONT_STYLE style =
-      font.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+  DWriteFormatData built;
+  if (!create_dwrite_format(dwrite_.Get(), font, px, &built)) return nullptr;
   TextFormat tf;
-  if (font.italic &&
-      !has_exact_face(dwrite_.Get(), family, weight, style)) {
-    // No real italic face: use the upright face and shear it while drawing.
-    style = DWRITE_FONT_STYLE_NORMAL;
-    tf.synthetic_italic = true;
-  }
-  HRESULT hr = dwrite_->CreateTextFormat(
-      family, nullptr, weight, style, DWRITE_FONT_STRETCH_NORMAL, px, L"",
-      tf.format.GetAddressOf());
-  if (FAILED(hr) && style != DWRITE_FONT_STYLE_NORMAL) {
-    style = DWRITE_FONT_STYLE_NORMAL;
-    tf.synthetic_italic = true;
-    hr = dwrite_->CreateTextFormat(
-        family, nullptr, weight, style, DWRITE_FONT_STRETCH_NORMAL, px, L"",
-        tf.format.GetAddressOf());
-  }
-  if (FAILED(hr)) return nullptr;
-  tf.format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-  tf.format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-  tf.format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-
-  DWRITE_FONT_METRICS fm{};
-  if (font_metrics(dwrite_.Get(), family, weight, style, &fm) &&
-      fm.designUnitsPerEm != 0) {
-    const float units = px / static_cast<float>(fm.designUnitsPerEm);
-    tf.ascent_px = static_cast<float>(fm.ascent) * units;
-    tf.line_height_px =
-        std::round(static_cast<float>(fm.ascent + fm.descent + fm.lineGap) *
-                   units);
-  } else {
-    tf.ascent_px = px * 0.8f;
-    tf.line_height_px = std::round(px * 1.2f);
-  }
+  tf.format = std::move(built.format);
+  tf.ascent_px = built.ascent_px;
+  tf.line_height_px = built.line_height_px;
+  tf.synthetic_italic = built.synthetic_italic;
   return &formats_.emplace(key, std::move(tf)).first->second;
 }
 
@@ -351,24 +397,13 @@ void D2DCanvas::draw_text(std::string_view utf8, Point origin,
   if (tf->synthetic_italic) rt_->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
-float D2DCanvas::measure(std::string_view utf8, const FontSpec& font) {
+float D2DCanvas::measure_text(std::string_view utf8, const FontSpec& font) {
   const TextFormat* tf = format_for(font);
   if (!tf) return 0;
-  const std::wstring wide = wide_of(utf8);
-  if (wide.empty()) return 0;
-  Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-  if (FAILED(dwrite_->CreateTextLayout(wide.data(),
-                                       static_cast<UINT32>(wide.size()),
-                                       tf->format.Get(), kLayoutExtent,
-                                       kLayoutExtent, layout.GetAddressOf())))
+  float width = 0.0f;
+  if (!dwrite_width(dwrite_.Get(), tf->format.Get(), utf8, scale_, &width))
     return 0;
-  DWRITE_TEXT_METRICS tm{};
-  layout->GetMetrics(&tm);
-  return static_cast<float>(tm.widthIncludingTrailingWhitespace) / scale_;
-}
-
-float D2DCanvas::measure_text(std::string_view utf8, const FontSpec& font) {
-  return measure(utf8, font);
+  return width;
 }
 
 float D2DCanvas::line_height(const FontSpec& font) {
@@ -443,5 +478,93 @@ void D2DCanvas::translate(Point d) {
   space_.tx += std::round(space_.sx * d.x);
   space_.ty += std::round(space_.sy * d.y);
 }
+
+#if KUMIKOKIT_WIN32_NATIVE_CANVAS
+namespace {
+
+// Process-lifetime DirectWrite metrics, independent of paint canvases.
+// DirectWrite formats and layouts are not documented as thread-safe, so
+// every call and cache access is serialized.
+class DWriteMetrics {
+ public:
+  bool measure(std::string_view utf8, const FontSpec& font, float scale,
+               float* width) {
+    if (!(scale > 0.0f)) scale = 1.0f;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!ensure_factory()) return false;
+    const DWriteFormatData* tf = format_for(font, scale);
+    if (!tf) return false;
+    if (!dwrite_width(dwrite_.Get(), tf->format.Get(), utf8, scale, width))
+      *width = 0.0f;  // text layout failure measures as empty on the canvas
+    return true;
+  }
+
+  bool line_height(const FontSpec& font, float scale, float* height) {
+    if (!(scale > 0.0f)) scale = 1.0f;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!ensure_factory()) return false;
+    const DWriteFormatData* tf = format_for(font, scale);
+    if (!tf) return false;
+    *height = tf->line_height_px / scale;
+    return true;
+  }
+
+ private:
+  bool ensure_factory() {
+    if (tried_) return dwrite_ != nullptr;
+    tried_ = true;
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                        reinterpret_cast<IUnknown**>(
+                            dwrite_.GetAddressOf()));
+    return dwrite_ != nullptr;
+  }
+
+  const DWriteFormatData* format_for(const FontSpec& font, float scale) {
+    const float px = raster::device_font_size(font.size, scale);
+    const auto key = std::make_tuple(static_cast<int>(px), font.bold,
+                                     font.monospace, font.italic);
+    auto it = formats_.find(key);
+    if (it != formats_.end()) return &it->second;
+    DWriteFormatData built;
+    if (!create_dwrite_format(dwrite_.Get(), font, px, &built)) return nullptr;
+    return &formats_.emplace(key, std::move(built)).first->second;
+  }
+
+  std::mutex mu_;
+  bool tried_ = false;
+  Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
+  std::map<std::tuple<int, bool, bool, bool>, DWriteFormatData> formats_;
+};
+
+DWriteMetrics& dwrite_metrics() {
+  static DWriteMetrics* metrics = new DWriteMetrics();
+  return *metrics;
+}
+
+}  // namespace
+
+namespace raster {
+
+bool native_measure_text(std::string_view utf8, const FontSpec& font,
+                         float scale, float* width) {
+  return dwrite_metrics().measure(utf8, font, scale, width);
+}
+
+bool native_line_height(const FontSpec& font, float scale, float* height) {
+  return dwrite_metrics().line_height(font, scale, height);
+}
+
+}  // namespace raster
+#else
+namespace raster {
+
+bool native_measure_text(std::string_view, const FontSpec&, float, float*) {
+  return false;
+}
+
+bool native_line_height(const FontSpec&, float, float*) { return false; }
+
+}  // namespace raster
+#endif
 
 }  // namespace kumiko

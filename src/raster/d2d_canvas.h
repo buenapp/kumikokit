@@ -33,7 +33,7 @@ class Image;
 // begin_frame() before on_paint and end_frame() after. Everything is
 // rasterized in device pixels with the render target transform left at
 // identity, so geometry and glyphs land on whole pixels.
-class D2DCanvas final : public Canvas, private TextMeasurer {
+class D2DCanvas final : public Canvas {
  public:
   D2DCanvas();
   ~D2DCanvas() override;
@@ -71,10 +71,6 @@ class D2DCanvas final : public Canvas, private TextMeasurer {
   void translate(Point d) override;
 
  private:
-  // TextMeasurer: event-time metrics through the same DirectWrite formats
-  // painting uses.
-  float measure(std::string_view utf8, const FontSpec& font) override;
-
   struct TextFormat {
     Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
     // Baseline offset from the layout box top, in device pixels.

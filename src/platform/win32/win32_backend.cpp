@@ -12,6 +12,8 @@
 
 #include <imm.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -25,11 +27,15 @@
 #else
 #include "../../raster/blend2d_canvas.h"
 #endif
+#include "../../raster/platform_text.h"
 #include "kumikokit/app.h"
 #include "kumikokit/embed.h"
 #include "kumikokit/image.h"
+#include "kumikokit/measure.h"
 #include "kumikokit/ui/tree_row.h"
 #include "kumikokit/window.h"
+#include "platform/click_counter.h"
+#include "platform/window_title.h"
 
 #include "win32_a11y.h"
 
@@ -39,6 +45,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"KumikoWindow";
 int g_window_count = 0;
 bool g_quit_posted = false;
+platform::ClickCounter g_click_counter;
 
 // Loop services (M8.1): one WM_TIMER re-armed to the nearest LoopCore
 // deadline and a posted-message wake, both routed through a Kumiko-owned
@@ -138,9 +145,8 @@ uint32_t map_vk(WPARAM vk) {
 // first window; a process left DPI-unaware has its client area
 // bitmap-stretched by the OS, which blurs every glyph and border.
 void ensure_dpi_awareness() {
-  static bool requested = false;
-  if (requested) return;
-  requested = true;
+  static std::atomic<bool> requested{false};
+  if (requested.exchange(true)) return;
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 }
 
@@ -157,6 +163,12 @@ RECT window_rect_for(int width, int height, UINT dpi, DWORD style,
   AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi);
   return rc;
 }
+
+class Win32Window;
+void win32_window_created(Win32Window* window);
+void win32_window_closed(Win32Window* window);
+void win32_window_activated(Win32Window* window);
+void win32_window_scale_changed(Win32Window* window);
 
 class Win32Window final : public Window {
  public:
@@ -190,11 +202,11 @@ class Win32Window final : public Window {
         owner = reinterpret_cast<HWND>(desc.owner_handle);
       const RECT rc = window_rect_for(desc.width, desc.height,
                                       initial_dpi(owner), style, ex_style);
-      std::wstring title = wide_of(desc.title);
-      hwnd_ = CreateWindowExW(ex_style, kClassName, title.c_str(), style,
+      hwnd_ = CreateWindowExW(ex_style, kClassName, L"", style,
                               CW_USEDEFAULT, CW_USEDEFAULT,
                               rc.right - rc.left, rc.bottom - rc.top, owner,
                               nullptr, inst, this);
+      if (hwnd_) set_title(desc.title);
       if (hwnd_ && owner) {
         owner_hwnd_ = owner;
         modal_ = desc.modal;
@@ -209,23 +221,30 @@ class Win32Window final : public Window {
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if (modal_) EnableWindow(owner_hwnd_, FALSE);
       }
-      if (hwnd_ && !embed_) ++g_window_count;
+      if (hwnd_ && !embed_) {
+        ++g_window_count;
+        win32_window_created(this);
+      }
       apply_icon(desc);
       return;
     }
     const RECT rc = window_rect_for(desc.width, desc.height,
                                     initial_dpi(nullptr), style, ex_style);
 
-    std::wstring title = wide_of(desc.title);
-    hwnd_ = CreateWindowExW(ex_style, kClassName, title.c_str(), style,
+    hwnd_ = CreateWindowExW(ex_style, kClassName, L"", style,
                             CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                             rc.bottom - rc.top, parent, nullptr, inst, this);
-    if (hwnd_ && !embed_) ++g_window_count;
+    if (hwnd_) set_title(desc.title);
+    if (hwnd_ && !embed_) {
+      ++g_window_count;
+      win32_window_created(this);
+    }
     apply_icon(desc);
   }
 
   ~Win32Window() override {
     if (hwnd_) DestroyWindow(hwnd_);
+    win32_window_closed(this);
     release_owner();
     if (menu_bar_) DestroyMenu(menu_bar_);  // SetMenu menus are not freed
     if (icon_) DestroyIcon(icon_);
@@ -237,8 +256,17 @@ class Win32Window final : public Window {
     return reinterpret_cast<uintptr_t>(hwnd_);
   }
 
+  void set_title(std::string_view title) override {
+    if (!hwnd_) return;
+    const std::string clean = platform::sanitize_window_title(title);
+    if (clean == title_) return;
+    title_ = clean;
+    SetWindowTextW(hwnd_, wide_of(title_).c_str());
+  }
+
   void show() override {
     const HWND hwnd = hwnd_;
+    if (!embed_) win32_window_activated(this);
     ShowWindow(hwnd, SW_SHOW);
     // Showing reports the size, and the delegate may delete this window then.
     if (!owns(hwnd)) return;
@@ -328,6 +356,17 @@ class Win32Window final : public Window {
       case WM_GETOBJECT:
         // UIA bridge (win32_a11y.cpp); other clients fall through.
         if (LRESULT r = a11y_wm_getobject(hwnd_, delegate_, wp, lp)) return r;
+        break;
+
+      case WM_SETFOCUS:
+        if (!embed_) {
+          win32_window_activated(this);
+          a11y_window_focus_gained(hwnd_, delegate_);
+        }
+        break;
+
+      case WM_KILLFOCUS:
+        if (!embed_) a11y_window_focus_lost(hwnd_);
         break;
 
       case WM_IME_SETCONTEXT:
@@ -478,6 +517,7 @@ class Win32Window final : public Window {
 
       case WM_DPICHANGED: {
         scale_ = LOWORD(wp) / 96.0f;
+        win32_window_scale_changed(this);
         auto* suggested = reinterpret_cast<RECT*>(lp);
         SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
                      suggested->right - suggested->left,
@@ -560,10 +600,13 @@ class Win32Window final : public Window {
         }
         return 0;
       }
-      case WM_KEYDOWN:
-        delegate_.on_key(
-            {KeyKind::Down, 0, map_vk(wp), ctrl(), alt(), shift(), ctrl()});
+      case WM_KEYDOWN: {
+        const bool repeat =
+            (static_cast<ULONG_PTR>(lp) & (1u << 30)) != 0;
+        delegate_.on_key({KeyKind::Down, 0, map_vk(wp), ctrl(), alt(),
+                          shift(), ctrl(), repeat});
         return 0;
+      }
       case WM_KEYUP:
         delegate_.on_key(
             {KeyKind::Up, 0, map_vk(wp), ctrl(), alt(), shift(), ctrl()});
@@ -583,6 +626,7 @@ class Win32Window final : public Window {
       }
 
       case WM_DESTROY:
+        win32_window_closed(this);
         a11y_window_destroyed(hwnd_);
         hwnd_ = nullptr;
         release_owner();
@@ -596,10 +640,32 @@ class Win32Window final : public Window {
     return DefWindowProcW(hwnd_, msg, wp, lp);
   }
 
+  platform::ClickThresholds click_thresholds() const {
+    const UINT dpi = hwnd_ ? GetDpiForWindow(hwnd_) : 0;
+    const UINT metric_dpi = dpi ? dpi : 96;
+    // Metrics are physical pixels at the window DPI, matching the raw
+    // client coordinates in LPARAM. The rectangle is centered on the first
+    // click, so its width and height become half extents on each axis.
+    const int width = GetSystemMetricsForDpi(SM_CXDOUBLECLK, metric_dpi);
+    const int height = GetSystemMetricsForDpi(SM_CYDOUBLECLK, metric_dpi);
+    return platform::thresholds_from_rectangle(
+        static_cast<uint32_t>(GetDoubleClickTime()),
+        static_cast<float>(width), static_cast<float>(height));
+  }
+
   void mouse_event(MouseKind kind, LPARAM lp, MouseButton button) {
+    const int x = GET_X_LPARAM(lp);
+    const int y = GET_Y_LPARAM(lp);
+    int click_count = 0;
+    if (kind == MouseKind::Down) {
+      click_count = g_click_counter.press(
+          static_cast<uint32_t>(GetMessageTime()),
+          {static_cast<float>(x), static_cast<float>(y)}, button,
+          reinterpret_cast<uintptr_t>(hwnd_), click_thresholds());
+    }
     delegate_.on_mouse({kind,
-                        {GET_X_LPARAM(lp) / scale_, GET_Y_LPARAM(lp) / scale_},
-                        button, 0});
+                        {x / scale_, y / scale_},
+                        button, 0, click_count});
   }
 
   void release_owner() {
@@ -688,8 +754,50 @@ class Win32Window final : public Window {
   HICON icon_ = nullptr;
   HWND owner_hwnd_ = nullptr;
   bool modal_ = false;
+  std::string title_;
   MenuHandler menu_handler_;
 };
+
+// Windows in most-recently-activated order. The global ui_scale follows
+// the back; closing it falls back to the next live window or main display.
+std::vector<Win32Window*> g_active_win32_windows;
+
+void win32_window_activated(Win32Window* window) {
+  if (!window) return;
+  auto it = std::find(g_active_win32_windows.begin(),
+                      g_active_win32_windows.end(), window);
+  if (it != g_active_win32_windows.end()) g_active_win32_windows.erase(it);
+  g_active_win32_windows.push_back(window);
+  const float scale = window->scale_factor();
+  if (scale > 0.0f) set_ui_scale(scale);
+}
+
+void win32_window_created(Win32Window* window) {
+  win32_window_activated(window);
+}
+
+void win32_window_closed(Win32Window* window) {
+  auto it = std::find(g_active_win32_windows.begin(),
+                      g_active_win32_windows.end(), window);
+  if (it == g_active_win32_windows.end()) return;
+  g_active_win32_windows.erase(it);
+  if (!g_active_win32_windows.empty()) {
+    const float scale = g_active_win32_windows.back()->scale_factor();
+    if (scale > 0.0f) {
+      set_ui_scale(scale);
+      return;
+    }
+  }
+  set_ui_scale(platform::main_display_scale());
+}
+
+void win32_window_scale_changed(Win32Window* window) {
+  if (g_active_win32_windows.empty() ||
+      g_active_win32_windows.back() != window)
+    return;
+  const float scale = window->scale_factor();
+  if (scale > 0.0f) set_ui_scale(scale);
+}
 
 class Win32EmbedView final : public platform::win32::EmbedView {
  public:
@@ -755,6 +863,12 @@ EmbedSurface embed_init() {
   // nothing to poll and nothing to clamp, so the surface is empty.
   install_win32_loop_hooks();
   return {};
+}
+
+float platform::main_display_scale() {
+  ensure_dpi_awareness();
+  const UINT dpi = GetDpiForSystem();
+  return dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
 }
 
 std::string platform::default_ui_font_path() {

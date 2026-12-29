@@ -1,11 +1,15 @@
 #include "haiku_canvas.h"
 
+#include <Application.h>
 #include <GradientLinear.h>
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <utility>
 
 #include "image_impl.h"
+#include "platform_text.h"
 
 namespace kumiko {
 
@@ -34,14 +38,42 @@ uint32_t unpremultiply(uint32_t px) {
          (expand((px >> 8) & 0xFF) << 8) | expand(px & 0xFF);
 }
 
+// System font globals are only initialized while a BApplication exists.
+bool build_haiku_font(const FontSpec& font, float px, BFont* out,
+                      float* line_height_px) {
+  if (!be_app) return false;
+  const BFont* base = font.monospace
+                          ? be_fixed_font
+                          : (font.bold ? be_bold_font : be_plain_font);
+  if (!base) return false;
+  BFont built = *base;
+  if (font.monospace && font.bold) built.SetFace(B_BOLD_FACE);
+  if (font.italic) {
+    const uint16 bold = (built.Face() & B_BOLD_FACE);
+    const uint16 desired = bold | B_ITALIC_FACE;
+    built.SetFace(desired);
+    if ((built.Face() & B_ITALIC_FACE) == 0) {
+      // No italic face installed: keep the upright face and slant it.
+      if (font.bold) built.SetFace(B_BOLD_FACE);
+      built.SetShear(kSyntheticShear);
+    }
+  }
+  built.SetSize(px);
+  font_height height{};
+  built.GetHeight(&height);
+  const float line = static_cast<float>(
+      std::round(height.ascent + height.descent + height.leading));
+  if (!std::isfinite(line) || line <= 0.0f) return false;
+  *out = built;
+  *line_height_px = line;
+  return true;
+}
+
 }  // namespace
 
 HaikuCanvas::HaikuCanvas() = default;
 
-HaikuCanvas::~HaikuCanvas() {
-  set_ui_text_measurer(nullptr);
-  release();
-}
+HaikuCanvas::~HaikuCanvas() { release(); }
 
 void HaikuCanvas::release() {
   if (locked_) {
@@ -63,7 +95,6 @@ void HaikuCanvas::release() {
 bool HaikuCanvas::attach(int width_px, int height_px, float scale) {
   scale_ = scale > 0 ? scale : 1.0f;
   set_ui_scale(scale_);
-  set_ui_text_measurer(this);
   if (width_px <= 0 || height_px <= 0) return false;
   if (bitmap_ && width_px == width_px_ && height_px == height_px_) return true;
 
@@ -148,26 +179,7 @@ const HaikuCanvas::TextFont* HaikuCanvas::font_for(const FontSpec& font) {
   if (it != fonts_.end()) return &it->second;
 
   TextFont tf;
-  const BFont* base = font.monospace
-                          ? be_fixed_font
-                          : (font.bold ? be_bold_font : be_plain_font);
-  tf.font = *base;
-  if (font.monospace && font.bold) tf.font.SetFace(B_BOLD_FACE);
-  if (font.italic) {
-    const uint16 bold = (tf.font.Face() & B_BOLD_FACE);
-    const uint16 desired = bold | B_ITALIC_FACE;
-    tf.font.SetFace(desired);
-    if ((tf.font.Face() & B_ITALIC_FACE) == 0) {
-      // No italic face installed: keep the upright face and slant it.
-      if (font.bold) tf.font.SetFace(B_BOLD_FACE);
-      tf.font.SetShear(kSyntheticShear);
-    }
-  }
-  tf.font.SetSize(px);
-  font_height height;
-  tf.font.GetHeight(&height);
-  tf.line_height_px = static_cast<float>(
-      std::round(height.ascent + height.descent + height.leading));
+  if (!build_haiku_font(font, px, &tf.font, &tf.line_height_px)) return nullptr;
   return &fonts_.emplace(key, std::move(tf)).first->second;
 }
 
@@ -279,16 +291,12 @@ void HaikuCanvas::draw_text(std::string_view utf8, Point origin,
   view_->DrawString(utf8.data(), static_cast<int32>(utf8.size()), BPoint(x, y));
 }
 
-float HaikuCanvas::measure(std::string_view utf8, const FontSpec& font) {
+float HaikuCanvas::measure_text(std::string_view utf8, const FontSpec& font) {
   const TextFont* tf = font_for(font);
   if (!tf || utf8.empty()) return 0;
   const float width =
       tf->font.StringWidth(utf8.data(), static_cast<int32>(utf8.size()));
   return width / scale_;
-}
-
-float HaikuCanvas::measure_text(std::string_view utf8, const FontSpec& font) {
-  return measure(utf8, font);
 }
 
 float HaikuCanvas::line_height(const FontSpec& font) {
@@ -347,5 +355,109 @@ void HaikuCanvas::translate(Point d) {
   space_.tx += std::round(space_.sx * d.x);
   space_.ty += std::round(space_.sy * d.y);
 }
+
+#if KUMIKOKIT_HAIKU_NATIVE_CANVAS
+namespace {
+
+// Process-lifetime BFont metrics, independent of paint canvases. All calls
+// are serialized because BFont caches height on first query and the cache
+// maps are shared; local AppServerLinks make the app_server calls themselves
+// safe from any thread once be_app exists.
+class HaikuMetrics {
+ public:
+  bool measure(std::string_view utf8, const FontSpec& font, float scale,
+               float* width) {
+    if (!(scale > 0.0f)) scale = 1.0f;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!sync_application()) return false;
+    if (utf8.empty()) {
+      *width = 0.0f;
+      return true;
+    }
+    const HaikuFontData* tf = font_for(font, scale);
+    if (!tf) return false;
+    const float measured =
+        tf->font.StringWidth(utf8.data(), static_cast<int32>(utf8.size()));
+    if (!std::isfinite(measured)) return false;
+    *width = measured / scale;
+    return true;
+  }
+
+  bool line_height(const FontSpec& font, float scale, float* height) {
+    if (!(scale > 0.0f)) scale = 1.0f;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!sync_application()) return false;
+    const HaikuFontData* tf = font_for(font, scale);
+    if (!tf) return false;
+    *height = tf->line_height_px / scale;
+    return true;
+  }
+
+ private:
+  struct HaikuFontData {
+    BFont font;
+    float line_height_px = 0.0f;
+  };
+
+  bool sync_application() {
+    if (!be_app) {
+      app_ = nullptr;
+      fonts_.clear();
+      return false;
+    }
+    if (app_ != be_app) {
+      app_ = be_app;
+      fonts_.clear();
+    }
+    return true;
+  }
+
+  const HaikuFontData* font_for(const FontSpec& font, float scale) {
+    const float px = raster::device_font_size(font.size, scale);
+    const auto key = std::make_tuple(static_cast<int>(px), font.bold,
+                                     font.monospace, font.italic);
+    auto it = fonts_.find(key);
+    if (it != fonts_.end()) return &it->second;
+    HaikuFontData built;
+    if (!build_haiku_font(font, px, &built.font, &built.line_height_px))
+      return nullptr;
+    return &fonts_.emplace(key, std::move(built)).first->second;
+  }
+
+  std::mutex mu_;
+  const BApplication* app_ = nullptr;
+  std::map<std::tuple<int, bool, bool, bool>, HaikuFontData> fonts_;
+};
+
+HaikuMetrics& haiku_metrics() {
+  static HaikuMetrics* metrics = new HaikuMetrics();
+  return *metrics;
+}
+
+}  // namespace
+
+namespace raster {
+
+bool native_measure_text(std::string_view utf8, const FontSpec& font,
+                         float scale, float* width) {
+  return haiku_metrics().measure(utf8, font, scale, width);
+}
+
+bool native_line_height(const FontSpec& font, float scale, float* height) {
+  return haiku_metrics().line_height(font, scale, height);
+}
+
+}  // namespace raster
+#else
+namespace raster {
+
+bool native_measure_text(std::string_view, const FontSpec&, float, float*) {
+  return false;
+}
+
+bool native_line_height(const FontSpec&, float, float*) { return false; }
+
+}  // namespace raster
+#endif
 
 }  // namespace kumiko

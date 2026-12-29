@@ -16,6 +16,7 @@
 #include "kumikokit/app.h"
 #include "kumikokit/canvas.h"
 #include "kumikokit/events.h"
+#include "kumikokit/file_dialog.h"
 #include "kumikokit/measure.h"
 #include "kumikokit/theme.h"
 #include "kumikokit/ui/button.h"
@@ -205,6 +206,7 @@ class ToolbarView final : public View {
   ToolbarView() {
     tools_ = {{1, "New", 62, false, ToolIcon::New},
               {2, "Open", 62, false, ToolIcon::Open},
+              {5, "Save As", 78, false, ToolIcon::Save},
               {3, "Refresh", 76, false, ToolIcon::Refresh},
               {4, "Grid", 62, true, ToolIcon::Grid}};
   }
@@ -341,6 +343,7 @@ class ToolbarView final : public View {
       case 2: return "Open specimen (Ctrl+O)";
       case 3: return "Refresh preview (F5)";
       case 4: return "Toggle grid view";
+      case 5: return "Save As (native dialog)";
       default: return "";
     }
   }
@@ -1060,6 +1063,7 @@ class FormPage final : public View {
       auto field = std::make_unique<TextField>();
       field->set_text(value);
       TextField* raw = add_child(std::move(field));
+      raw->set_accessible_name(caption);
       fields_.push_back({label, raw});
     };
     if (kind == Kind::Connection) {
@@ -1329,6 +1333,55 @@ class GalleryContent final : public View {
     if (callbacks_.status) callbacks_.status(std::move(text));
   }
 
+  enum class DocPhase { Ready, Connecting, Error, Disconnected };
+  struct DocTab {
+    std::string id;
+    std::string title;
+    DocPhase phase = DocPhase::Disconnected;
+  };
+
+  std::vector<TabStrip::Item> doc_tab_items() const {
+    std::vector<TabStrip::Item> items;
+    items.reserve(doc_tabs_.size());
+    for (const DocTab& tab : doc_tabs_)
+      items.push_back({tab.id, tab.title});
+    return items;
+  }
+
+  void apply_doc_tab_marks() {
+    if (!tab_strip_) return;
+    const ThemeColors& t = palette();
+    for (const DocTab& tab : doc_tabs_) {
+      Color color = t.text_disabled;
+      const char* text = "disconnected";
+      switch (tab.phase) {
+        case DocPhase::Ready:
+          color = Color::rgb(44, 140, 74);
+          text = "ready";
+          break;
+        case DocPhase::Connecting:
+          color = t.accent;
+          text = "connecting";
+          break;
+        case DocPhase::Error:
+          color = t.danger;
+          text = "error";
+          break;
+        case DocPhase::Disconnected:
+          break;
+      }
+      tab_strip_->set_mark(
+          tab.id,
+          [color](Canvas& c, const Rect& r, Color) {
+            const float cx = r.x + r.w * 0.5f;
+            const float cy = r.y + r.h * 0.5f;
+            c.fill_rounded_rect({cx - 3.0f, cy - 3.0f, 6.0f, 6.0f}, 3.0f,
+                                color);
+          },
+          text);
+    }
+  }
+
   // --- Buttons card ------------------------------------------------------
   void build_buttons() {
     buttons_group_ = add_group("Buttons & States");
@@ -1417,6 +1470,7 @@ class GalleryContent final : public View {
       tf->set_enabled(enabled);
       if (password) tf->set_password(true);
       TextField* raw = text_group_->add_child(std::move(tf));
+      raw->set_accessible_name(caption);
       raw->set_on_submit([this](const std::string& text) {
         status("Submit: " + text);
       });
@@ -1744,16 +1798,20 @@ class GalleryContent final : public View {
 
     tab_subhead_ = add_label(toolbar_tabs_group_, "DOCUMENT TAB STRIP",
                              10.5f, true, true);
-    doc_tabs_ = {"Connection", "Server monitoring", "Keys", "Logs"};
+    doc_tabs_ = {{"doc-1", "Connection", DocPhase::Ready},
+                 {"doc-2", "Server monitoring", DocPhase::Connecting},
+                 {"doc-3", "Keys", DocPhase::Error},
+                 {"doc-4", "Logs", DocPhase::Disconnected}};
     tab_strip_ = toolbar_tabs_group_->add_child(std::make_unique<TabStrip>());
     tab_strip_->set_accessible_name("Document tabs");
-    tab_strip_->set_items(doc_tabs_);
+    tab_strip_->set_tabs(doc_tab_items());
+    apply_doc_tab_marks();
     tab_strip_->set_on_changed([this](int index) {
       status("Document tab: " + tab_strip_->title(index));
     });
     tab_strip_->set_on_close([this](int index) {
       if (index < 0 || index >= static_cast<int>(doc_tabs_.size())) return;
-      const std::string title = doc_tabs_[index];
+      const std::string title = doc_tabs_[static_cast<size_t>(index)].title;
       const int old_selected = tab_strip_->selected();
       doc_tabs_.erase(doc_tabs_.begin() + index);
       int next_selected = old_selected;
@@ -1765,19 +1823,25 @@ class GalleryContent final : public View {
         next_selected =
             std::min(index, static_cast<int>(doc_tabs_.size()) - 1);
       }
-      tab_strip_->set_items(doc_tabs_, next_selected);
+      tab_strip_->set_tabs(doc_tab_items(), next_selected);
+      apply_doc_tab_marks();
       status("Closed document tab: " + title);
     });
     tab_strip_->set_on_add([this] {
-      doc_tabs_.push_back("Untitled " + std::to_string(next_doc_tab_++));
-      tab_strip_->set_items(doc_tabs_,
-                            static_cast<int>(doc_tabs_.size()) - 1);
+      doc_tabs_.push_back(
+          {"doc-" + std::to_string(next_doc_tab_id_++),
+           "Untitled " + std::to_string(next_doc_tab_++),
+           DocPhase::Disconnected});
+      tab_strip_->set_tabs(doc_tab_items(),
+                           static_cast<int>(doc_tabs_.size()) - 1);
+      apply_doc_tab_marks();
       status("Added document tab: " +
              tab_strip_->title(tab_strip_->selected()));
     });
     tab_strip_->set_on_context([this](int index, Point point) {
       if (index >= 0 && index < static_cast<int>(doc_tabs_.size()))
-        status("Document tab context: " + doc_tabs_[index]);
+        status("Document tab context: " +
+               doc_tabs_[static_cast<size_t>(index)].title);
       if (callbacks_.open_context_menu) callbacks_.open_context_menu(point);
     });
     tab_hint_ = add_label(
@@ -1884,8 +1948,9 @@ class GalleryContent final : public View {
   Label* tab_subhead_ = nullptr;
   TabStrip* tab_strip_ = nullptr;
   Label* tab_hint_ = nullptr;
-  std::vector<std::string> doc_tabs_;
+  std::vector<DocTab> doc_tabs_;
   int next_doc_tab_ = 1;
+  int next_doc_tab_id_ = 5;
 };
 
 // --- Root shell ------------------------------------------------------------
@@ -1897,6 +1962,30 @@ class GalleryShell final : public View {
   std::function<void()> on_native_confirm_dialog;
 
   GalleryShell() { build(); }
+  ~GalleryShell() override { *alive_ = false; }
+
+  void save_as() {
+    SaveFileDialogOptions options;
+    options.title = "Save File";
+    options.initial_file = "untitled.txt";
+    options.filters.push_back({"Text files", {"*.txt"}});
+    options.default_extension = ".txt";
+    set_status("Save As...");
+    const std::shared_ptr<bool> alive = alive_;
+    show_save_file_dialog(
+        options, [this, alive](FileDialogResult result) {
+          if (!*alive) return;
+          if (!result.error.empty()) {
+            set_status("Save failed: " + result.error);
+          } else if (result.path.empty()) {
+            set_status("Save canceled");
+          } else if (result.overwrite_unprompted) {
+            set_status("Save As: " + result.path + " (existing file)");
+          } else {
+            set_status("Save As: " + result.path);
+          }
+        });
+  }
 
   // Re-creates the subtree after a theme swap: construction-time palette
   // reads (dim label colors, legend/background colors, text base styles)
@@ -1928,6 +2017,8 @@ class GalleryShell final : public View {
         set_status("Toolbar: New");
       } else if (id == 2) {
         set_status("Toolbar: Open");
+      } else if (id == 5) {
+        save_as();
       } else {
         set_status("Toolbar: Refresh");
       }
@@ -2030,6 +2121,7 @@ class GalleryShell final : public View {
     if (tooltip_ && tooltip_->visible()) tooltip_->set_visible(false);
   }
 
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   ToolbarView* toolbar_ = nullptr;
   SidebarView* sidebar_ = nullptr;
   ScrollView* scroll_ = nullptr;
@@ -2068,6 +2160,7 @@ int main() {
     file.title = "File";
     file.add({.id = 1, .label = "New"});
     file.add({.id = 2, .label = "Open"});
+    file.add({.id = 4, .label = "Save As..."});
     file.add(MenuItem::make_separator());
     file.add({.id = 3, .label = "Quit", .shortcut = "Ctrl+Q"});
     Menu edit;
@@ -2131,6 +2224,7 @@ int main() {
     switch (id) {
       case 1: shell_raw->set_status("Menu: New"); break;
       case 2: shell_raw->set_status("Menu: Open"); break;
+      case 4: shell_raw->save_as(); break;
       case 3: w->close(); break;
       case 10: shell_raw->set_status("Status copied"); break;
       case 11: shell_raw->set_status("Ready at your service"); break;

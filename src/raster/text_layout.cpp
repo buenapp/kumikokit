@@ -329,7 +329,8 @@ uint32_t Layout::caret_pos_for(Point p) const {
     while (li + 1 < lines_.size() && lines_[li + 1].y <= p.y) ++li;
   }
   const Line& line = lines_[li];
-  if (p.x <= 0) return line.glyph_start;
+  // An empty hard line has only its newline glyph; its caret is before it.
+  if (p.x <= 0 || line.fragments.empty()) return line.glyph_start;
 
   for (size_t fi : line.fragments) {
     const Fragment& f = fragments_[fi];
@@ -350,6 +351,12 @@ uint32_t Layout::caret_pos_for(Point p) const {
     return f.glyph_start + f.glyph_count;
   }
   return line.glyph_start + line.glyph_count;
+}
+
+uint32_t Layout::byte_offset_for_glyph(uint32_t glyph) const {
+  if (glyph >= clusters_.size())
+    return static_cast<uint32_t>(all_text_.size());
+  return clusters_[glyph].byte_offset;
 }
 
 std::vector<const Fragment*> Layout::fragments_at(Point p) const {
