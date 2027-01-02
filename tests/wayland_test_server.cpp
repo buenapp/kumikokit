@@ -1,6 +1,8 @@
 #include "wayland_test_server.h"
 
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -8,12 +10,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -36,6 +43,7 @@ constexpr char kKeymap[] = R"(xkb_keymap {
 )";
 
 struct SurfaceState;
+struct OfferState;
 
 // Used by the server thread only, except where atomic.
 struct State {
@@ -45,6 +53,8 @@ struct State {
   SurfaceState* focused = nullptr;
   wl_resource* keyboard = nullptr;
   wl_resource* text_input = nullptr;
+  wl_resource* data_device = nullptr;
+  int data_device_version = 3;
   uint32_t serial = 0;
   uint64_t next_index = 0;
   int command_fd = -1;
@@ -52,8 +62,27 @@ struct State {
   std::atomic<int> windows_shown{0};
   std::mutex titles_mutex;
   std::map<uint64_t, std::string> titles;
+  std::mutex drag_mutex;
+  std::vector<std::shared_ptr<OfferState>> offers;
+  std::mutex command_mutex;
+  std::deque<std::function<void()>> drag_commands;
+  SurfaceState* drag_surface = nullptr;
+  std::shared_ptr<OfferState> drag_offer;
+  double drag_x = 0;
+  double drag_y = 0;
+  uint32_t drag_time = 0;
+  bool drag_active = false;
 };
 State g;
+
+struct OfferState {
+  wl_resource* resource = nullptr;
+  std::vector<DragMime> payloads;
+  DragMode mode = DragMode::kNormal;
+  uint32_t delay_ms = 0;
+  std::vector<int> held_fds;
+  DragOfferRecord record;
+};
 
 struct SurfaceState {
   wl_resource* resource = nullptr;
@@ -333,6 +362,182 @@ const struct zwp_text_input_manager_v3_interface kTextInputManager = {
         },
 };
 
+// --- Data device and drag source -------------------------------------------
+
+bool write_all_fd(int fd, const char* data, size_t size) {
+  while (size > 0) {
+    const ssize_t n = write(fd, data, size);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    data += n;
+    size -= static_cast<size_t>(n);
+  }
+  return true;
+}
+
+void write_drag_payload(std::string data, DragMode mode, uint32_t delay_ms,
+                        int fd) {
+  sigset_t pipe_signal;
+  sigemptyset(&pipe_signal);
+  sigaddset(&pipe_signal, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &pipe_signal, nullptr);
+  if (mode == DragMode::kSlow) {
+    constexpr size_t kChunk = 1024;
+    size_t offset = 0;
+    while (offset < data.size()) {
+      if (delay_ms)
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+      const size_t n = std::min(kChunk, data.size() - offset);
+      if (!write_all_fd(fd, data.data() + offset, n)) break;
+      offset += n;
+    }
+  } else {
+    write_all_fd(fd, data.data(), data.size());
+  }
+  ::close(fd);
+}
+
+void offer_destroyed(wl_resource* resource) {
+  auto* state = static_cast<OfferState*>(wl_resource_get_user_data(resource));
+  if (!state) return;
+  std::vector<int> held;
+  {
+    std::lock_guard<std::mutex> lock(g.drag_mutex);
+    state->record.destroyed = true;
+    state->resource = nullptr;
+    held.swap(state->held_fds);
+  }
+  for (int fd : held) ::close(fd);
+}
+
+const struct wl_data_offer_interface kDataOffer = {
+    .accept =
+        [](wl_client*, wl_resource* resource, uint32_t serial,
+           const char* mime_type) {
+          auto* state =
+              static_cast<OfferState*>(wl_resource_get_user_data(resource));
+          if (!state) return;
+          std::lock_guard<std::mutex> lock(g.drag_mutex);
+          state->record.accepted_called = true;
+          state->record.accept_serial = serial;
+          state->record.accepted_null = mime_type == nullptr;
+          state->record.accepted_mime = mime_type ? mime_type : "";
+          state->record.accepted_history.push_back(
+              mime_type ? mime_type : "");
+        },
+    .receive =
+        [](wl_client*, wl_resource* resource, const char* mime_type,
+           int32_t fd) {
+          auto* state =
+              static_cast<OfferState*>(wl_resource_get_user_data(resource));
+          if (!state) {
+            ::close(fd);
+            return;
+          }
+          std::string data;
+          bool found = false;
+          DragMode mode = DragMode::kNormal;
+          uint32_t delay_ms = 0;
+          {
+            std::lock_guard<std::mutex> lock(g.drag_mutex);
+            state->record.receive_called = true;
+            ++state->record.receive_count;
+            state->record.received_mime = mime_type ? mime_type : "";
+            for (const DragMime& entry : state->payloads) {
+              if (entry.mime == state->record.received_mime) {
+                data = entry.data;
+                found = true;
+                break;
+              }
+            }
+            mode = state->mode;
+            delay_ms = state->delay_ms;
+            if (found && mode == DragMode::kNever) {
+              state->held_fds.push_back(fd);
+              return;
+            }
+          }
+          if (!found) {
+            ::close(fd);
+            return;
+          }
+          try {
+            std::thread(write_drag_payload, std::move(data), mode, delay_ms,
+                        fd)
+                .detach();
+          } catch (const std::system_error&) {
+            ::close(fd);
+          }
+        },
+    .destroy = destroy_resource,
+    .finish =
+        [](wl_client*, wl_resource* resource) {
+          auto* state =
+              static_cast<OfferState*>(wl_resource_get_user_data(resource));
+          if (!state) return;
+          std::lock_guard<std::mutex> lock(g.drag_mutex);
+          state->record.finish_called = true;
+        },
+    .set_actions =
+        [](wl_client*, wl_resource* resource, uint32_t dnd_actions,
+           uint32_t preferred_action) {
+          auto* state =
+              static_cast<OfferState*>(wl_resource_get_user_data(resource));
+          if (!state) return;
+          const uint32_t action =
+              (dnd_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) &&
+                      preferred_action ==
+                          WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+                  ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+                  : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+          {
+            std::lock_guard<std::mutex> lock(g.drag_mutex);
+            state->record.set_actions_called = true;
+            state->record.dnd_actions = dnd_actions;
+            state->record.preferred_action = preferred_action;
+            state->record.actions_history.push_back(dnd_actions);
+            state->record.preferred_actions_history.push_back(
+                preferred_action);
+            state->record.action_sent = action;
+            state->record.action_history.push_back(action);
+          }
+          if (resource &&
+              wl_resource_get_version(resource) >= 3)
+            wl_data_offer_send_action(resource, action);
+        },
+};
+
+const struct wl_data_device_interface kDataDevice = {
+    .start_drag = [](wl_client*, wl_resource*, wl_resource*, wl_resource*,
+                     wl_resource*, uint32_t) {},
+    .set_selection =
+        [](wl_client*, wl_resource*, wl_resource*, uint32_t) {},
+    .release = destroy_resource,
+};
+
+const struct wl_data_source_interface kDataSource = {
+    .offer = [](wl_client*, wl_resource*, const char*) {},
+    .destroy = destroy_resource,
+    .set_actions = [](wl_client*, wl_resource*, uint32_t) {},
+};
+
+const struct wl_data_device_manager_interface kDataDeviceManager = {
+    .create_data_source =
+        [](wl_client* client, wl_resource* self, uint32_t id) {
+          create(client, &wl_data_source_interface, version_of(self), id,
+                 &kDataSource);
+        },
+    .get_data_device =
+        [](wl_client* client, wl_resource* self, uint32_t id,
+           wl_resource*) {
+          create(client, &wl_data_device_interface, version_of(self), id,
+                 &kDataDevice, &g.data_device);
+        },
+#ifdef WL_DATA_DEVICE_MANAGER_RELEASE_SINCE_VERSION
+    .release = destroy_resource,
+#endif
+};
+
 SurfaceState* find_surface(uint32_t index) {
   for (SurfaceState* s : g.surfaces)
     if (s->index == index) return s;
@@ -425,6 +630,7 @@ enum class CommandKind : uint8_t {
   kRefocus,
   kBlur,
   kClose,
+  kDrag,
 };
 
 struct Command {
@@ -439,6 +645,14 @@ void post(CommandKind kind, uint32_t arg = 0) {
     abort();
 }
 
+void post_drag(std::function<void()> fn) {
+  {
+    std::lock_guard<std::mutex> lock(g.command_mutex);
+    g.drag_commands.push_back(std::move(fn));
+  }
+  post(CommandKind::kDrag);
+}
+
 template <const wl_interface* kType, const auto* kHandlers>
 void add_global(int version) {
   wl_global_create(g.display, kType, version, nullptr,
@@ -449,7 +663,7 @@ void add_global(int version) {
 
 }  // namespace
 
-bool start() {
+bool start(int data_device_manager_version) {
   int client_fds[2];
   int command_fds[2];
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, client_fds) != 0 ||
@@ -458,9 +672,13 @@ bool start() {
   g.display = wl_display_create();
   if (!g.display || !wl_client_create(g.display, client_fds[0])) return false;
   wl_display_init_shm(g.display);
+  g.data_device_version =
+      std::clamp(data_device_manager_version, 1, 3);
   add_global<&wl_compositor_interface, &kCompositor>(4);
   add_global<&xdg_wm_base_interface, &kWmBase>(1);
   add_global<&zwp_text_input_manager_v3_interface, &kTextInputManager>(1);
+  add_global<&wl_data_device_manager_interface, &kDataDeviceManager>(
+      g.data_device_version);
   wl_global_create(g.display, &wl_seat_interface, 5, nullptr,
                    [](wl_client* client, void*, uint32_t v, uint32_t id) {
                      wl_resource* seat =
@@ -491,6 +709,17 @@ bool start() {
           case CommandKind::kClose: {
             SurfaceState* s = find_surface(command.arg);
             if (s && s->toplevel) xdg_toplevel_send_close(s->toplevel);
+            break;
+          }
+          case CommandKind::kDrag: {
+            std::function<void()> fn;
+            {
+              std::lock_guard<std::mutex> lock(g.command_mutex);
+              if (g.drag_commands.empty()) break;
+              fn = std::move(g.drag_commands.front());
+              g.drag_commands.pop_front();
+            }
+            fn();
             break;
           }
         }
@@ -528,6 +757,94 @@ void blur() { post(CommandKind::kBlur); }
 
 void close_window(int index) {
   post(CommandKind::kClose, static_cast<uint32_t>(index));
+}
+
+void drag_enter(int surface_index, double x, double y,
+                std::vector<DragMime> offers, DragMode mode,
+                uint32_t delay_ms) {
+  post_drag([surface_index, x, y, offers = std::move(offers), mode,
+             delay_ms] {
+    SurfaceState* surface = find_surface(static_cast<uint32_t>(surface_index));
+    if (!surface || !surface->resource || !g.data_device) return;
+    wl_client* client = wl_resource_get_client(g.data_device);
+    const int version =
+        std::min(wl_resource_get_version(g.data_device), 3);
+    auto state = std::make_shared<OfferState>();
+    state->payloads = offers;
+    state->mode = mode;
+    state->delay_ms = delay_ms;
+    wl_resource* offer = wl_resource_create(
+        client, &wl_data_offer_interface, version, 0);
+    if (!offer) return;
+    state->resource = offer;
+    wl_resource_set_implementation(offer, &kDataOffer, state.get(),
+                                   offer_destroyed);
+    {
+      std::lock_guard<std::mutex> lock(g.drag_mutex);
+      g.offers.push_back(state);
+    }
+    wl_data_device_send_data_offer(g.data_device, offer);
+    for (const DragMime& entry : offers)
+      wl_data_offer_send_offer(offer, entry.mime.c_str());
+    if (version >= 3)
+      wl_data_offer_send_source_actions(
+          offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    wl_data_device_send_enter(g.data_device, ++g.serial, surface->resource,
+                              wl_fixed_from_double(x),
+                              wl_fixed_from_double(y), offer);
+    g.drag_active = true;
+    g.drag_surface = surface;
+    g.drag_offer = state;
+    g.drag_x = x;
+    g.drag_y = y;
+    g.drag_time = 0;
+    wl_display_flush_clients(g.display);
+  });
+}
+
+void drag_motion(double x, double y) {
+  post_drag([x, y] {
+    if (!g.drag_active || !g.data_device) return;
+    g.drag_x = x;
+    g.drag_y = y;
+    wl_data_device_send_motion(g.data_device, ++g.drag_time,
+                               wl_fixed_from_double(x),
+                               wl_fixed_from_double(y));
+    wl_display_flush_clients(g.display);
+  });
+}
+
+void drag_leave() {
+  post_drag([] {
+    if (!g.drag_active || !g.data_device) return;
+    wl_data_device_send_leave(g.data_device);
+    g.drag_active = false;
+    g.drag_surface = nullptr;
+    g.drag_offer.reset();
+    wl_display_flush_clients(g.display);
+  });
+}
+
+void drag_drop() {
+  post_drag([] {
+    if (!g.drag_active || !g.data_device) return;
+    wl_data_device_send_drop(g.data_device);
+    g.drag_active = false;
+    g.drag_surface = nullptr;
+    g.drag_offer.reset();
+    wl_display_flush_clients(g.display);
+  });
+}
+
+size_t drag_offer_count() {
+  std::lock_guard<std::mutex> lock(g.drag_mutex);
+  return g.offers.size();
+}
+
+DragOfferRecord drag_offer(size_t index) {
+  std::lock_guard<std::mutex> lock(g.drag_mutex);
+  if (index >= g.offers.size()) return {};
+  return g.offers[index]->record;
 }
 
 }  // namespace wayland_test_server

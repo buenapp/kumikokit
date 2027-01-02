@@ -67,6 +67,7 @@ void TextField::set_enabled(bool enabled) {
 
 void TextField::set_password(bool password) {
   if (password_ == password) return;
+  if (password && composing_) ime_composition_cancel();
   password_ = password;
   scroll_to_caret();
   a11y::notify(*this, a11y::Change::Password | a11y::Change::Value |

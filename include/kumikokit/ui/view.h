@@ -6,6 +6,7 @@
 
 #include "kumikokit/a11y.h"
 #include "kumikokit/cursor.h"
+#include "kumikokit/drop.h"
 #include "kumikokit/geometry.h"
 
 namespace kumiko {
@@ -59,6 +60,10 @@ class View {
   void set_bounds(const Rect& r);
   const Rect& bounds() const { return bounds_; }
   Size size() const { return {bounds_.w, bounds_.h}; }
+  // Intersection of this view's local bounds with its ancestors' clips, in
+  // view-local logical coordinates. A view inside a ScrollView gets its
+  // viewport-visible rectangle here.
+  Rect visible_rect() const;
   // Places children, then recurses. Called top-down by the root after
   // resizes; containers override and call View::layout() at the end.
   virtual void layout();
@@ -104,7 +109,8 @@ class View {
   // Visible along with every ancestor.
   bool shown() const;
   // Hiding ends the focus, hover and press held in the subtree: the views get
-  // on_blur, Leave and a release outside their bounds.
+  // on_blur, Leave and a release outside their bounds. A target hidden while a
+  // drop read is pending gets one on_drag_leave when hidden.
   void set_visible(bool v);
 
   // Events -----------------------------------------------------------------
@@ -115,6 +121,19 @@ class View {
   virtual bool on_key(const KeyEvent&) { return false; }
   // Root fallback for keys the focused view did not handle (menu bar F10).
   virtual bool on_root_key(const KeyEvent&) { return false; }
+
+  // Drag and drop. accepts_drop receives a view-local position and is called
+  // on every move, so keep it cheap; None passes the question to the parent
+  // and an answer the drag does not offer counts as None. Positions in the
+  // drag callbacks are view-local. Enter, moves, then exactly one of leave
+  // or drop.
+  virtual DropKind accepts_drop(const DragInfo&) const {
+    return DropKind::None;
+  }
+  virtual void on_drag_enter(const DragInfo&) {}
+  virtual void on_drag_move(const DragInfo&) {}
+  virtual void on_drag_leave() {}
+  virtual void on_drop(const DropEvent&) {}
 
   // Pointer shape requested while this view is hovered or has the mouse
   // grab. SplitView returns a resize shape over its divider strip.

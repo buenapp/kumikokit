@@ -26,6 +26,11 @@ class TextView : public View {
   const text::Layout& layout_data() const { return layout_; }
 
   void set_base_style(FontSpec font, Color color);
+  // Tab stops in the layout (default 4). Values below 1 are ignored; setting
+  // the same value does nothing. A new value relayouts and keeps the text,
+  // selection and highlights.
+  void set_tab_width(int width);
+  int tab_width() const { return layout_.tab_width(); }
   void set_selectable(bool selectable);
   void set_on_link_clicked(std::function<void(std::string_view href)> cb);
   // Fires on the left-button release of a plain click: press and release
@@ -39,11 +44,41 @@ class TextView : public View {
   // Test seam; defaults to the platform clipboard.
   void set_clipboard(Clipboard* clipboard) { clipboard_ = clipboard; }
 
+  // Caret-index range [begin, end) for set_highlights().
+  struct Range {
+    uint32_t begin = 0;
+    uint32_t end = 0;
+  };
+
   // Selection as normalized caret indices [begin, end).
   std::pair<uint32_t, uint32_t> selection() const;
   std::string selected_text() const;
   void select_all();
   void clear_selection();
+  // Sets the selection from caret indices [begin, end), the same unit as
+  // selection(). Endpoints clamp to the text, inverted ranges normalize,
+  // and an empty range clears the selection. Ignored when not selectable
+  // or during a mouse drag.
+  void set_selection(uint32_t begin, uint32_t end);
+  // Sets highlight caret ranges [begin, end), the same unit as selection().
+  // Endpoints clamp to the text, inverted ranges normalize, and empty
+  // ranges are ignored. current is an index into ranges as passed (or -1)
+  // and uses the current-match theme color. Highlights draw behind the
+  // selection and text, show without focus, and setting the same normalized
+  // list and current again does not repaint.
+  void set_highlights(std::vector<Range> ranges, int current = -1);
+  // Removes all highlights.
+  void clear_highlights();
+  // Test seam: highlight ranges considered and clusters measured since the
+  // last reset.
+  size_t highlight_range_visits() const { return highlight_range_visits_; }
+  size_t highlight_cluster_measures() const {
+    return highlight_cluster_measures_;
+  }
+  void reset_highlight_counters() {
+    highlight_range_visits_ = 0;
+    highlight_cluster_measures_ = 0;
+  }
 
   float preferred_height_for_width(float width) const override;
   void layout() override;
@@ -70,6 +105,12 @@ class TextView : public View {
   std::string armed_href_;  // link under the mouse-down, fires on up
   std::function<void(std::string_view)> on_link_;
   std::function<void(size_t)> on_click_;
+  std::vector<std::pair<uint32_t, uint32_t>> highlight_ranges_;
+  bool has_current_highlight_ = false;
+  uint32_t current_highlight_begin_ = 0;
+  uint32_t current_highlight_end_ = 0;
+  size_t highlight_range_visits_ = 0;
+  size_t highlight_cluster_measures_ = 0;
   Clipboard* clipboard_ = nullptr;
 };
 

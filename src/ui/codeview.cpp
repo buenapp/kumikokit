@@ -24,13 +24,31 @@ void CodeView::set_runs(std::vector<text::Run> runs) {
 void CodeView::set_plain_text(std::string text) {
   const FontSpec font = layout_.base_font();
   const Color color = layout_.base_color();
-  set_runs({{std::move(text), {font, color, false, {}}}});
+  set_runs({{std::move(text),
+             {font, color, false, {}, std::nullopt, false}}});
 }
 
 void CodeView::set_base_style(FontSpec font, Color color) {
   layout_.set_base_style(font, color);
   laid_view_width_ = -1;
   laid_code_width_ = -1;
+  invalidate();
+}
+
+void CodeView::set_tab_width(int width) {
+  if (width < 1 || width == layout_.tab_width()) return;
+  const float old_view_width = laid_view_width_;
+  const float old_code_width = laid_code_width_;
+  layout_.set_tab_width(width);
+  if (old_view_width >= 0.0f && old_view_width == size().w &&
+      old_code_width >= 0.0f) {
+    laid_view_width_ = old_view_width;
+    laid_code_width_ = old_code_width;
+  } else {
+    laid_view_width_ = -1;
+    laid_code_width_ = -1;
+    if (size().w > 0.0f) ensure_layout(size().w);
+  }
   invalidate();
 }
 
@@ -103,7 +121,8 @@ void CodeView::clear_selection() {
 
 FontSpec CodeView::number_font() const {
   const FontSpec base = layout_.base_font();
-  return {std::max(9.0f, base.size - 1.0f), false, true};
+  return {std::max(9.0f, base.size - 1.0f), false, true, false,
+          base.family};
 }
 
 int CodeView::digits_for_lines() const {
@@ -176,6 +195,7 @@ void CodeView::on_paint(Canvas& canvas) {
   }
 
   const Point origin{code_x(), padding_};
+  layout_.draw_backgrounds(canvas, origin);
   auto [b, e] = selection();
   if (b != e)
     layout_.draw_selection(canvas, origin, b, e,

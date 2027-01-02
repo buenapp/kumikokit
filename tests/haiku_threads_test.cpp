@@ -1,9 +1,11 @@
-// Live test of the Haiku backend's threading: two windows, timers, posted
-// tasks and injected input, all expected on the thread that called run().
-// Needs a running app server.
+// Live test of the Haiku backend's threading and quit behavior, with two
+// windows, timers, posted tasks and injected input expected on the thread
+// that called run(). Needs a running app server.
 // Usage: haiku_threads_test [--screen]
 //   --screen also reads the presented pixels back from the display, so the
 //   test window must not be covered.
+//   --quit-close-handler, --quit-be-window, --quit-paint, --quit-timer,
+//   --quit-key and --close-last-window run one quit scenario each.
 
 #include <Application.h>
 #include <Bitmap.h>
@@ -116,6 +118,8 @@ struct TestWindow final : kumiko::WindowDelegate {
     if (delete_in_paint) window.reset();
     canvas.fill_rect({0, 0, size.w, size.h}, kumiko::Color::rgb(32, 96, 192));
     ++paints;
+    on_ui();
+    if (on_paint_hook) on_paint_hook();
   }
   void on_resize(kumiko::Size size) override {
     on_ui();
@@ -139,6 +143,7 @@ struct TestWindow final : kumiko::WindowDelegate {
   }
   void on_key(const kumiko::KeyEvent& e) override {
     on_ui();
+    if (on_key_hook) on_key_hook();
     if (e.kind == kumiko::KeyKind::Down && e.accel)
       shortcuts = shortcuts << 8 | static_cast<uint32_t>(e.vk);
     if (e.kind != kumiko::KeyKind::Char) return;
@@ -149,7 +154,9 @@ struct TestWindow final : kumiko::WindowDelegate {
   kumiko::IMETarget* ime_target() override { return focused; }
   bool on_close_requested() override {
     on_ui();
-    if (++close_requests == 1) return false;
+    ++close_requests;
+    if (close_handler) return close_handler();
+    if (close_requests == 1) return false;
     if (delete_on_close) window.reset();
     return true;
   }
@@ -158,18 +165,25 @@ struct TestWindow final : kumiko::WindowDelegate {
   FakeIme ime, other_ime;
   FakeIme* focused = &ime;
   std::function<void()> on_wheel;
+  std::function<bool()> close_handler;
+  std::function<void()> on_paint_hook;
+  std::function<void()> on_key_hook;
   bool delete_on_close = false;
   bool close_in_paint = false, delete_in_paint = false;
   std::vector<kumiko::MouseEvent> mouse;  // guarded by g_progress_mutex
   std::atomic<int> paints{0}, width{0}, height{0}, downs{0}, ups{0};
   std::atomic<int> chars{0}, out_of_order{0}, close_requests{0}, menu{0};
+  std::atomic<int> next_menu_calls{0}, next_menu{0}, menu_owner_alive{0};
+  std::atomic<int> menu_close_calls{0};
+  std::weak_ptr<int> menu_owner_weak;
   std::atomic<uint32_t> shortcuts{0};  // the last four, one byte each
   std::atomic<float> wheel{0};
 };
 
-bool wait_for(const std::function<bool()>& done) {
+bool wait_for(const std::function<bool()>& done,
+              std::chrono::milliseconds timeout = 5s) {
   std::unique_lock<std::mutex> lock(g_progress_mutex);
-  return g_progress.wait_for(lock, 5s, done);
+  return g_progress.wait_for(lock, timeout, done);
 }
 
 // Runs `read` on the UI thread and returns its result.
@@ -185,6 +199,26 @@ BWindow* find_window(const char* title) {
     if (w->Title() && !strcmp(w->Title(), title)) return w;
   return nullptr;
 }
+
+// A window opened through the Be API directly, not through Kumiko.
+class RefusingBWindow final : public BWindow {
+ public:
+  RefusingBWindow(const char* title, std::atomic<int>& requests,
+                  std::atomic<bool>& allow)
+      : BWindow(BRect(420, 90, 620, 190), title, B_TITLED_WINDOW,
+                B_ASYNCHRONOUS_CONTROLS),
+        requests_(requests),
+        allow_(allow) {}
+
+  bool QuitRequested() override {
+    ++requests_;
+    return allow_.load();
+  }
+
+ private:
+  std::atomic<int>& requests_;
+  std::atomic<bool>& allow_;
+};
 
 BMessage key_message(char c, int32 modifiers) {
   BMessage msg(B_KEY_DOWN);
@@ -657,8 +691,9 @@ void check_click_counts(TestWindow& t, BWindow* window, BView* view) {
 }
 
 // Runs on its own thread and drives the windows like the system would.
-void drive(TestWindow& a, TestWindow& b, bool check_screen) {
+void drive(TestWindow& a, TestWindow& b, TestWindow& c, bool check_screen) {
   CHECK(wait_for([&] { return a.paints > 0 && b.paints > 0; }));
+  CHECK(wait_for([&] { return c.paints > 0; }));
   BWindow* wa = find_window("kk threads a");
   BWindow* wb = find_window("kk threads b");
   CHECK(wa && wb);
@@ -721,7 +756,22 @@ void drive(TestWindow& a, TestWindow& b, bool check_screen) {
   BMessage menu('kkmc');
   menu.AddInt32("id", 7);
   to_a.SendMessage(&menu);
-  CHECK(wait_for([&] { return a.menu == 7; }));
+  CHECK(wait_for([&] { return a.menu == 7 && a.menu_owner_alive == 1; }));
+  BMessage next_menu('kkmc');
+  next_menu.AddInt32("id", 8);
+  to_a.SendMessage(&next_menu);
+  CHECK(wait_for([&] { return a.next_menu_calls == 1 && a.next_menu == 8; }));
+  CHECK(ask([&] { return a.menu_owner_weak.expired(); }));
+
+  BWindow* wc = find_window("kk threads menu close");
+  CHECK(wc != nullptr);
+  if (wc) {
+    BMessage close_menu('kkmc');
+    close_menu.AddInt32("id", 9);
+    BMessenger(wc).SendMessage(&close_menu);
+  }
+  CHECK(wait_for([&] { return c.menu_close_calls == 1; }));
+  CHECK(wait_for([] { return find_window("kk threads menu close") == nullptr; }));
 
   if (wa->Lock()) {
     wa->ResizeTo(499, 399);
@@ -776,10 +826,165 @@ void drive(TestWindow& a, TestWindow& b, bool check_screen) {
 
   CHECK(wait_for([] { return g_ticks > 10; }));
 
-  // quit() asks the remaining window, which vetoes once.
-  kumiko::quit();
+  // A system quit request asks the remaining window once; the refusal keeps
+  // the app running and working.
+  const int a_chars = a.chars;
+  be_app->PostMessage(B_QUIT_REQUESTED);
   CHECK(wait_for([&] { return a.close_requests == 1; }));
+  CHECK(find_window("kk threads a") != nullptr);
+  send_key(to_view, static_cast<char>('a' + a_chars % 26));
+  CHECK(wait_for([&] { return a.chars == a_chars + 1; }));
+  CHECK(a.close_requests == 1);
+
+  // quit() from this second thread ends the app without asking that window
+  // again; calling it twice is the same.
   kumiko::quit();
+  kumiko::quit();
+}
+
+void notify_returned(std::atomic<bool>& returned) {
+  returned = true;
+  std::lock_guard<std::mutex> lock(g_progress_mutex);
+  g_progress.notify_all();
+}
+
+int run_quit_close_handler() {
+  std::atomic<bool> app_returned{false};
+  std::atomic<bool> allow{false};
+  TestWindow w("kk quit close handler");
+  w.close_handler = [&] {
+    if (w.close_requests == 1) {
+      kumiko::quit();
+      return false;
+    }
+    return allow.load();
+  };
+  w.window->show();
+  std::thread driver([&] {
+    CHECK(wait_for([&] { return w.paints > 0; }));
+    be_app->PostMessage(B_QUIT_REQUESTED);
+    const bool ended =
+        wait_for([&] { return app_returned.load(); }, 2000ms);
+    CHECK(ended);
+    if (!ended) {
+      allow = true;
+      kumiko::quit();
+    }
+    CHECK(w.close_requests == 1);
+  });
+  const int rc = kumiko::run();
+  notify_returned(app_returned);
+  driver.join();
+  CHECK(rc == 0);
+  CHECK(w.close_requests == 1);
+  return g_failures ? 1 : 0;
+}
+
+int run_quit_be_window() {
+  std::atomic<bool> app_returned{false};
+  std::atomic<int> be_requests{0};
+  std::atomic<bool> be_allow{false};
+  TestWindow host("kk quit be host");
+  host.close_handler = [] { return true; };
+  host.window->show();
+  RefusingBWindow* be_window =
+      new RefusingBWindow("kk quit be window", be_requests, be_allow);
+  be_window->Show();
+  std::thread driver([&] {
+    CHECK(wait_for([&] { return host.paints > 0; }));
+    kumiko::quit();
+    const bool ended =
+        wait_for([&] { return app_returned.load(); }, 2000ms);
+    CHECK(ended);
+    if (!ended) {
+      be_allow = true;
+      kumiko::quit();
+    }
+    CHECK(host.close_requests == 0);
+    CHECK(be_requests == 0);
+  });
+  const int rc = kumiko::run();
+  notify_returned(app_returned);
+  driver.join();
+  CHECK(rc == 0);
+  CHECK(host.close_requests == 0);
+  CHECK(be_requests == 0);
+  if (BWindow* still = find_window("kk quit be window")) {
+    if (still->Lock()) still->Quit();
+  }
+  return g_failures ? 1 : 0;
+}
+
+int run_quit_callback(const char* kind) {
+  std::atomic<bool> app_returned{false};
+  std::atomic<bool> allow{false};
+  std::atomic<bool> fired{false};
+  const std::string title = std::string("kk quit ") + kind;
+  TestWindow w(title.c_str());
+  w.close_handler = [&] { return allow.load(); };
+  const auto trigger = [&] {
+    if (!fired.exchange(true)) kumiko::quit();
+  };
+  if (!strcmp(kind, "paint")) w.on_paint_hook = trigger;
+  if (!strcmp(kind, "key")) w.on_key_hook = trigger;
+  w.window->show();
+  kumiko::TimerId timer = 0;
+  if (!strcmp(kind, "timer"))
+    timer = kumiko::set_timer(20ms, trigger, false);
+  std::thread driver([&] {
+    CHECK(wait_for(
+        [&] { return w.paints > 0 || app_returned.load(); }));
+    if (!strcmp(kind, "key")) {
+      BWindow* window = find_window(title.c_str());
+      CHECK(window != nullptr);
+      BView* view = nullptr;
+      if (window && window->Lock()) {
+        view = window->FindView("kumikokit_content");
+        window->Unlock();
+      }
+      CHECK(view != nullptr);
+      if (view) send_key(BMessenger(view), 'a');
+    }
+    const bool ended =
+        wait_for([&] { return app_returned.load(); }, 2000ms);
+    CHECK(ended);
+    if (!ended) {
+      allow = true;
+      kumiko::quit();
+    }
+    CHECK(w.close_requests == 0);
+  });
+  const int rc = kumiko::run();
+  if (timer) kumiko::cancel_timer(timer);
+  notify_returned(app_returned);
+  driver.join();
+  CHECK(rc == 0);
+  CHECK(w.close_requests == 0);
+  return g_failures ? 1 : 0;
+}
+
+int run_close_last_window() {
+  std::atomic<bool> app_returned{false};
+  TestWindow w("kk close last");
+  w.close_handler = [] { return true; };
+  w.window->show();
+  std::thread driver([&] {
+    CHECK(wait_for([&] { return w.paints > 0; }));
+    BWindow* window = find_window("kk close last");
+    CHECK(window != nullptr);
+    if (window) BMessenger(window).SendMessage(B_QUIT_REQUESTED);
+    const bool ended =
+        wait_for([&] { return app_returned.load(); }, 2000ms);
+    CHECK(ended);
+    CHECK(w.close_requests == 1);
+    if (!ended) kumiko::quit();
+  });
+  const int rc = kumiko::run();
+  notify_returned(app_returned);
+  driver.join();
+  CHECK(rc == 0);
+  CHECK(w.close_requests == 1);
+  return g_failures ? 1 : 0;
 }
 
 }  // namespace
@@ -789,13 +994,53 @@ int main(int argc, char** argv) {
   alarm(60);  // a deadlock ends the test instead of hanging it
   g_ui_thread = std::this_thread::get_id();
 
+  if (argc > 1) {
+    if (!strcmp(argv[1], "--quit-close-handler"))
+      return run_quit_close_handler();
+    if (!strcmp(argv[1], "--quit-be-window"))
+      return run_quit_be_window();
+    if (!strcmp(argv[1], "--quit-paint")) return run_quit_callback("paint");
+    if (!strcmp(argv[1], "--quit-timer")) return run_quit_callback("timer");
+    if (!strcmp(argv[1], "--quit-key")) return run_quit_callback("key");
+    if (!strcmp(argv[1], "--close-last-window"))
+      return run_close_last_window();
+  }
+
   TestWindow a("kk threads a"), b("kk threads b");
+  TestWindow c("kk threads menu close");
   b.delete_on_close = true;
+  c.close_handler = [] { return true; };
+  auto menu_owner = std::make_shared<int>(42);
+  a.menu_owner_weak = menu_owner;
+  kumiko::Window* a_window = a.window.get();
   kumiko::Menu file{"File", {}};
   file.add({7, "Do it"});
-  a.window->set_native_menu_bar({file}, [&](int id) {
+  a.window->set_native_menu_bar(
+      {file}, [owner = std::move(menu_owner), &a, a_window](int id) {
+        if (id != 7) return;
+        TestWindow* test = &a;
+        kumiko::Window* target = a_window;
+        std::weak_ptr<int>* check = &test->menu_owner_weak;
+        test->menu = id;
+        kumiko::Menu next{"File", {}};
+        next.add({8, "Next"});
+        target->set_native_menu_bar({next}, [test](int next_id) {
+          on_ui();
+          test->next_menu = next_id;
+          ++test->next_menu_calls;
+        });
+        test->menu_owner_alive = check->expired() ? 0 : 1;
+      });
+  kumiko::Window* c_window = c.window.get();
+  kumiko::Menu close_menu{"File", {}};
+  close_menu.add({9, "Close"});
+  c.window->set_native_menu_bar({close_menu}, [&c, c_window](int id) {
+    if (id != 9) return;
+    TestWindow* test = &c;
+    kumiko::Window* target = c_window;
+    ++test->menu_close_calls;
     on_ui();
-    a.menu = id;
+    target->close();
   });
 
   kumiko::set_timer(5ms, [&] {
@@ -806,13 +1051,14 @@ int main(int argc, char** argv) {
   }, true);
   a.window->show();
   b.window->show();
+  c.window->show();
 
   std::thread driver(
-      [&] { drive(a, b, argc > 1 && !strcmp(argv[1], "--screen")); });
+      [&] { drive(a, b, c, argc > 1 && !strcmp(argv[1], "--screen")); });
   CHECK(kumiko::run() == 0);
   driver.join();
 
-  CHECK(a.close_requests == 2);
+  CHECK(a.close_requests == 1);
   CHECK(g_wrong_thread == 0);
   printf("%d ticks, %d + %d paints, %d callbacks on a wrong thread\n",
          g_ticks.load(), a.paints.load(), b.paints.load(),

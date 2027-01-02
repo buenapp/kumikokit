@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -45,6 +47,23 @@ class RootView : public View {
   // continuing raw count is kept for later clicks.
   void dispatch_mouse_forwarded(const MouseEvent& e);
   bool dispatch_key(const KeyEvent& e);
+  // Drag and drop entry points for Widget (window-local positions). Modal
+  // dialogs, overlays and blocked input stop a drag. Returns the accepted
+  // kind from the target view, or None.
+  DropKind dispatch_drag(const DragInfo& info);
+  void dispatch_drag_leave();
+  // Delivers a drop to the active drag target (window-local event position).
+  void dispatch_drop(const DropEvent& event);
+  // Token API for platform backends with asynchronous drop reads. release
+  // freezes the active target and position without calling it and returns a
+  // nonzero token, or 0 when no target is active. When a target is frozen,
+  // *kind_out names the accepted kind. Exactly one of deliver, fail or
+  // discard finishes the token. deliver returns whether on_drop ran; fail
+  // sends on_drag_leave to a still-live target; discard sends nothing.
+  uint64_t release_drag_drop(DropKind* kind_out = nullptr);
+  bool deliver_drop(uint64_t token, const DropEvent& event);
+  void fail_drop(uint64_t token);
+  void discard_drop(uint64_t token);
   // Restarts click counting for this window when `view` was the last click
   // target: the next button press arrives with click_count 1 and following
   // presses count up from there. Another view target or button also
@@ -79,8 +98,9 @@ class RootView : public View {
 
   // Modal focus trap: unhandled keys fall through to it (the dialog
   // layer's Escape handling) and Tab traversal is confined to its
-  // subtree. DialogLayer sets/clears this on open/close.
-  void set_focus_trap(View* v) { focus_trap_ = v; }
+  // subtree. DialogLayer sets/clears this on open/close. Setting a trap
+  // ends an active drag.
+  void set_focus_trap(View* v);
   View* focus_trap() const { return focus_trap_; }
 
   // Internal: View destructor reports here so event/focus state never
@@ -88,8 +108,10 @@ class RootView : public View {
   void on_view_removed(View* v);
   // Internal: called before `v` is detached and when it is hidden. Ends the
   // press, hover and focus held in the subtree and tells the views, so none
-  // of them comes back pressed or highlighted. May delete `v`.
-  void release_subtree(View* v);
+  // of them comes back pressed or highlighted. A target hidden while a drop
+  // read is pending gets one on_drag_leave; removed targets are discarded
+  // silently. May delete `v`.
+  void release_subtree(View* v, bool hidden = false);
 
   // Marks the whole window damaged.
   void invalidate() override;
@@ -114,6 +136,18 @@ class RootView : public View {
   void update_cursor(CursorShape shape);
   bool update_held_space(const KeyEvent& e);
   int click_count_for(const MouseEvent& e, uint64_t target_id);
+  DropKind find_drop_target(const DragInfo& info, View** target,
+                            Point* local_position) const;
+  void clear_active_drag();
+  void cancel_active_drag();
+  void discard_pending_in(const View* v, bool hidden,
+                          std::vector<uint64_t>* leave_ids);
+
+  struct PendingDrop {
+    uint64_t view_id = 0;
+    DropKind kind = DropKind::None;
+    Point position;
+  };
 
   View* mouse_target_ = nullptr;  // implicit grab while a button is down
   uint64_t last_click_target_ = 0;
@@ -138,6 +172,12 @@ class RootView : public View {
   CursorShape cursor_shape_ = CursorShape::Default;
   std::function<void()> invalidate_cb_;
   std::function<void(CursorShape)> cursor_cb_;
+  uint64_t drag_target_id_ = 0;
+  DropKind drag_kind_ = DropKind::None;
+  Point drag_local_position_{};
+  DragInfo drag_info_{};
+  uint64_t next_drop_token_ = 0;
+  std::map<uint64_t, PendingDrop> pending_drops_;
   // Lets dispatch_key notice that a handler deleted this RootView.
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };

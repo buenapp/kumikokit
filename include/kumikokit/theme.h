@@ -44,6 +44,9 @@ struct ThemeColors {
   Color titlebar_bottom = Color::rgb(0x23, 0x49, 0x8c);
   Color titlebar_text = Color::rgb(0xff, 0xff, 0xff);
   Color danger = Color::rgb(0xd4, 0x37, 0x4a);
+  // Text highlight washes under glyphs, readable over light and dark fields.
+  Color text_highlight = Color::rgba(0xff, 0xd6, 0x40, 80);
+  Color text_highlight_current = Color::rgba(0xff, 0x96, 0x00, 112);
 };
 
 // The classic-modern palette proposed by the widget gallery: Win2000

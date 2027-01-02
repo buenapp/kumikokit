@@ -45,8 +45,16 @@ accessibility seams sit in per-platform backends.
   NSWorkspace, freedesktop themes on Unix, Haiku Tracker icon) with vector
   fallback.
 * **Vector rendering**: Blend2D-backed raster with a built-in text layout
-  engine, font probe list and no FreeType dependency. Native Direct2D,
-  Core Graphics and Haiku canvases are used for window painting by default.
+  engine, font probe list and no FreeType dependency. `FontSpec` can name a
+  font family or fallback list on X11/Wayland (through optional fontconfig),
+  Windows, macOS and Haiku. Native Direct2D, Core Graphics and Haiku canvases
+  are used for window painting by default; Blend2D builds on those systems
+  with the native canvas off support the default font only.
+
+## Blocks
+
+Specialist controls are supplied by optional [Blocks](docs/blocks.md). There
+are no Blocks yet.
 
 ## Platforms
 
@@ -62,7 +70,8 @@ accessibility seams sit in per-platform backends.
 
 Vendored dependencies: Blend2D and AsmJit (both zlib licensed) live under
 `third_party/`. No system font or toolkit libraries are required beyond the
-platform windowing/input stack.
+platform windowing/input stack; optional fontconfig enables named font
+families on X11 and Wayland.
 
 ```sh
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -75,8 +84,10 @@ ctest --test-dir build --output-on-failure
   `xkbcommon-x11` (plus `wayland-client`, `xkbcommon` and
   `wayland-protocols` when configuring with `-DKUMIKOKIT_WAYLAND=ON`).
   Optional `xcb-cursor` enables themed resize cursors on X11; optional
-  `xcb-xkb` enables detectable auto-repeat for held keys. A DejaVu Sans font is
-  used by the default UI text path.
+  `xcb-xkb` enables detectable auto-repeat for held keys. Optional `fontconfig`
+  enables named font families on X11 and Wayland; without it named families
+  fall back to the default UI font. A DejaVu Sans font is used by the default
+  UI text path.
 * **macOS**: requires the Xcode command line tools (Cocoa and CoreGraphics are
   system frameworks).
 * **Haiku**: requires `cmake` and `ninja` from `pkgman`; the default UI font is
@@ -101,7 +112,24 @@ ctest --test-dir build --output-on-failure
 headers and the `KumikoKit` CMake package config. Consumers can then use
 `find_package(KumikoKit)` and link `KumikoKit::kumikokit-core`. The installed
 config looks up the pkg-config modules the build linked, including optional
-`xcb-cursor` and `xcb-xkb` when they were used.
+`xcb-cursor`, `xcb-xkb` and `fontconfig` when they were used. See
+[docs/versioning.md](docs/versioning.md) for the version rule and CMake
+compatibility.
+
+For a source or `FetchContent` build the same target name works, while
+`kumikokit-core` remains available. Replace `<commit>` with a full commit hash
+so builds do not change on their own:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(kumikokit
+  GIT_REPOSITORY https://pacyworld.dev/buenapp/kumikokit.git
+  GIT_TAG <commit>)
+set(KUMIKOKIT_BUILD_TESTS OFF)
+set(KUMIKOKIT_BUILD_DEMOS OFF)
+FetchContent_MakeAvailable(kumikokit)
+target_link_libraries(my_app PRIVATE KumikoKit::kumikokit-core)
+```
 
 ## License
 

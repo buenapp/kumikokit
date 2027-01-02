@@ -11,6 +11,7 @@
 #include "kumikokit/measure.h"
 #include "kumikokit/text_layout.h"
 #include "kumikokit/theme.h"
+#include "highlight_ranges.h"
 #include "kumikokit/ui/root_view.h"
 #include "raster/text_clusters.h"
 #include "widget_style.h"
@@ -25,10 +26,7 @@ constexpr float kPadY = 6;
 constexpr float kWheelLinePx = 24;
 constexpr int kBlinkMs = 500;
 
-bool font_equal(const FontSpec& a, const FontSpec& b) {
-  return a.size == b.size && a.bold == b.bold && a.monospace == b.monospace &&
-         a.italic == b.italic;
-}
+bool font_equal(const FontSpec& a, const FontSpec& b) { return a == b; }
 
 uint32_t glyph_for_byte(std::string_view content, size_t byte) {
   size_t offset = 0;
@@ -67,6 +65,7 @@ float x_for_glyph_on_line(const text::Layout& layout, uint32_t line_index,
       continue;
     }
     if (glyph <= start) return f.bounds.x;
+    if (text::is_tab_fragment(f)) return f.bounds.x + f.bounds.w;
     const uint32_t local = glyph - start;
     size_t bytes = 0;
     uint32_t cluster = 0;
@@ -107,27 +106,39 @@ void draw_layout_text(Canvas& canvas, const text::Layout& layout, Point origin,
     const float baseline = origin.y + line.y + line.height * 0.8f;
     for (size_t fi : line.fragments) {
       const text::Fragment& f = fragments[fi];
+      if (text::is_tab_fragment(f)) continue;
       canvas.draw_text(f.text, {origin.x + f.bounds.x, baseline}, f.font,
                        color);
     }
   }
 }
 
-void draw_layout_selection(Canvas& canvas, const text::Layout& layout,
-                           Point origin, uint32_t glyph_begin,
-                           uint32_t glyph_end, Color color, float visible_top,
-                           float visible_bottom) {
+void draw_layout_range(Canvas& canvas, const text::Layout& layout,
+                       Point origin, uint32_t glyph_begin, uint32_t glyph_end,
+                       Color color, float visible_top, float visible_bottom) {
   if (glyph_end <= glyph_begin) return;
-  for (uint32_t li = 0; li < layout.lines().size(); ++li) {
-    const text::Line& line = layout.lines()[li];
-    if (!line_visible(line, visible_top, visible_bottom)) continue;
+  const auto& lines = layout.lines();
+  if (lines.empty()) return;
+  size_t lo = 0, hi = lines.size();
+  while (lo < hi) {
+    const size_t mid = (lo + hi) / 2;
+    if (lines[mid].y + lines[mid].height <= visible_top)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  for (size_t li = lo; li < lines.size(); ++li) {
+    const text::Line& line = lines[li];
+    if (line.y >= visible_bottom) break;
     const uint32_t line_start = line.glyph_start;
     const uint32_t line_end = line_start + line.glyph_count;
     const uint32_t begin = std::max(glyph_begin, line_start);
     const uint32_t end = std::min(glyph_end, line_end);
     if (end <= begin) continue;
-    const float x0 = x_for_glyph_on_line(layout, li, begin);
-    const float x1 = x_for_glyph_on_line(layout, li, end);
+    const float x0 = x_for_glyph_on_line(layout, static_cast<uint32_t>(li),
+                                         begin);
+    const float x1 = x_for_glyph_on_line(layout, static_cast<uint32_t>(li),
+                                         end);
     if (x1 <= x0) continue;
     canvas.fill_rect({origin.x + x0, origin.y + line.y, x1 - x0,
                       line.height},
@@ -160,10 +171,12 @@ void draw_layout_underline(Canvas& canvas, const text::Layout& layout,
 }
 
 void build_plain_layout(text::Layout& layout, std::string_view content,
-                        float width, const FontSpec& font) {
+                        float width, const FontSpec& font, int tab_width) {
   layout.set_base_style(font, Color{0, 0, 0, 255});
-  layout.set_runs({{std::string(content), {font, Color{0, 0, 0, 255}, false,
-                                            {}}}});
+  layout.set_runs({{std::string(content),
+                    {font, Color{0, 0, 0, 255}, false, {}, std::nullopt,
+                     false}}});
+  layout.set_tab_width(tab_width);
   layout.layout(std::max(1.0f, width));
 }
 
@@ -222,6 +235,7 @@ struct TextArea::Impl {
 
   FontSpec base_font{kFontSize};
   std::optional<Color> base_color;
+  int tab_width = 4;
   float layout_width = -1;
   float view_height = 0;
   float content_height = 0;
@@ -246,6 +260,22 @@ struct TextArea::Impl {
   int frame_depth = 0;
   bool notification_posted = false;
   uint64_t notification_serial = 0;
+
+  std::vector<std::pair<size_t, size_t>> highlight_ranges;
+  bool has_current_highlight = false;
+  size_t current_highlight_begin = 0;
+  size_t current_highlight_end = 0;
+  size_t highlight_range_visits = 0;
+  size_t highlight_cluster_measures = 0;
+
+  bool clear_highlights_state() {
+    if (highlight_ranges.empty() && !has_current_highlight) return false;
+    highlight_ranges.clear();
+    has_current_highlight = false;
+    current_highlight_begin = 0;
+    current_highlight_end = 0;
+    return true;
+  }
 
   bool dragging = false;
   bool has_desired_x = false;
@@ -273,7 +303,7 @@ struct TextArea::Impl {
       offset += len;
       p.cluster_offsets.push_back(offset);
     }
-    build_plain_layout(p.layout, content, layout_width, base_font);
+    build_plain_layout(p.layout, content, layout_width, base_font, tab_width);
     if (count) {
       ++line_layouts;
       layout_bytes += content.size() + p.break_len;
@@ -685,10 +715,12 @@ struct TextArea::Impl {
   uint64_t compute_line_layout_value(float width) const {
     uint64_t h = 1469598103934665603ull;
     mix_float(h, width);
+    mix_hash(h, static_cast<uint64_t>(tab_width));
     mix_float(h, base_font.size);
     mix_hash(h, base_font.bold ? 1u : 0u);
     mix_hash(h, base_font.monospace ? 1u : 0u);
     mix_hash(h, base_font.italic ? 1u : 0u);
+    mix_hash(h, base_font.family.id());
     mix_hash(h, text_revision);
     if (paragraphs.empty()) {
       const float lh = ui_line_height(base_font);
@@ -924,7 +956,25 @@ void TextArea::set_base_style(FontSpec font, std::optional<Color> color) {
     invalidate();
     return;
   }
+  relayout_keeping_view([&] {
+    impl.base_font = font;
+    impl.base_color = color;
+  });
+}
+
+void TextArea::set_tab_width(int width) {
+  if (width < 1) return;
+  Impl& impl = *impl_;
+  if (width == impl.tab_width) return;
+  relayout_keeping_view([&] { impl.tab_width = width; });
+}
+
+int TextArea::tab_width() const { return impl_->tab_width; }
+
+void TextArea::relayout_keeping_view(
+    const std::function<void()>& mutate) {
   Operation op(*this);
+  Impl& impl = *impl_;
 
   const Size s = size();
   const float content_w = std::max(1.0f, s.w - 2.0f * kPadX);
@@ -985,8 +1035,7 @@ void TextArea::set_base_style(FontSpec font, std::optional<Color> color) {
   View* pv = parent();
   const float old_height = pv ? height_now() : 0.0f;
 
-  impl.base_font = font;
-  impl.base_color = color;
+  mutate();
   impl.invalidate_all_layouts();
   impl.ensure_width(edit_.text(), content_w);
   impl.has_desired_x = false;
@@ -1132,6 +1181,41 @@ void TextArea::select_all() {
   scroll_to_caret();
   a11y::notify(*this, a11y::Change::Text);
   invalidate();
+}
+
+void TextArea::set_highlights(std::vector<Range> ranges, int current) {
+  bool has_current = false;
+  size_t current_begin = 0, current_end = 0;
+  auto normal = ui_detail::normalize_highlights<size_t>(
+      ranges, current, edit_.text().size(), &has_current, &current_begin,
+      &current_end);
+  const bool same_current =
+      has_current == impl_->has_current_highlight &&
+      (!has_current || (current_begin == impl_->current_highlight_begin &&
+                        current_end == impl_->current_highlight_end));
+  if (normal == impl_->highlight_ranges && same_current) return;
+  impl_->highlight_ranges = std::move(normal);
+  impl_->has_current_highlight = has_current;
+  impl_->current_highlight_begin = current_begin;
+  impl_->current_highlight_end = current_end;
+  invalidate();
+}
+
+void TextArea::clear_highlights() {
+  if (impl_->clear_highlights_state()) invalidate();
+}
+
+size_t TextArea::highlight_range_visits() const {
+  return impl_->highlight_range_visits;
+}
+
+size_t TextArea::highlight_cluster_measures() const {
+  return impl_->highlight_cluster_measures;
+}
+
+void TextArea::reset_highlight_counters() {
+  impl_->highlight_range_visits = 0;
+  impl_->highlight_cluster_measures = 0;
 }
 
 bool TextArea::can_undo() const { return edit_.can_undo(); }
@@ -1776,8 +1860,21 @@ void TextArea::on_paint(Canvas& canvas) {
   if (edit_.text().empty() && !composing_) {
     if (!placeholder_.empty()) {
       const float baseline = kPadY + impl_->line_height() * 0.8f;
-      canvas.draw_text(placeholder_, {kPadX, baseline}, impl_->base_font,
-                       placeholder_color);
+      if (placeholder_.find('\t') == std::string::npos) {
+        canvas.draw_text(placeholder_, {kPadX, baseline}, impl_->base_font,
+                         placeholder_color);
+      } else {
+        text::Layout placeholder_layout;
+        placeholder_layout.set_base_style(impl_->base_font, placeholder_color);
+        placeholder_layout.set_runs(
+            {{placeholder_,
+              {impl_->base_font, placeholder_color, false, {}, std::nullopt,
+               false}}});
+        placeholder_layout.set_tab_width(impl_->tab_width);
+        placeholder_layout.layout(1.0e9f);
+        placeholder_layout.draw(
+            canvas, {kPadX, baseline - placeholder_layout.height() * 0.8f});
+      }
     }
   } else {
     const Range sel = selection();
@@ -1786,6 +1883,103 @@ void TextArea::on_paint(Canvas& canvas) {
                                 !impl_->composition_active;
     const float visible_top = impl_->scroll_offset - kPadY;
     const float visible_bottom = visible_top + s.h;
+    if (enabled_ && !impl_->composition_active &&
+        (!impl_->highlight_ranges.empty() ||
+         impl_->has_current_highlight)) {
+      const Rect local_visible = visible_rect();
+      const float local_top = std::max(0.0f, local_visible.y);
+      const float local_bottom = std::min(s.h, local_visible.bottom());
+      const float hl_top = impl_->scroll_offset - kPadY + local_top;
+      const float hl_bottom = impl_->scroll_offset - kPadY + local_bottom;
+      const auto& visual_lines = impl_->lines;
+      const auto& paras = impl_->paragraphs;
+      if (hl_bottom > hl_top && !visual_lines.empty()) {
+        size_t lo = 0, hi = visual_lines.size();
+        while (lo < hi) {
+          const size_t mid = (lo + hi) / 2;
+          if (visual_lines[mid].y + visual_lines[mid].height <= hl_top)
+            lo = mid + 1;
+          else
+            hi = mid;
+        }
+        const size_t vfirst = lo;
+        if (vfirst < visual_lines.size() &&
+            visual_lines[vfirst].y < hl_bottom) {
+          lo = vfirst;
+          hi = visual_lines.size();
+          while (lo < hi) {
+            const size_t mid = (lo + hi) / 2;
+            if (visual_lines[mid].y < hl_bottom)
+              lo = mid + 1;
+            else
+              hi = mid;
+          }
+          const size_t vlast = lo;
+          size_t vi = vfirst;
+          while (vi < vlast) {
+            const size_t pi = visual_lines[vi].paragraph;
+            size_t group_end = vi + 1;
+            while (group_end < vlast &&
+                   visual_lines[group_end].paragraph == pi)
+              ++group_end;
+            const size_t vis_byte_begin = visual_lines[vi].byte_start;
+            const size_t vis_byte_end = visual_lines[group_end - 1].byte_end;
+            vi = group_end;
+            if (vis_byte_end <= vis_byte_begin || pi >= paras.size()) continue;
+            const Impl::Paragraph& p = paras[pi];
+            std::vector<std::pair<uint32_t, uint32_t>> local_ranges;
+            size_t si = ui_detail::first_highlight_ending_after(
+                impl_->highlight_ranges, vis_byte_begin);
+            for (; si < impl_->highlight_ranges.size(); ++si) {
+              const auto& range = impl_->highlight_ranges[si];
+              if (range.first >= vis_byte_end) break;
+              ++impl_->highlight_range_visits;
+              const size_t b = std::max(range.first, vis_byte_begin) -
+                               p.byte_start;
+              const size_t e = std::min(range.second, vis_byte_end) -
+                               p.byte_start;
+              if (e <= b) continue;
+              const uint32_t gb = impl_->glyph_for_local_byte(p, b);
+              const uint32_t ge = impl_->glyph_for_local_byte(p, e);
+              if (gb < ge) local_ranges.emplace_back(gb, ge);
+            }
+            bool has_current = false;
+            uint32_t current_begin = 0, current_end = 0;
+            if (impl_->has_current_highlight &&
+                impl_->current_highlight_begin < vis_byte_end &&
+                impl_->current_highlight_end > vis_byte_begin) {
+              ++impl_->highlight_range_visits;
+              const size_t b = std::max(impl_->current_highlight_begin,
+                                        vis_byte_begin) -
+                               p.byte_start;
+              const size_t e = std::min(impl_->current_highlight_end,
+                                        vis_byte_end) -
+                               p.byte_start;
+              if (e > b) {
+                const uint32_t gb = impl_->glyph_for_local_byte(p, b);
+                const uint32_t ge = impl_->glyph_for_local_byte(p, e);
+                if (gb < ge) {
+                  has_current = true;
+                  current_begin = gb;
+                  current_end = ge;
+                }
+              }
+            }
+            if (local_ranges.empty() && !has_current) continue;
+            const float p_top = p.layout_top;
+            const float py = kPadY + p_top - impl_->scroll_offset;
+            const float line_top = hl_top - p_top;
+            const float line_bottom = hl_bottom - p_top;
+            text::Layout::HighlightWork work;
+            p.layout.draw_highlights(
+                canvas, {kPadX, py}, local_ranges, has_current, current_begin,
+                current_end, theme.text_highlight,
+                theme.text_highlight_current, line_top, line_bottom, &work);
+            impl_->highlight_cluster_measures += work.cluster_measures;
+          }
+        }
+      }
+    }
     if (show_selection) {
       for (const Impl::Paragraph& p : impl_->paragraphs) {
         const float p_top = p.layout_top;
@@ -1801,9 +1995,9 @@ void TextArea::on_paint(Canvas& canvas) {
         const uint32_t ge =
             impl_->glyph_for_local_byte(p, e - p_begin);
         const float py = kPadY + p_top - impl_->scroll_offset;
-        draw_layout_selection(canvas, p.layout, {kPadX, py}, gb, ge,
-                              theme.selection, visible_top - p_top,
-                              visible_bottom - p_top);
+        draw_layout_range(canvas, p.layout, {kPadX, py}, gb, ge,
+                          theme.selection, visible_top - p_top,
+                          visible_bottom - p_top);
       }
     }
     for (const Impl::Paragraph& p : impl_->paragraphs) {
@@ -1874,6 +2068,7 @@ bool TextArea::a11y_text_selection(size_t* start, size_t* end) const {
 }
 
 void TextArea::layout_changed() {
+  impl_->clear_highlights_state();
   const auto height_now = [&] {
     const size_t visual_lines = std::max<size_t>(1, impl_->lines.size());
     const int lines = static_cast<int>(std::clamp<size_t>(

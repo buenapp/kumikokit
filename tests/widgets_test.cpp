@@ -159,6 +159,119 @@ class NullCanvas final : public Canvas {
   void translate(Point) override {}
 };
 
+class SequenceCanvas final : public Canvas {
+ public:
+  struct Entry {
+    bool text = false;
+    Color color;
+    Rect rect;
+    std::string value;
+  };
+  std::vector<Entry> entries;
+  void fill_rect(const Rect& r, Color c) override {
+    entries.push_back({false, c, r, {}});
+  }
+  void stroke_rect(const Rect&, Color, float) override {}
+  void fill_rounded_rect(const Rect&, float, Color) override {}
+  void stroke_line(Point, Point, Color, float) override {}
+  void draw_text(std::string_view s, Point, const FontSpec&, Color c) override {
+    entries.push_back({true, c, {}, std::string(s)});
+  }
+  float measure_text(std::string_view s, const FontSpec& font) override {
+    return s.size() * font.size * 0.5f;
+  }
+  float line_height(const FontSpec& font) override {
+    return font.size * 1.2f;
+  }
+  void draw_image(const Image&, const Rect&) override {}
+  void push_clip(const Rect&) override {}
+  void pop_clip() override {}
+  void save() override {}
+  void restore() override {}
+  void translate(Point) override {}
+};
+
+int fill_count(const NullCanvas& canvas, Color color) {
+  int count = 0;
+  for (Color c : canvas.fill_colors)
+    if (c == color) ++count;
+  return count;
+}
+
+std::vector<Rect> fill_rects(const NullCanvas& canvas, Color color) {
+  std::vector<Rect> out;
+  for (size_t i = 0; i < canvas.fill_colors.size(); ++i)
+    if (canvas.fill_colors[i] == color) out.push_back(canvas.fill_bounds[i]);
+  return out;
+}
+
+bool rects_have_overlap(const std::vector<Rect>& rects) {
+  for (size_t i = 0; i < rects.size(); ++i)
+    for (size_t j = i + 1; j < rects.size(); ++j)
+      if (!rects[i].intersected(rects[j]).is_empty()) return true;
+  return false;
+}
+
+double linear_channel(uint8_t value) {
+  const double c = value / 255.0;
+  return c <= 0.04045 ? c / 12.92
+                      : std::pow((c + 0.055) / 1.055, 2.4);
+}
+
+double color_luminance(Color c) {
+  return 0.2126 * linear_channel(c.r) + 0.7152 * linear_channel(c.g) +
+         0.0722 * linear_channel(c.b);
+}
+
+Color composite_over(Color top, Color bottom) {
+  const double a = top.a / 255.0;
+  auto channel = [&](uint8_t t, uint8_t b) {
+    return static_cast<uint8_t>(top.a == 255
+                                    ? t
+                                    : static_cast<double>(t) * a +
+                                          static_cast<double>(b) * (1.0 - a) +
+                                          0.5);
+  };
+  return Color::rgb(channel(top.r, bottom.r), channel(top.g, bottom.g),
+                    channel(top.b, bottom.b));
+}
+
+double contrast_ratio(Color a, Color b) {
+  const double la = color_luminance(a);
+  const double lb = color_luminance(b);
+  const double hi = std::max(la, lb);
+  const double lo = std::min(la, lb);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+class CountingTextMeasurer final : public TextMeasurer {
+ public:
+  float measure(std::string_view utf8, const FontSpec& font) override {
+    ++calls;
+    bytes += utf8.size();
+    return utf8.size() * font.size * 0.5f;
+  }
+  float line_height(const FontSpec& font) override {
+    return font.size * 1.2f;
+  }
+  void reset() {
+    calls = 0;
+    bytes = 0;
+  }
+  size_t calls = 0;
+  size_t bytes = 0;
+};
+
+class ScopedTextMeasurer final {
+ public:
+  explicit ScopedTextMeasurer(TextMeasurer* measurer) {
+    set_ui_text_measurer(measurer);
+  }
+  ~ScopedTextMeasurer() { set_ui_text_measurer(nullptr); }
+  ScopedTextMeasurer(const ScopedTextMeasurer&) = delete;
+  ScopedTextMeasurer& operator=(const ScopedTextMeasurer&) = delete;
+};
+
 class FakeClipboard final : public Clipboard {
  public:
   std::string data;
@@ -359,6 +472,153 @@ void test_button_keyboard() {
   f.button->set_enabled(false);
   f.root.dispatch_key(key_down(kKeyEnter));
   CHECK(clicks == 2);
+}
+
+void test_button_preferred_size() {
+  Theme::Scope theme(classic_modern_theme());
+  const float old_scale = ui_scale();
+  const FontSpec font{12};
+  constexpr float kPadX = 12.0f;
+  constexpr float kPadY = 5.0f;
+  constexpr float kBaselineFactor = 0.35f;
+  auto close_to = [](float a, float b) {
+    return std::fabs(a - b) <= 0.02f;
+  };
+  auto expected_size = [&](const std::string& label) -> Size {
+    if (label.empty()) return {2.0f * kPadX, 2.0f * kPadY};
+    return {measure_ui_text(label, font) + 2.0f * kPadX,
+            ui_line_height(font) + 2.0f * kPadY};
+  };
+
+  const std::vector<std::string> labels = {
+      "OK", "A much longer button label", "", "Größe", "Настройки", "保存"};
+  for (float scale : {1.0f, 1.25f, 2.0f}) {
+    set_ui_scale(scale);
+    for (const std::string& label : labels) {
+      Button button("Before paint");
+      const Size before = button.preferred_size();
+      const Size expected_before = expected_size("Before paint");
+      CHECK(close_to(before.w, expected_before.w));
+      CHECK(close_to(before.h, expected_before.h));
+
+      button.set_label(label);
+      const Size after_label = button.preferred_size();
+      const Size expected = expected_size(label);
+      CHECK(close_to(after_label.w, expected.w));
+      CHECK(close_to(after_label.h, expected.h));
+
+      button.set_bounds({0.0f, 0.0f, 120.0f, 28.0f});
+      NullCanvas paint_canvas;
+      button.paint_tree(paint_canvas);
+      const Size after_paint = button.preferred_size();
+      CHECK(close_to(after_paint.w, expected.w));
+      CHECK(close_to(after_paint.h, expected.h));
+
+      button.set_label(label + " changed");
+      const Size after_change = button.preferred_size();
+      const Size expected_change = expected_size(label + " changed");
+      CHECK(close_to(after_change.w, expected_change.w));
+      CHECK(close_to(after_change.h, expected_change.h));
+    }
+  }
+
+  for (float scale : {1.0f, 1.25f, 2.0f}) {
+    set_ui_scale(scale);
+    RootView root;
+    root.set_size({400.0f, 120.0f});
+    auto* button = root.add_child(std::make_unique<Button>("OK"));
+    const Size expected = expected_size("OK");
+    button->set_bounds({0.0f, 0.0f, expected.w, expected.h});
+    CHECK(close_to(button->preferred_size().w, expected.w));
+    CHECK(close_to(button->preferred_size().h, expected.h));
+
+    button->set_default(true);
+    CHECK(close_to(button->preferred_size().w, expected.w));
+    CHECK(close_to(button->preferred_size().h, expected.h));
+
+    CHECK(button->on_mouse(mouse(MouseKind::Move, 4.0f, 4.0f)));
+    CHECK(close_to(button->preferred_size().w, expected.w));
+    CHECK(close_to(button->preferred_size().h, expected.h));
+
+    button->set_enabled(false);
+    CHECK(close_to(button->preferred_size().w, expected.w));
+    CHECK(close_to(button->preferred_size().h, expected.h));
+
+    button->set_enabled(true);
+    root.set_focus(button);
+    CHECK(root.focused() == button);
+    CHECK(close_to(button->preferred_size().w, expected.w));
+    CHECK(close_to(button->preferred_size().h, expected.h));
+  }
+
+  class RingCanvas final : public Canvas {
+   public:
+    std::vector<Rect> dots;
+    std::vector<std::string> texts;
+    std::vector<Point> origins;
+    void fill_rect(const Rect& r, Color) override {
+      if (std::fabs(r.w - 1.0f) <= 0.01f && std::fabs(r.h - 1.0f) <= 0.01f)
+        dots.push_back(r);
+    }
+    void stroke_rect(const Rect&, Color, float) override {}
+    void fill_rounded_rect(const Rect&, float, Color) override {}
+    void stroke_line(Point, Point, Color, float) override {}
+    void draw_text(std::string_view s, Point origin, const FontSpec&,
+                   Color) override {
+      texts.emplace_back(s);
+      origins.push_back(origin);
+    }
+    float measure_text(std::string_view s, const FontSpec& f) override {
+      return measure_ui_text(s, f);
+    }
+    float line_height(const FontSpec& f) override {
+      return ui_line_height(f);
+    }
+    void draw_image(const Image&, const Rect&) override {}
+    void push_clip(const Rect&) override {}
+    void pop_clip() override {}
+    void save() override {}
+    void restore() override {}
+    void translate(Point) override {}
+  };
+
+  RootView root;
+  root.set_size({500.0f, 160.0f});
+  auto* focused = root.add_child(std::make_unique<Button>("Server monitoring"));
+  root.set_focus(focused);
+  const std::string ring_label = "Server monitoring";
+  for (float scale : {1.0f, 1.25f, 2.0f}) {
+    set_ui_scale(scale);
+    const Size size = focused->preferred_size();
+    focused->set_bounds({0.0f, 0.0f, size.w, size.h});
+    RingCanvas canvas;
+    focused->paint_tree(canvas);
+    CHECK(canvas.texts.size() == 1 && canvas.texts[0] == ring_label);
+    CHECK(!canvas.dots.empty());
+    if (canvas.texts.size() != 1 || canvas.dots.empty()) continue;
+    Rect ring = canvas.dots[0];
+    for (const Rect& dot : canvas.dots) {
+      const float x0 = std::min(ring.x, dot.x);
+      const float y0 = std::min(ring.y, dot.y);
+      const float x1 = std::max(ring.right(), dot.right());
+      const float y1 = std::max(ring.bottom(), dot.bottom());
+      ring = {x0, y0, x1 - x0, y1 - y0};
+    }
+    const Point origin = canvas.origins[0];
+    const float label_w = measure_ui_text(ring_label, font);
+    const float line_h = ui_line_height(font);
+    const float label_left = origin.x;
+    const float label_right = origin.x + label_w;
+    const float line_top =
+        origin.y - line_h * 0.5f - font.size * kBaselineFactor;
+    const float line_bottom = line_top + line_h;
+    constexpr float kClearance = 0.2f;
+    CHECK(label_left > ring.x + 1.0f + kClearance);
+    CHECK(label_right < ring.right() - 1.0f - kClearance);
+    CHECK(line_top > ring.y + 1.0f + kClearance);
+    CHECK(line_bottom < ring.bottom() - 1.0f - kClearance);
+  }
+  set_ui_scale(old_scale);
 }
 
 // --- TextField ---------------------------------------------------------------
@@ -1583,6 +1843,555 @@ void test_text_area_click_widgets_and_popup() {
     const auto r = area->selection();
     CHECK(area->text().substr(r.begin, r.end - r.begin) == "beta");
   }
+}
+
+void test_text_area_highlights_draw() {
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text = colors::kBlack;
+  tc.field_bg = colors::kWhite;
+  tc.text_highlight = Color::rgba(10, 20, 30, 80);
+  tc.text_highlight_current = Color::rgba(40, 50, 60, 112);
+  tc.selection = Color::rgba(70, 80, 90, 60);
+  Theme::Scope scope(tc);
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  area.set_base_style(mono);
+  area.set_text("alpha beta gamma\nsecond line\n\nlast");
+
+  area.set_highlights({{0, 5}, {3, 8}, {6, 10}}, 1);
+  NullCanvas c;
+  area.paint_tree(c);
+  CHECK(fill_count(c, tc.text_highlight) == 2);
+  CHECK(fill_count(c, tc.text_highlight_current) == 1);
+  const auto normal = fill_rects(c, tc.text_highlight);
+  const auto current = fill_rects(c, tc.text_highlight_current);
+  auto all = normal;
+  all.insert(all.end(), current.begin(), current.end());
+  CHECK(!rects_have_overlap(all));
+  if (normal.size() == 2 && current.size() == 1) {
+    const float pad = 10.0f;
+    CHECK(std::fabs(normal[0].x - pad) < 0.05f);
+    CHECK(std::fabs(normal[0].w - measure_ui_text("alp", mono)) < 0.05f);
+    CHECK(std::fabs(current[0].x - (pad + measure_ui_text("alp", mono))) <
+          0.05f);
+    CHECK(std::fabs(current[0].w - measure_ui_text("ha be", mono)) < 0.05f);
+    CHECK(std::fabs(normal[1].x -
+                    (pad + measure_ui_text("alpha be", mono))) < 0.05f);
+    CHECK(std::fabs(normal[1].w - measure_ui_text("ta", mono)) < 0.05f);
+  }
+
+  // Touching normal ranges become one fill.
+  area.set_text("hello");
+  area.set_highlights({{0, 2}, {2, 4}, {1, 5}});
+  NullCanvas touching;
+  area.paint_tree(touching);
+  const auto touch_rects = fill_rects(touching, tc.text_highlight);
+  CHECK(touch_rects.size() == 1);
+  if (!touch_rects.empty()) {
+    CHECK(std::fabs(touch_rects[0].w - measure_ui_text("hello", mono)) <
+          0.05f);
+  }
+
+  // Empty, inverted and out-of-bounds byte ranges.
+  area.set_text("hello");
+  area.set_highlights({{5, 5}, {7, 999}});
+  NullCanvas empty_canvas;
+  area.paint_tree(empty_canvas);
+  CHECK(fill_count(empty_canvas, tc.text_highlight) == 0);
+
+  area.set_highlights({{3, 1}});
+  NullCanvas inverted;
+  area.paint_tree(inverted);
+  const auto inv_rects = fill_rects(inverted, tc.text_highlight);
+  CHECK(inv_rects.size() == 1);
+  if (!inv_rects.empty()) {
+    CHECK(std::fabs(inv_rects[0].x - (10.0f + measure_ui_text("h", mono))) <
+          0.05f);
+    CHECK(std::fabs(inv_rects[0].w - measure_ui_text("el", mono)) < 0.05f);
+  }
+
+  area.set_highlights({{999, 2}});
+  NullCanvas clamped;
+  area.paint_tree(clamped);
+  const auto clamp_rects = fill_rects(clamped, tc.text_highlight);
+  CHECK(clamp_rects.size() == 1);
+  if (!clamp_rects.empty()) {
+    CHECK(std::fabs(clamp_rects[0].x -
+                    (10.0f + measure_ui_text("he", mono))) < 0.05f);
+    CHECK(std::fabs(clamp_rects[0].w - measure_ui_text("llo", mono)) <
+          0.05f);
+  }
+
+  // UTF-8 byte ranges.
+  const std::string utf8 = "caf\xC3\xA9 \xE6\xBC\xA2\xE5\xAD\x97";
+  area.set_text(utf8);
+  const std::string han = "\xE6\xBC\xA2\xE5\xAD\x97";
+  const size_t begin = utf8.find(han);
+  area.set_highlights({{begin, begin + han.size()}});
+  NullCanvas cu;
+  area.paint_tree(cu);
+  const auto ur = fill_rects(cu, tc.text_highlight);
+  CHECK(ur.size() == 1);
+  if (!ur.empty()) {
+    CHECK(std::fabs(ur[0].x - (10.0f + measure_ui_text("caf\xC3\xA9 ", mono))) <
+          0.1f);
+    CHECK(std::fabs(ur[0].w - measure_ui_text(han, mono)) < 0.1f);
+  }
+
+  // Highlights show without focus and hide when disabled.
+  area.set_text("alpha beta");
+  area.set_highlights({{0, 5}});
+  f.root.set_focus(nullptr);
+  NullCanvas unfocused;
+  area.paint_tree(unfocused);
+  CHECK(fill_count(unfocused, tc.text_highlight) == 1);
+  area.set_enabled(false);
+  NullCanvas disabled;
+  area.paint_tree(disabled);
+  CHECK(fill_count(disabled, tc.text_highlight) == 0);
+  CHECK(!disabled.texts.empty());
+  area.set_enabled(true);
+  NullCanvas enabled;
+  area.paint_tree(enabled);
+  CHECK(fill_count(enabled, tc.text_highlight) == 1);
+
+  // Highlights draw before selection and before text.
+  area.set_text("hello");
+  f.root.set_focus(&area);
+  area.select_all();
+  area.set_highlights({{0, 5}});
+  SequenceCanvas seq;
+  area.paint_tree(seq);
+  bool seen_highlight = false, seen_selection = false, seen_text = false;
+  bool bad_order = false;
+  for (const auto& entry : seq.entries) {
+    if (entry.text) {
+      seen_text = true;
+      if (!seen_highlight || !seen_selection) bad_order = true;
+    } else if (entry.color == tc.text_highlight) {
+      if (seen_selection || seen_text) bad_order = true;
+      seen_highlight = true;
+    } else if (entry.color == tc.selection) {
+      if (!seen_highlight || seen_text) bad_order = true;
+      seen_selection = true;
+    }
+  }
+  CHECK(seen_highlight && seen_selection && seen_text && !bad_order);
+
+  // Setting the same list and current again does not repaint.
+  area.set_text("alpha beta");
+  f.root.take_damage();
+  area.set_highlights({{0, 5}, {6, 10}}, 1);
+  f.root.take_damage();
+  const std::vector<TextArea::Range> same{{0, 5}, {6, 10}};
+  area.set_highlights(same, 1);
+  Damage d = f.root.take_damage();
+  CHECK(!d.full && d.rects.empty());
+  area.set_highlights({{6, 10}, {0, 5}}, 0);
+  d = f.root.take_damage();
+  CHECK(!d.full && d.rects.empty());
+  area.set_highlights(same, 0);
+  d = f.root.take_damage();
+  CHECK(d.full || !d.rects.empty());
+  area.set_highlights(same, 0);
+  f.root.take_damage();
+  area.clear_highlights();
+  d = f.root.take_damage();
+  CHECK(d.full || !d.rects.empty());
+  area.clear_highlights();
+  d = f.root.take_damage();
+  CHECK(!d.full && d.rects.empty());
+}
+
+void test_text_area_highlights_shape_and_style() {
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text = colors::kBlack;
+  tc.field_bg = colors::kWhite;
+  const Color shared = Color::rgba(5, 6, 7, 100);
+  tc.text_highlight = shared;
+  tc.selection = shared;
+  tc.text_highlight_current = Color::rgba(20, 30, 40, 120);
+  Theme::Scope scope(tc);
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  area.set_base_style(mono);
+  area.set_bounds({0, 0, 110, 240});
+  area.set_min_lines(1);
+  area.set_max_lines(100);
+  area.set_text("one two three\n\nfour five six");
+  const size_t n = area.text().size();
+  area.set_highlights({{0, n}});
+  NullCanvas hc;
+  area.paint_tree(hc);
+  const auto hr = fill_rects(hc, shared);
+  CHECK(!hr.empty());
+  CHECK(hr.size() > 1);
+  area.clear_highlights();
+  area.select_all();
+  f.root.set_focus(&area);
+  NullCanvas sc;
+  area.paint_tree(sc);
+  const auto sr = fill_rects(sc, shared);
+  CHECK(hr.size() == sr.size());
+  if (hr.size() == sr.size()) {
+    for (size_t i = 0; i < hr.size(); ++i) {
+      CHECK(std::fabs(hr[i].x - sr[i].x) < 0.001f);
+      CHECK(std::fabs(hr[i].y - sr[i].y) < 0.001f);
+      CHECK(std::fabs(hr[i].w - sr[i].w) < 0.001f);
+      CHECK(std::fabs(hr[i].h - sr[i].h) < 0.001f);
+    }
+  }
+
+  // Font, width and theme changes keep the highlights.
+  area.set_caret(0);
+  area.set_text("alpha beta\ngamma");
+  area.set_bounds({0, 0, 300, 160});
+  const size_t highlight_end = 10;
+  area.set_highlights({{0, highlight_end}});
+  area.set_base_style(FontSpec{20, false, true});
+  NullCanvas font_canvas;
+  area.paint_tree(font_canvas);
+  CHECK(fill_count(font_canvas, shared) > 0);
+  area.set_bounds({0, 0, 80, 160});
+  NullCanvas width_canvas;
+  area.paint_tree(width_canvas);
+  CHECK(fill_count(width_canvas, shared) > 0);
+  ThemeColors tc2 = tc;
+  tc2.text_highlight = Color::rgba(90, 80, 70, 120);
+  Theme::Scope theme_scope(tc2);
+  NullCanvas theme_canvas;
+  area.paint_tree(theme_canvas);
+  CHECK(fill_count(theme_canvas, tc2.text_highlight) > 0);
+}
+
+void test_text_area_highlights_clear_on_text_changes() {
+  ThemeColors tc = classic_modern_theme();
+  tc.text_highlight = Color::rgba(10, 20, 30, 80);
+  tc.text_highlight_current = Color::rgba(40, 50, 60, 112);
+  Theme::Scope scope(tc);
+  const auto fills = [&](TextArea& area) {
+    NullCanvas c;
+    area.paint_tree(c);
+    return fill_count(c, tc.text_highlight) +
+           fill_count(c, tc.text_highlight_current);
+  };
+
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    area.set_caret(5);
+    area.set_highlights({{0, 5}});
+    CHECK(fills(area) > 0);
+    f.root.dispatch_key(char_key('x'));
+    CHECK(area.text() == "alphax");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    area.set_caret(5);
+    area.set_highlights({{0, 5}});
+    f.root.dispatch_key(key_down(kKeyBackspace));
+    CHECK(area.text() == "alph");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    area.set_caret(0);
+    area.set_highlights({{0, 5}});
+    f.root.dispatch_key(key_down(kKeyDelete));
+    CHECK(area.text() == "lpha");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    area.select_all();
+    area.set_highlights({{0, 5}});
+    f.root.dispatch_key(key_down('X', true, false, true));
+    CHECK(area.text().empty());
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    area.set_caret(5);
+    f.clip.data = "!";
+    area.set_highlights({{0, 5}});
+    f.root.dispatch_key(key_down('V', true, false, true));
+    CHECK(area.text() == "alpha!");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    area.set_highlights({{0, 5}});
+    CHECK(area.replace({0, 1}, "Z"));
+    CHECK(area.text() == "Zlpha");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    area.set_highlights({{0, 5}});
+    area.set_text("beta");
+    CHECK(fills(area) == 0);
+    area.set_highlights({{0, 4}});
+    area.set_text("beta");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    f.root.dispatch_key(char_key('x'));
+    area.set_highlights({{0, 5}});
+    area.undo();
+    CHECK(area.text() == "alpha");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    f.root.dispatch_key(char_key('x'));
+    area.undo();
+    area.set_highlights({{0, 5}});
+    area.redo();
+    CHECK(area.text() == "alphax");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    area.set_caret(5);
+    area.set_highlights({{0, 5}});
+    area.ime_composition_begin();
+    area.ime_composition_commit("x");
+    CHECK(area.text() == "alphax");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    area.set_text("alpha");
+    area.set_highlights({{0, 5}});
+    CHECK(a11y::perform(f.root, area.a11y_id(), a11y::Action::SetValue,
+                        "beta", 0));
+    CHECK(area.text() == "beta");
+    CHECK(fills(area) == 0);
+  }
+  {
+    TextAreaFixture f;
+    TextArea& area = *f.area;
+    const FontSpec mono{13, false, true};
+    area.set_base_style(mono);
+    area.set_text("alpha");
+    area.set_caret(5);
+    int calls = 0;
+    area.set_on_changed([&](const std::string&) {
+      ++calls;
+      area.set_highlights({{0, 1}});
+    });
+    area.set_highlights({{0, 5}});
+    f.root.dispatch_key(char_key('!'));
+    CHECK(calls == 1);
+    CHECK(area.text() == "alpha!");
+    NullCanvas c;
+    area.paint_tree(c);
+    const auto r = fill_rects(c, tc.text_highlight);
+    CHECK(r.size() == 1);
+    if (!r.empty()) {
+      CHECK(std::fabs(r[0].w - measure_ui_text("a", mono)) < 0.05f);
+    }
+  }
+}
+
+void test_text_highlights_unused_draw_unchanged() {
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text = colors::kBlack;
+  tc.field_bg = colors::kWhite;
+  tc.text_highlight = Color::rgba(10, 20, 30, 80);
+  tc.text_highlight_current = Color::rgba(40, 50, 60, 112);
+  tc.selection = Color::rgba(70, 80, 90, 60);
+  Theme::Scope scope(tc);
+  RootView root;
+  root.set_size({300, 100});
+  auto* tv = root.add_child(std::make_unique<TextView>());
+  tv->set_bounds({0, 0, 300, 100});
+  tv->set_base_style(mono, tc.text);
+  tv->set_plain_text("hello");
+  tv->set_selection(1, 4);
+  NullCanvas text_canvas;
+  tv->paint_tree(text_canvas);
+  CHECK(fill_count(text_canvas, tc.text_highlight) == 0);
+  CHECK(fill_count(text_canvas, tc.text_highlight_current) == 0);
+  CHECK(fill_count(text_canvas, tc.selection) == 1);
+  CHECK(text_canvas.texts.size() == 1 && text_canvas.texts[0] == "hello");
+
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  area.set_base_style(mono);
+  area.set_text("hello");
+  area.select_all();
+  f.root.set_focus(&area);
+  NullCanvas area_canvas;
+  area.paint_tree(area_canvas);
+  CHECK(fill_count(area_canvas, tc.text_highlight) == 0);
+  CHECK(fill_count(area_canvas, tc.text_highlight_current) == 0);
+  CHECK(fill_count(area_canvas, tc.selection) == 1);
+  CHECK(area_canvas.texts.size() == 1 && area_canvas.texts[0] == "hello");
+}
+
+void test_text_area_highlights_composition_and_disabled() {
+  ThemeColors tc = classic_modern_theme();
+  tc.text_highlight = Color::rgba(10, 20, 30, 80);
+  tc.text_highlight_current = Color::rgba(40, 50, 60, 112);
+  Theme::Scope scope(tc);
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  area.set_base_style(FontSpec{13, false, true});
+  area.set_text("abcd");
+  area.set_caret(2);
+  area.set_highlights({{1, 3}});
+  NullCanvas before;
+  area.paint_tree(before);
+  CHECK(fill_count(before, tc.text_highlight) == 1);
+
+  area.ime_composition_begin();
+  IMEComposition comp;
+  comp.text = "XY";
+  comp.caret = 2;
+  area.ime_composition_update(comp);
+  NullCanvas composing;
+  area.paint_tree(composing);
+  CHECK(fill_count(composing, tc.text_highlight) == 0);
+  area.ime_composition_cancel();
+  NullCanvas cancelled;
+  area.paint_tree(cancelled);
+  CHECK(fill_count(cancelled, tc.text_highlight) == 1);
+
+  area.ime_composition_begin();
+  area.ime_composition_commit("Z");
+  NullCanvas committed;
+  area.paint_tree(committed);
+  CHECK(fill_count(committed, tc.text_highlight) == 0);
+
+  area.set_text("hello");
+  area.set_highlights({{0, 5}});
+  area.set_enabled(false);
+  NullCanvas disabled;
+  area.paint_tree(disabled);
+  CHECK(fill_count(disabled, tc.text_highlight) == 0);
+  area.set_enabled(true);
+  NullCanvas enabled;
+  area.paint_tree(enabled);
+  CHECK(fill_count(enabled, tc.text_highlight) == 1);
+}
+
+void test_text_area_highlights_visible_cost() {
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text_highlight = Color::rgb(11, 22, 33);
+  tc.text_highlight_current = Color::rgb(44, 55, 66);
+  Theme::Scope scope(tc);
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  area.set_base_style(mono);
+  area.set_bounds({0, 0, 300, 100});
+  area.set_min_lines(1);
+  area.set_max_lines(1);
+  std::string text;
+  std::vector<size_t> starts;
+  for (int i = 0; i < 200; ++i) {
+    char line[32];
+    std::snprintf(line, sizeof(line), "match %03d done\n", i);
+    starts.push_back(text.size());
+    text += line;
+  }
+  area.set_text(text);
+  area.set_highlights({{starts[150], starts[150] + 5}});
+  area.scroll_to_line(0);
+  NullCanvas off;
+  area.paint_tree(off);
+  CHECK(fill_count(off, tc.text_highlight) == 0);
+  area.scroll_to_line(150);
+  NullCanvas on;
+  area.paint_tree(on);
+  CHECK(fill_count(on, tc.text_highlight) >= 1);
+
+  std::vector<TextArea::Range> many;
+  many.reserve(starts.size() * 2);
+  for (size_t start : starts) {
+    many.push_back({start, start + 5});
+    many.push_back({start + 10, start + 14});
+  }
+  area.set_highlights(many);
+  area.scroll_to_line(150);
+  NullCanvas many_canvas;
+  area.paint_tree(many_canvas);
+  const int visible_fills = fill_count(many_canvas, tc.text_highlight);
+  CHECK(visible_fills > 0 && visible_fills < 40);
+
+  area.set_highlights({{0, area.text().size()}});
+  area.scroll_to_line(150);
+  NullCanvas whole_canvas;
+  area.paint_tree(whole_canvas);
+  const int whole_fills = fill_count(whole_canvas, tc.text_highlight);
+  CHECK(whole_fills > 0 && whole_fills < 20);
+}
+
+void test_text_area_highlight_work_cost() {
+  CountingTextMeasurer measurer;
+  ScopedTextMeasurer scoped(&measurer);
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text_highlight = Color::rgb(11, 22, 33);
+  Theme::Scope theme(tc);
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  area.set_base_style(mono);
+  area.set_bounds({0, 0, 300, 100});
+  area.set_min_lines(1);
+  area.set_max_lines(1);
+  std::string text;
+  for (int i = 0; i < 4000; ++i) text += "abcde";
+  std::vector<TextArea::Range> ranges;
+  ranges.reserve(4000);
+  for (int i = 0; i < 4000; ++i)
+    ranges.push_back({static_cast<size_t>(i * 5),
+                      static_cast<size_t>(i * 5 + 2)});
+  area.set_text(text);
+  area.set_caret(10000);
+  measurer.reset();
+  NullCanvas caret_canvas;
+  area.paint_tree(caret_canvas);
+  const size_t baseline_calls = measurer.calls;
+
+  area.set_highlights(ranges);
+  area.reset_highlight_counters();
+  measurer.reset();
+  NullCanvas canvas;
+  area.paint_tree(canvas);
+  CHECK(fill_count(canvas, tc.text_highlight) > 0);
+  CHECK(area.highlight_range_visits() > 0);
+  CHECK(area.highlight_range_visits() < 200);
+  CHECK(area.highlight_cluster_measures() > 0);
+  CHECK(area.highlight_cluster_measures() < 1000);
+  CHECK(measurer.calls ==
+        baseline_calls + area.highlight_cluster_measures());
 }
 
 void test_text_area_growth_wrap_ime_and_cost() {
@@ -3853,6 +4662,20 @@ void test_ime_composition() {
   CHECK(!ime->ime_composing());
   CHECK(tf->text() == "kumiko");
 
+  // A left click in the field moves the caret; composition cancellation on
+  // click is the platform backend's responsibility, not the shared widget's.
+  ime->ime_composition_begin();
+  ime->ime_composition_update(comp);
+  MouseEvent click{};
+  click.kind = MouseKind::Down;
+  click.button = MouseButton::Left;
+  click.pos = {8.0f, 12.0f};
+  CHECK(tf->on_mouse(click));
+  CHECK(ime->ime_composing());
+  click.kind = MouseKind::Up;
+  CHECK(tf->on_mouse(click));
+  ime->ime_composition_cancel();
+
   // Blur cancels any active composition.
   ime->ime_composition_begin();
   ime->ime_composition_update(comp);
@@ -3981,6 +4804,362 @@ void test_loop_core_post_wake_exception() {
   // A wake failure after queueing must not throw (task stays queued).
   core.post([&] { ++ran; });
   CHECK(ran == 0 && core.run_pending() == 1 && ran == 1);
+}
+
+void test_loop_core_nested_one_shot() {
+  using namespace std::chrono_literals;
+  core::LoopCore core;
+  auto t0 = core::LoopCore::Clock::now();
+  int fired = 0;
+  size_t nested = 99;
+  bool first = true;
+  uint64_t id = 0;
+  id = core.set_timer(
+      10ms,
+      [&] {
+        if (!first) return;
+        first = false;
+        ++fired;
+        nested = core.run_due_timers(t0 + 50ms);
+        core.cancel_timer(id);  // a running one-shot is already gone
+      },
+      false);
+  CHECK(core.run_due_timers(t0 + 50ms) == 1);
+  CHECK(fired == 1);
+  CHECK(nested == 0);
+  CHECK(core.run_due_timers(t0 + 500ms) == 0);
+  CHECK(fired == 1);
+  CHECK(!core.next_timer_delay(t0 + 500ms).has_value());
+}
+
+void test_loop_core_nested_repeating() {
+  using namespace std::chrono_literals;
+  core::LoopCore core;
+  auto t0 = core::LoopCore::Clock::now();
+  int calls = 0;
+  std::vector<size_t> nested;
+  bool delay_inside = true;
+  core.set_timer(
+      100ms,
+      [&] {
+        ++calls;
+        if (calls == 1) {
+          nested.push_back(core.run_due_timers(t0 + 250ms));
+          nested.push_back(core.run_due_timers(t0 + 650ms));
+          delay_inside =
+              core.next_timer_delay(t0 + 1000ms).has_value();
+        }
+      },
+      true);
+  CHECK(core.run_due_timers(t0 + 150ms) == 1);
+  CHECK(calls == 1);
+  CHECK((nested == std::vector<size_t>{0, 0}));
+  CHECK(!delay_inside);
+  // The next beat still runs after the callback returns.
+  CHECK(core.run_due_timers(t0 + 250ms) == 1);
+  CHECK(calls == 2);
+}
+
+void test_loop_core_repeating_second_timer() {
+  using namespace std::chrono_literals;
+  for (const bool repeat_b : {false, true}) {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    int a = 0, b = 0;
+    size_t nested_ab = 99, nested_b = 99;
+    core.set_timer(
+        10ms,
+        [&] {
+          ++a;
+          if (a == 1) nested_ab = core.run_due_timers(t0 + 500ms);
+        },
+        true);
+    core.set_timer(
+        20ms,
+        [&] {
+          ++b;
+          nested_b = core.run_due_timers(t0 + 1000ms);
+        },
+        repeat_b);
+    CHECK(core.run_due_timers(t0 + 50ms) == 1);
+    CHECK(a == 1 && b == 1);
+    CHECK(nested_ab == 1);
+    CHECK(nested_b == 0);
+  }
+}
+
+void test_loop_core_repeating_cancel_and_throw() {
+  using namespace std::chrono_literals;
+
+  // A repeating timer cancels itself after its nested call.
+  {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    uint64_t id = 0;
+    int calls = 0;
+    size_t nested = 99;
+    bool delay_inside = true;
+    id = core.set_timer(
+        100ms,
+        [&] {
+          ++calls;
+          if (calls == 1) {
+            nested = core.run_due_timers(t0 + 500ms);
+            delay_inside =
+                core.next_timer_delay(t0 + 500ms).has_value();
+            core.cancel_timer(id);
+          }
+        },
+        true);
+    CHECK(core.run_due_timers(t0 + 150ms) == 1);
+    CHECK(calls == 1 && nested == 0 && !delay_inside);
+    CHECK(!core.next_timer_delay(t0 + 1000ms).has_value());
+    CHECK(core.run_due_timers(t0 + 1000ms) == 0);
+    CHECK(calls == 1);
+  }
+
+  // A nested timer cancels the repeating timer whose callback is running.
+  {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    uint64_t a_id = 0;
+    int a = 0, b = 0;
+    size_t nested = 99;
+    a_id = core.set_timer(
+        10ms,
+        [&] {
+          ++a;
+          if (a == 1) nested = core.run_due_timers(t0 + 500ms);
+        },
+        true);
+    core.set_timer(
+        20ms,
+        [&] {
+          ++b;
+          core.cancel_timer(a_id);
+        },
+        false);
+    CHECK(core.run_due_timers(t0 + 50ms) == 1);
+    CHECK(a == 1 && b == 1 && nested == 1);
+    CHECK(core.run_due_timers(t0 + 1000ms) == 0);
+    CHECK(a == 1);
+  }
+
+  // A throwing repeating timer runs again at its next beat.
+  {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    int calls = 0;
+    bool threw = false;
+    bool delay_inside = true;
+    core.set_timer(
+        100ms,
+        [&] {
+          ++calls;
+          if (calls == 1) {
+            delay_inside =
+                core.next_timer_delay(t0 + 150ms).has_value();
+            throw 1;
+          }
+        },
+        true);
+    try {
+      (void)core.run_due_timers(t0 + 150ms);
+    } catch (...) {
+      threw = true;
+    }
+    CHECK(threw && calls == 1 && !delay_inside);
+    CHECK(core.next_timer_delay(t0 + 150ms).has_value());
+    CHECK(core.run_due_timers(t0 + 250ms) == 1);
+    CHECK(calls == 2);
+  }
+}
+
+void test_loop_core_running_timer_rearm() {
+  using namespace std::chrono_literals;
+  core::LoopCore core;
+  auto t0 = core::LoopCore::Clock::now();
+  std::vector<std::optional<core::LoopCore::Milliseconds>> arms;
+  core.set_hooks({
+      .arm_timer =
+          [&](std::optional<core::LoopCore::Milliseconds> delay) {
+            arms.push_back(delay);
+          },
+      .wake = [] {},
+  });
+  bool delay_inside = true;
+  bool rearm_excluded = false;
+  uint64_t other = 0;
+  core.set_timer(
+      10ms,
+      [&] {
+        core.cancel_timer(other);
+        delay_inside = core.next_timer_delay(t0 + 50ms).has_value();
+        rearm_excluded = !arms.empty() && !arms.back().has_value();
+      },
+      true);
+  other = core.set_timer(20ms, [] {}, true);
+  arms.clear();
+  CHECK(core.run_due_timers(t0 + 50ms) == 1);
+  CHECK(!delay_inside);
+  CHECK(rearm_excluded);
+}
+
+void test_loop_core_nested_batch() {
+  using namespace std::chrono_literals;
+
+  // A and B are due together; A's nested call runs B once.
+  for (const bool repeat_b : {false, true}) {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    int a = 0, b = 0;
+    size_t nested = 0;
+    bool first = true;
+    core.set_timer(
+        10ms,
+        [&] {
+          if (!first) return;
+          first = false;
+          ++a;
+          nested = core.run_due_timers(t0 + 50ms);
+        },
+        false);
+    core.set_timer(20ms, [&] { ++b; }, repeat_b);
+    CHECK(core.run_due_timers(t0 + 50ms) == 1);
+    CHECK(a == 1 && b == 1);
+    CHECK(nested == 1);
+    CHECK(core.run_due_timers(t0 + 50ms) == 0);
+    CHECK(a == 1 && b == 1);
+  }
+}
+
+void test_loop_core_nested_cancel() {
+  using namespace std::chrono_literals;
+
+  // Another timer of the batch cancels a repeating timer before it runs.
+  {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    int a = 0, b = 0;
+    uint64_t b_id = 0;
+    core.set_timer(
+        10ms,
+        [&] {
+          ++a;
+          core.cancel_timer(b_id);
+        },
+        false);
+    b_id = core.set_timer(20ms, [&] { ++b; }, true);
+    CHECK(core.run_due_timers(t0 + 50ms) == 1);
+    CHECK(a == 1 && b == 0);
+    CHECK(!core.next_timer_delay(t0 + 500ms).has_value());
+  }
+
+  // A timer in the nested call cancels the outer batch's last timer.
+  {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    int a = 0, b = 0, c = 0;
+    uint64_t c_id = 0;
+    size_t nested = 0;
+    bool first = true;
+    core.set_timer(
+        10ms,
+        [&] {
+          if (!first) return;
+          first = false;
+          ++a;
+          nested = core.run_due_timers(t0 + 50ms);
+        },
+        false);
+    core.set_timer(
+        20ms,
+        [&] {
+          ++b;
+          core.cancel_timer(c_id);
+        },
+        false);
+    c_id = core.set_timer(30ms, [&] { ++c; }, false);
+    CHECK(core.run_due_timers(t0 + 50ms) == 1);
+    CHECK(a == 1 && b == 1 && c == 0);
+    CHECK(nested == 1);
+    CHECK(core.run_due_timers(t0 + 100ms) == 0);
+  }
+}
+
+void test_loop_core_timer_add_and_throw() {
+  using namespace std::chrono_literals;
+
+  // A callback can add a future timer.
+  {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    int added = 0;
+    core.set_timer(
+        10ms,
+        [&] {
+          core.set_timer(100ms, [&] { ++added; }, false);
+        },
+        false);
+    CHECK(core.run_due_timers(t0 + 50ms) == 1);
+    CHECK(added == 0);
+    CHECK(core.run_due_timers(t0 + 300ms) == 1);
+    CHECK(added == 1);
+  }
+
+  // A callback can add a timer that its nested call runs.
+  {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    int added = 0;
+    size_t nested = 0;
+    bool first = true;
+    core.set_timer(
+        10ms,
+        [&] {
+          if (!first) return;
+          first = false;
+          core.set_timer(0ms, [&] { ++added; }, false);
+          nested = core.run_due_timers(t0 + 50ms);
+        },
+        false);
+    CHECK(core.run_due_timers(t0 + 50ms) == 1);
+    CHECK(nested == 1);
+    CHECK(added == 1);
+    CHECK(core.run_due_timers(t0 + 200ms) == 0);
+    CHECK(added == 1);
+  }
+
+  // A throwing one-shot is already removed when its callback runs.
+  {
+    core::LoopCore core;
+    auto t0 = core::LoopCore::Clock::now();
+    int fired = 0;
+    bool threw = false;
+    core.set_timer(
+        10ms,
+        [&] {
+          ++fired;
+          throw 1;
+        },
+        false);
+    try {
+      (void)core.run_due_timers(t0 + 50ms);
+    } catch (...) {
+      threw = true;
+    }
+    bool again_threw = false;
+    size_t again = 99;
+    try {
+      again = core.run_due_timers(t0 + 200ms);
+    } catch (...) {
+      again_threw = true;
+    }
+    CHECK(threw && fired == 1);
+    CHECK(!again_threw && again == 0);
+    CHECK(fired == 1);
+    CHECK(!core.next_timer_delay(t0 + 200ms).has_value());
+  }
 }
 
 // --- M8.1: caret blink driven by the global loop ----------------------------
@@ -5513,6 +6692,7 @@ void test_list_view_lazy_random_against_reference() {
         size_t row = 0;
         float screen = 0;
         float height = 0;
+        float width = 0;
       };
       Anchor anchor;
       if (rig.lv->row_count() > 0) {
@@ -5522,6 +6702,7 @@ void test_list_view_lazy_random_against_reference() {
         anchor.row = rig.lv->first_visible_row();
         anchor.screen = rig.lv->row_offset(anchor.row) - rig.sv->scroll_offset();
         anchor.height = rig.model.actual_height(anchor.row, rig.lv->size().w);
+        anchor.width = rig.lv->size().w;
       }
       size_t mapped = anchor.row;
       bool mapped_valid = anchor.valid;
@@ -5636,7 +6817,7 @@ void test_list_view_lazy_random_against_reference() {
               ref_offset(mapped + 1) - ref_offset(mapped);
           float expected_screen = anchor.screen;
           if (anchor.screen < -0.01f && anchor.height > 0.0f &&
-              std::fabs(new_height - anchor.height) > 0.01f) {
+              anchor.width != rig.lv->size().w) {
             expected_screen = anchor.screen * (new_height / anchor.height);
           }
           const float desired = rig.lv->row_offset(mapped) - expected_screen;
@@ -5962,29 +7143,524 @@ void test_list_view_lazy_tall_anchor_fraction() {
     HeightRig rig(heights, 20.0f, 0.0f, 400.0f, true);
     rig.sv->set_scroll_offset(250.0f);
     rig.sv->layout();
-    const float old_h = rig.model.row_height(0, rig.lv->size().w);
+    const float old_offset = rig.sv->scroll_offset();
     const float old_screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
     rig.model.real[0] = 150.0f;
     rig.lv->rows_changed(0, 1);
     rig.sv->layout();
-    const float new_h = rig.model.row_height(0, rig.lv->size().w);
-    CHECK(rig.lv->first_visible_row() == 0);
+    CHECK(rig.lv->first_visible_row() > 0);
     const float screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
-    CHECK(std::fabs(screen - old_screen * (new_h / old_h)) < 0.5f);
+    CHECK(std::fabs(rig.sv->scroll_offset() - old_offset) < 0.5f);
+    CHECK(std::fabs(screen - old_screen) < 0.5f);
   }
   {
     HeightRig rig(heights, 20.0f, 0.0f, 400.0f, true);
     rig.sv->set_scroll_offset(250.0f);
     rig.sv->layout();
-    const float old_h = rig.model.row_height(0, rig.lv->size().w);
+    const float old_offset = rig.sv->scroll_offset();
     const float old_screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
     rig.model.real[0] = 150.0f;
     rig.lv->reload();
     rig.sv->layout();
-    const float new_h = rig.model.row_height(0, rig.lv->size().w);
-    CHECK(rig.lv->first_visible_row() == 0);
+    CHECK(rig.lv->first_visible_row() > 0);
     const float screen = rig.lv->row_offset(0) - rig.sv->scroll_offset();
-    CHECK(std::fabs(screen - old_screen * (new_h / old_h)) < 0.5f);
+    CHECK(std::fabs(rig.sv->scroll_offset() - old_offset) < 0.5f);
+    CHECK(std::fabs(screen - old_screen) < 0.5f);
+  }
+}
+
+class GrowRowModel final : public ListView::Model {
+ public:
+  std::vector<float> heights;
+  std::vector<float> estimates;
+  bool use_estimates = true;
+  bool width_scales = false;
+  float base_width = 300.0f;
+
+  size_t row_count() const override { return heights.size(); }
+  float scaled(float height, float width) const {
+    return width_scales ? height * base_width / width : height;
+  }
+  float row_height(size_t i, float width) const override {
+    return scaled(heights[i], width);
+  }
+  float estimated_row_height(size_t i, float width) const override {
+    if (!use_estimates) return ListView::Model::kNoEstimate;
+    const float estimate = estimates.empty() ? 20.0f : estimates[i];
+    return scaled(estimate, width);
+  }
+  void bind_row(View&, size_t) override {}
+};
+
+struct GrowListRig {
+  RootView root;
+  ScrollView* sv = nullptr;
+  ListView* lv = nullptr;
+  GrowRowModel model;
+
+  GrowListRig(std::vector<float> row_heights, bool estimates,
+              Size viewport = {300.0f, 240.0f}, bool width_scales = false) {
+    model.heights = std::move(row_heights);
+    model.estimates = model.heights;
+    model.use_estimates = estimates;
+    model.width_scales = width_scales;
+    root.set_size(viewport);
+    sv = root.add_child(std::make_unique<ScrollView>());
+    sv->set_bounds({0, 0, viewport.w, viewport.h});
+    lv = static_cast<ListView*>(
+        sv->set_contents(std::make_unique<ListView>()));
+    lv->set_row_factory([] { return std::make_unique<ProbeView>(); });
+    lv->set_model(&model);
+    sv->layout();
+  }
+
+  float screen_y(size_t row) const {
+    return lv->row_offset(row) - sv->scroll_offset();
+  }
+  void set_row_height(size_t index, float height, bool sync_estimate = true) {
+    model.heights[index] = height;
+    if (sync_estimate) model.estimates[index] = height;
+  }
+};
+
+void test_list_view_growing_row_stays() {
+  for (bool estimates : {false, true}) {
+    for (bool stick : {false, true}) {
+      GrowListRig rig({40.0f, 1200.0f, 40.0f, 40.0f, 40.0f, 40.0f, 40.0f,
+                       40.0f},
+                      estimates);
+      rig.lv->set_stick_to_bottom(stick);
+      rig.sv->set_scroll_offset(rig.lv->row_offset(1) + 120.0f);
+      rig.sv->layout();
+      CHECK(rig.lv->first_visible_row() == 1);
+      const float offset = rig.sv->scroll_offset();
+      CHECK(offset == 160.0f);
+      CHECK(rig.screen_y(1) == -120.0f);
+      for (int step = 0; step < 12; ++step) {
+        rig.set_row_height(1, 1200.0f + 25.0f * static_cast<float>(step + 1));
+        rig.lv->rows_changed(1, 1);
+        CHECK(rig.sv->scroll_offset() == offset);
+        CHECK(rig.screen_y(1) == -120.0f);
+        if (step % 2 == 0) {
+          rig.sv->layout();
+          CHECK(rig.sv->scroll_offset() == offset);
+          CHECK(rig.screen_y(1) == -120.0f);
+        }
+      }
+    }
+    if (estimates) {
+      for (bool stick : {false, true}) {
+        GrowListRig rig({40.0f, 1200.0f, 40.0f, 40.0f, 40.0f, 40.0f, 40.0f,
+                         40.0f},
+                        true);
+        rig.lv->set_stick_to_bottom(stick);
+        rig.sv->set_scroll_offset(rig.lv->row_offset(1) + 120.0f);
+        rig.sv->layout();
+        const float offset = rig.sv->scroll_offset();
+        CHECK(offset == 160.0f);
+        for (int step = 0; step < 12; ++step) {
+          rig.set_row_height(1,
+                             1200.0f + 27.0f * static_cast<float>(step + 1));
+          rig.lv->reload();
+          CHECK(rig.sv->scroll_offset() == offset);
+          CHECK(rig.screen_y(1) == -120.0f);
+          if (step % 2 == 0) {
+            rig.sv->layout();
+            CHECK(rig.sv->scroll_offset() == offset);
+          }
+        }
+      }
+    }
+  }
+}
+
+void test_list_view_growing_row_context() {
+  for (bool estimates : {false, true}) {
+    for (bool stick : {false, true}) {
+      // Middle row with rows after it.
+      {
+        GrowListRig rig({40.0f, 1200.0f, 50.0f, 60.0f, 70.0f, 80.0f},
+                        estimates);
+        rig.lv->set_stick_to_bottom(stick);
+        rig.sv->set_scroll_offset(rig.lv->row_offset(1) + 120.0f);
+        rig.sv->layout();
+        CHECK(rig.lv->first_visible_row() == 1);
+        const float offset = rig.sv->scroll_offset();
+        const float tail_start = rig.lv->row_offset(2);
+        CHECK(offset == 160.0f);
+        float total_growth = 0.0f;
+        for (int step = 0; step < 12; ++step) {
+          total_growth += 20.0f;
+          rig.set_row_height(
+              1, 1200.0f + total_growth);
+          rig.lv->rows_changed(1, 1);
+          CHECK(rig.sv->scroll_offset() == offset);
+          CHECK(rig.screen_y(1) == -120.0f);
+          CHECK(std::fabs((rig.lv->row_offset(2) - tail_start) - total_growth) <
+                0.01f);
+        }
+      }
+
+      // The growing row is the last one.
+      {
+        GrowListRig rig({40.0f, 40.0f, 40.0f, 40.0f, 1200.0f}, estimates);
+        rig.lv->set_stick_to_bottom(stick);
+        rig.sv->set_scroll_offset(rig.lv->row_offset(4) + 120.0f);
+        rig.sv->layout();
+        CHECK(rig.lv->first_visible_row() == 4);
+        const float offset = rig.sv->scroll_offset();
+        CHECK(offset == 280.0f);
+        for (int step = 0; step < 10; ++step) {
+          rig.set_row_height(4,
+                             1200.0f + 30.0f * static_cast<float>(step + 1));
+          rig.lv->rows_changed(4, 1);
+          CHECK(rig.sv->scroll_offset() == offset);
+          CHECK(rig.screen_y(4) == -120.0f);
+        }
+      }
+
+      // Together with rows_appended.
+      {
+        GrowListRig rig({40.0f, 1200.0f, 50.0f, 60.0f, 70.0f, 80.0f},
+                        estimates);
+        rig.lv->set_stick_to_bottom(stick);
+        rig.sv->set_scroll_offset(rig.lv->row_offset(1) + 120.0f);
+        rig.sv->layout();
+        const float offset = rig.sv->scroll_offset();
+        CHECK(offset == 160.0f);
+        for (int step = 0; step < 6; ++step) {
+          rig.set_row_height(1, 1200.0f + 15.0f * static_cast<float>(step + 1));
+          rig.lv->rows_changed(1, 1);
+          CHECK(rig.sv->scroll_offset() == offset);
+          CHECK(rig.screen_y(1) == -120.0f);
+          rig.model.heights.push_back(45.0f);
+          rig.model.estimates.push_back(45.0f);
+          rig.lv->rows_appended(1);
+          CHECK(rig.sv->scroll_offset() == offset);
+          CHECK(rig.screen_y(1) == -120.0f);
+        }
+      }
+
+      // A row above changes height, alone and together with the growing row.
+      {
+        GrowListRig rig({40.0f, 1200.0f, 50.0f, 60.0f, 70.0f, 80.0f},
+                        estimates);
+        rig.lv->set_stick_to_bottom(stick);
+        rig.sv->set_scroll_offset(rig.lv->row_offset(1) + 120.0f);
+        rig.sv->layout();
+        CHECK(rig.screen_y(1) == -120.0f);
+        CHECK(rig.sv->scroll_offset() == 160.0f);
+
+        rig.set_row_height(0, 90.0f);
+        rig.lv->rows_changed(0, 1);
+        CHECK(rig.screen_y(1) == -120.0f);
+        CHECK(rig.sv->scroll_offset() == 210.0f);
+
+        rig.set_row_height(0, 130.0f);
+        rig.set_row_height(1, 1300.0f);
+        rig.lv->rows_changed(0, 2);
+        CHECK(rig.screen_y(1) == -120.0f);
+        CHECK(rig.sv->scroll_offset() == 250.0f);
+
+        rig.set_row_height(1, 1350.0f);
+        rig.lv->rows_changed(1, 1);
+        CHECK(rig.screen_y(1) == -120.0f);
+        CHECK(rig.sv->scroll_offset() == 250.0f);
+      }
+    }
+  }
+}
+
+void test_list_view_growing_row_bottom() {
+  for (bool estimates : {false, true}) {
+    GrowListRig rig({40.0f, 40.0f, 40.0f, 40.0f, 1200.0f}, estimates);
+    rig.lv->set_stick_to_bottom(true);
+    rig.sv->scroll_to_bottom();
+    rig.sv->layout();
+    CHECK(rig.sv->scroll_offset() == rig.sv->max_scroll());
+
+    for (int step = 0; step < 8; ++step) {
+      rig.set_row_height(4, 1200.0f + 35.0f * static_cast<float>(step + 1));
+      rig.lv->rows_changed(4, 1);
+      CHECK(rig.sv->scroll_offset() == rig.sv->max_scroll());
+    }
+
+    const float bottom = rig.sv->scroll_offset();
+    rig.root.dispatch_mouse(
+        {MouseKind::Wheel, {10, 10}, MouseButton::None, 1.0f});
+    rig.sv->layout();
+    CHECK(rig.sv->scroll_offset() == bottom - 24.0f);
+    const float stopped = rig.sv->scroll_offset();
+    rig.set_row_height(4, 1200.0f + 35.0f * 9.0f);
+    rig.lv->rows_changed(4, 1);
+    CHECK(rig.sv->scroll_offset() == stopped);
+    CHECK(rig.sv->scroll_offset() < rig.sv->max_scroll());
+
+    int guard = 0;
+    while (rig.sv->scroll_offset() < rig.sv->max_scroll() - 0.5f &&
+           guard++ < 100) {
+      rig.root.dispatch_mouse(
+          {MouseKind::Wheel, {10, 10}, MouseButton::None, -1.0f});
+      rig.sv->layout();
+    }
+    CHECK(rig.sv->scroll_offset() == rig.sv->max_scroll());
+    for (int step = 0; step < 4; ++step) {
+      rig.set_row_height(4, 1200.0f + 35.0f * static_cast<float>(10 + step));
+      rig.lv->rows_changed(4, 1);
+      CHECK(rig.sv->scroll_offset() == rig.sv->max_scroll());
+    }
+  }
+}
+
+void test_list_view_growing_row_estimates() {
+  for (bool stick : {false, true}) {
+    GrowListRig rig({40.0f, 1200.0f, 40.0f, 40.0f, 40.0f, 40.0f, 40.0f,
+                     40.0f, 40.0f, 40.0f},
+                    true);
+    rig.lv->set_stick_to_bottom(stick);
+    rig.sv->set_scroll_offset(rig.lv->row_offset(1) + 120.0f);
+    rig.sv->layout();
+    const float offset = rig.sv->scroll_offset();
+    CHECK(offset == 160.0f);
+    CHECK(rig.screen_y(1) == -120.0f);
+    for (int step = 0; step < 10; ++step) {
+      rig.set_row_height(1, 1200.0f + 40.0f * static_cast<float>(step + 1),
+                         false);
+      rig.model.estimates[1] = (step % 2 == 0) ? 1.0f : 50000.0f;
+      rig.lv->rows_changed(1, 1);
+      CHECK(rig.sv->scroll_offset() == offset);
+      CHECK(rig.screen_y(1) == -120.0f);
+      if (step % 3 == 0) {
+        rig.sv->layout();
+        CHECK(rig.sv->scroll_offset() == offset);
+        CHECK(rig.screen_y(1) == -120.0f);
+      }
+    }
+  }
+
+  // Reload builds estimates first and then measures the visible row.
+  GrowListRig rig({40.0f, 1200.0f, 40.0f, 40.0f, 40.0f, 40.0f, 40.0f,
+                   40.0f, 40.0f, 40.0f},
+                  true);
+  rig.sv->set_scroll_offset(rig.lv->row_offset(1) + 120.0f);
+  rig.sv->layout();
+  const float offset = rig.sv->scroll_offset();
+  for (int step = 0; step < 8; ++step) {
+    rig.set_row_height(1, 1200.0f + 30.0f * static_cast<float>(step + 1),
+                       false);
+    rig.model.estimates[1] = (step % 2 == 0) ? 1.0f : 50000.0f;
+    rig.lv->reload();
+    CHECK(rig.sv->scroll_offset() == offset);
+    CHECK(rig.screen_y(1) == -120.0f);
+  }
+}
+
+void test_list_view_growing_row_viewport_width() {
+  // Viewport height changes during growth, away from the bottom.
+  for (bool estimates : {false, true}) {
+    for (bool stick : {false, true}) {
+      GrowListRig rig({40.0f, 1200.0f, 50.0f, 60.0f, 70.0f, 80.0f},
+                      estimates);
+      rig.lv->set_stick_to_bottom(stick);
+      rig.sv->set_scroll_offset(rig.lv->row_offset(1) + 120.0f);
+      rig.sv->layout();
+      const float offset = rig.sv->scroll_offset();
+      CHECK(offset == 160.0f);
+      CHECK(rig.screen_y(1) == -120.0f);
+      for (float viewport_h : {320.0f, 160.0f, 280.0f, 180.0f, 360.0f,
+                               200.0f}) {
+        rig.sv->set_bounds({0, 0, 300.0f, viewport_h});
+        rig.sv->layout();
+        CHECK(rig.sv->scroll_offset() == offset);
+        CHECK(rig.screen_y(1) == -120.0f);
+        rig.set_row_height(1, rig.model.heights[1] + 25.0f);
+        rig.lv->rows_changed(1, 1);
+        CHECK(rig.sv->scroll_offset() == offset);
+        CHECK(rig.screen_y(1) == -120.0f);
+      }
+    }
+  }
+
+  // Viewport height changes while pinned to the bottom.
+  for (bool estimates : {false, true}) {
+    GrowListRig rig({40.0f, 40.0f, 40.0f, 40.0f, 1200.0f}, estimates);
+    rig.lv->set_stick_to_bottom(true);
+    rig.sv->scroll_to_bottom();
+    rig.sv->layout();
+    for (float viewport_h : {180.0f, 300.0f, 160.0f, 260.0f}) {
+      rig.sv->set_bounds({0, 0, 300.0f, viewport_h});
+      rig.sv->layout();
+      CHECK(rig.sv->scroll_offset() == rig.sv->max_scroll());
+      rig.set_row_height(4, rig.model.heights[4] + 30.0f);
+      rig.lv->rows_changed(4, 1);
+      CHECK(rig.sv->scroll_offset() == rig.sv->max_scroll());
+    }
+  }
+
+  // Width change between two growth steps scales once, then growth at the
+  // new width keeps the offset again.
+  for (bool estimates : {false, true}) {
+    for (bool stick : {false, true}) {
+      GrowListRig rig({40.0f, 1200.0f, 50.0f, 60.0f, 70.0f, 80.0f},
+                      estimates, {300.0f, 240.0f}, true);
+      rig.lv->set_stick_to_bottom(stick);
+      rig.sv->set_scroll_offset(rig.lv->row_offset(1) + 120.0f);
+      rig.sv->layout();
+      CHECK(rig.lv->first_visible_row() == 1);
+      CHECK(std::fabs(rig.screen_y(1) + 120.0f) < 0.01f);
+
+      rig.set_row_height(1, rig.model.heights[1] + 80.0f);
+      rig.lv->rows_changed(1, 1);
+      const float offset = rig.sv->scroll_offset();
+      const float old_width = rig.lv->size().w;
+      const float old_height = rig.model.row_height(1, old_width);
+      const float old_screen = rig.screen_y(1);
+
+      rig.sv->set_bounds({0, 0, 200.0f, 240.0f});
+      rig.sv->layout();
+      const float new_width = rig.lv->size().w;
+      CHECK(new_width != old_width);
+      const float new_height = rig.model.row_height(1, new_width);
+      const float expected_screen = old_screen * (new_height / old_height);
+      const float expected_offset =
+          rig.lv->row_offset(1) - expected_screen;
+      CHECK(std::fabs(rig.screen_y(1) - expected_screen) < 0.05f);
+      CHECK(std::fabs(rig.sv->scroll_offset() - expected_offset) < 0.05f);
+
+      const float scaled_offset = rig.sv->scroll_offset();
+      rig.sv->layout();
+      CHECK(std::fabs(rig.sv->scroll_offset() - scaled_offset) < 0.01f);
+
+      rig.set_row_height(1, rig.model.heights[1] + 80.0f);
+      rig.lv->rows_changed(1, 1);
+      CHECK(std::fabs(rig.sv->scroll_offset() - scaled_offset) < 0.05f);
+      CHECK(std::fabs(rig.screen_y(1) - expected_screen) < 0.05f);
+      (void)offset;
+    }
+  }
+}
+
+void test_list_view_shrinking_row_matches_eager() {
+  auto check_same = [](GrowListRig& estimates, GrowListRig& plain) {
+    CHECK(estimates.sv->scroll_offset() == plain.sv->scroll_offset());
+    CHECK(estimates.lv->first_visible_row() == plain.lv->first_visible_row());
+    const size_t row = plain.lv->first_visible_row();
+    CHECK(std::fabs(estimates.screen_y(row) - plain.screen_y(row)) < 0.01f);
+  };
+  const std::vector<float> middle_heights{
+      40.0f, 1200.0f, 60.0f, 60.0f, 60.0f, 60.0f, 60.0f, 60.0f, 60.0f,
+      60.0f, 60.0f, 60.0f};
+
+  for (bool stick : {false, true}) {
+    // A row that gets shorter in several steps, then grows and shrinks in
+    // turn, matches the list without estimates.
+    {
+      GrowListRig estimates(middle_heights, true);
+      GrowListRig plain(middle_heights, false);
+      estimates.lv->set_stick_to_bottom(stick);
+      plain.lv->set_stick_to_bottom(stick);
+      estimates.sv->set_scroll_offset(estimates.lv->row_offset(1) + 600.0f);
+      plain.sv->set_scroll_offset(plain.lv->row_offset(1) + 600.0f);
+      estimates.sv->layout();
+      plain.sv->layout();
+      CHECK(estimates.sv->scroll_offset() == 640.0f);
+      CHECK(estimates.screen_y(1) == -600.0f);
+      check_same(estimates, plain);
+
+      auto set_row = [&](float height) {
+        estimates.set_row_height(1, height);
+        plain.set_row_height(1, height);
+        estimates.lv->rows_changed(1, 1);
+        plain.lv->rows_changed(1, 1);
+      };
+      for (float height :
+           {1150.0f, 1100.0f, 1050.0f, 1000.0f, 950.0f, 900.0f}) {
+        set_row(height);
+        check_same(estimates, plain);
+        CHECK(estimates.sv->scroll_offset() == 640.0f);
+        CHECK(estimates.screen_y(1) == -600.0f);
+        CHECK(estimates.lv->first_visible_row() == 1);
+      }
+      for (float height : {1050.0f, 1200.0f, 950.0f, 700.0f, 650.0f}) {
+        set_row(height);
+        check_same(estimates, plain);
+        CHECK(estimates.sv->scroll_offset() == 640.0f);
+        CHECK(estimates.screen_y(1) == -600.0f);
+        CHECK(estimates.lv->first_visible_row() == 1);
+      }
+    }
+
+    // The row becomes shorter than its scrolled part and ends above the
+    // viewport; the offset still fits and rows after it are visible.
+    {
+      GrowListRig estimates(middle_heights, true);
+      GrowListRig plain(middle_heights, false);
+      estimates.lv->set_stick_to_bottom(stick);
+      plain.lv->set_stick_to_bottom(stick);
+      estimates.sv->set_scroll_offset(estimates.lv->row_offset(1) + 600.0f);
+      plain.sv->set_scroll_offset(plain.lv->row_offset(1) + 600.0f);
+      estimates.sv->layout();
+      plain.sv->layout();
+      estimates.set_row_height(1, 400.0f);
+      plain.set_row_height(1, 400.0f);
+      estimates.lv->rows_changed(1, 1);
+      plain.lv->rows_changed(1, 1);
+      check_same(estimates, plain);
+      CHECK(estimates.sv->scroll_offset() == 640.0f);
+      CHECK(plain.sv->scroll_offset() == 640.0f);
+      CHECK(estimates.screen_y(1) == -600.0f);
+      CHECK(plain.screen_y(1) == -600.0f);
+      CHECK(estimates.lv->first_visible_row() > 1);
+      CHECK(estimates.lv->realized_range() == plain.lv->realized_range());
+    }
+
+    // The list becomes shorter than the old offset: both clamp to the end.
+    {
+      GrowListRig estimates(middle_heights, true);
+      GrowListRig plain(middle_heights, false);
+      estimates.lv->set_stick_to_bottom(stick);
+      plain.lv->set_stick_to_bottom(stick);
+      estimates.sv->set_scroll_offset(estimates.lv->row_offset(1) + 600.0f);
+      plain.sv->set_scroll_offset(plain.lv->row_offset(1) + 600.0f);
+      estimates.sv->layout();
+      plain.sv->layout();
+      estimates.set_row_height(1, 100.0f);
+      plain.set_row_height(1, 100.0f);
+      estimates.lv->rows_changed(1, 1);
+      plain.lv->rows_changed(1, 1);
+      check_same(estimates, plain);
+      CHECK(estimates.sv->scroll_offset() == estimates.sv->max_scroll());
+      CHECK(plain.sv->scroll_offset() == plain.sv->max_scroll());
+      CHECK(std::fabs(estimates.sv->max_scroll() -
+                      plain.sv->max_scroll()) < 0.01f);
+      CHECK(estimates.sv->scroll_offset() == 500.0f);
+    }
+  }
+
+  // At the bottom, shrinking follows with stick on; with stick off both
+  // match each other as the end clamps the offset.
+  for (bool stick : {false, true}) {
+    GrowListRig estimates({40.0f, 40.0f, 40.0f, 1200.0f}, true);
+    GrowListRig plain({40.0f, 40.0f, 40.0f, 1200.0f}, false);
+    estimates.lv->set_stick_to_bottom(stick);
+    plain.lv->set_stick_to_bottom(stick);
+    estimates.sv->scroll_to_bottom();
+    plain.sv->scroll_to_bottom();
+    estimates.sv->layout();
+    plain.sv->layout();
+    check_same(estimates, plain);
+    for (float height : {1100.0f, 950.0f, 800.0f, 650.0f, 500.0f, 350.0f,
+                         200.0f, 80.0f, 40.0f}) {
+      estimates.set_row_height(3, height);
+      plain.set_row_height(3, height);
+      estimates.lv->rows_changed(3, 1);
+      plain.lv->rows_changed(3, 1);
+      if (stick) {
+        CHECK(estimates.sv->scroll_offset() == estimates.sv->max_scroll());
+        CHECK(plain.sv->scroll_offset() == plain.sv->max_scroll());
+      }
+      check_same(estimates, plain);
+    }
   }
 }
 
@@ -6564,6 +8240,65 @@ void test_text_layout_line_breaks() {
   }
 }
 
+void test_text_layout_byte_glyph_conversion() {
+  text::Layout lay;
+  const FontSpec mono{13, false, true};
+  auto set = [&](const std::string& s) {
+    lay.set_runs({{s, {mono, colors::kBlack, false, {}}}});
+    lay.layout(10000);
+  };
+
+  set("abc");
+  CHECK(lay.glyph_count() == 3);
+  for (uint32_t g = 0; g <= 3; ++g) {
+    CHECK(lay.byte_offset_for_glyph(g) == g);
+    CHECK(lay.glyph_for_byte_offset(g) == g);
+  }
+
+  set("caf\xC3\xA9");  // "café"
+  CHECK(lay.glyph_count() == 4);
+  CHECK(lay.glyph_for_byte_offset(0) == 0);
+  CHECK(lay.glyph_for_byte_offset(2) == 2);
+  CHECK(lay.glyph_for_byte_offset(3) == 3);
+  CHECK(lay.glyph_for_byte_offset(4) == 3);  // inside é: cluster start
+  CHECK(lay.glyph_for_byte_offset(5) == 4);  // end of text
+  CHECK(lay.glyph_for_byte_offset(99) == 4);
+  CHECK(lay.byte_offset_for_glyph(3) == 3);
+  CHECK(lay.byte_offset_for_glyph(4) == 5);
+
+  const std::string family =
+      "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D"
+      "\xF0\x9F\x91\xA7";
+  CHECK(family.size() == 18);
+  const std::string emoji = "a" + family + "b";
+  set(emoji);
+  CHECK(lay.glyph_count() == 3);
+  CHECK(lay.byte_offset_for_glyph(0) == 0);
+  CHECK(lay.byte_offset_for_glyph(1) == 1);
+  CHECK(lay.byte_offset_for_glyph(2) == 19);
+  CHECK(lay.byte_offset_for_glyph(3) == 20);
+  CHECK(lay.glyph_for_byte_offset(1) == 1);
+  CHECK(lay.glyph_for_byte_offset(5) == 1);
+  CHECK(lay.glyph_for_byte_offset(18) == 1);
+  CHECK(lay.glyph_for_byte_offset(19) == 2);
+  CHECK(lay.glyph_for_byte_offset(20) == 3);
+  CHECK(lay.glyph_for_byte_offset(100) == 3);
+
+  set("e\xCC\x81x");
+  CHECK(lay.glyph_count() == 2);
+  CHECK(lay.glyph_for_byte_offset(0) == 0);
+  CHECK(lay.glyph_for_byte_offset(1) == 0);
+  CHECK(lay.glyph_for_byte_offset(2) == 0);
+  CHECK(lay.glyph_for_byte_offset(3) == 1);
+  CHECK(lay.glyph_for_byte_offset(4) == 2);
+  CHECK(lay.byte_offset_for_glyph(1) == 3);
+  CHECK(lay.byte_offset_for_glyph(2) == 4);
+
+  set("");
+  CHECK(lay.glyph_for_byte_offset(0) == 0);
+  CHECK(lay.byte_offset_for_glyph(0) == 0);
+}
+
 void test_text_layout_emoji_clusters() {
   text::Layout lay;
   // Family emoji (3 bases + 2 ZWJ), JP flag (2 RI) are single clusters.
@@ -6875,6 +8610,479 @@ void test_text_view_empty_line_clicks() {
   }
 }
 
+void test_text_view_set_selection() {
+  const FontSpec mono{13, false, true};
+  RootView root;
+  root.set_size({400, 200});
+  auto* tv = root.add_child(std::make_unique<TextView>());
+  tv->set_bounds({0, 0, 400, 200});
+  tv->set_base_style(mono, colors::kBlack);
+  tv->set_plain_text("hello world");
+  FakeClipboard clip;
+  tv->set_clipboard(&clip);
+  root.set_focus(tv);
+
+  const auto is_selection = [&](uint32_t b, uint32_t e) {
+    return tv->selection() == std::pair<uint32_t, uint32_t>{b, e};
+  };
+
+  tv->set_selection(2, 5);
+  CHECK(is_selection(2, 5));
+  CHECK(tv->selected_text() == "llo");
+  root.dispatch_key(key_down('C', true, false, true));
+  CHECK(clip.data == "llo");
+
+  tv->set_selection(8, 3);
+  CHECK(is_selection(3, 8));
+  CHECK(tv->selected_text() == "lo wo");
+  clip.data.clear();
+  root.dispatch_key(key_down('C', true, false, true));
+  CHECK(clip.data == "lo wo");
+
+  tv->set_selection(999, 4);
+  CHECK(is_selection(4, 11));
+  CHECK(tv->selected_text() == "o world");
+  tv->set_selection(999, 999);
+  CHECK(is_selection(0, 0));
+  CHECK(tv->selected_text().empty());
+
+  tv->set_selection(5, 5);
+  CHECK(is_selection(0, 0));
+  CHECK(tv->selected_text().empty());
+  clip.data.clear();
+  root.dispatch_key(key_down('C', true, false, true));
+  CHECK(clip.data.empty());
+
+  // A programmatic selection during a mouse drag is ignored.
+  const float w0 = measure_ui_text("x", mono);
+  root.dispatch_mouse(mouse(MouseKind::Down, 0.1f, 2, MouseButton::Left));
+  root.dispatch_mouse(mouse(MouseKind::Move, w0 * 3 + 0.1f, 2));
+  CHECK(is_selection(0, 3));
+  tv->set_selection(5, 8);
+  CHECK(is_selection(0, 3));
+  root.dispatch_mouse(mouse(MouseKind::Move, w0 * 2 + 0.1f, 2));
+  root.dispatch_mouse(
+      mouse(MouseKind::Up, w0 * 2 + 0.1f, 2, MouseButton::Left));
+  CHECK(is_selection(0, 2));
+  tv->set_selection(5, 8);
+  CHECK(is_selection(5, 8));
+  CHECK(tv->selected_text() == " wo");
+
+  // Selection is ignored when the view is not selectable.
+  tv->set_selectable(false);
+  CHECK(is_selection(0, 0));
+  tv->set_selection(1, 3);
+  CHECK(is_selection(0, 0));
+  CHECK(tv->selected_text().empty());
+  clip.data = "old";
+  CHECK(tv->on_key(key_down('C', true, false, true)));
+  CHECK(clip.data == "old");
+  tv->set_selectable(true);
+  tv->set_selection(1, 4);
+  CHECK(tv->selected_text() == "ell");
+
+  // Byte offsets from layout conversion select non-Latin text.
+  tv->set_plain_text("caf\xC3\xA9 \xE6\xBC\xA2\xE5\xAD\x97");
+  const std::string& text = tv->layout_data().text();
+  const std::string match = "\xE6\xBC\xA2\xE5\xAD\x97";
+  const size_t begin = text.find(match);
+  CHECK(begin != std::string::npos);
+  const uint32_t gb = tv->layout_data().glyph_for_byte_offset(begin);
+  const uint32_t ge =
+      tv->layout_data().glyph_for_byte_offset(begin + match.size());
+  tv->set_selection(gb, ge);
+  CHECK(tv->selected_text() == match);
+
+  tv->set_plain_text("");
+  tv->set_selection(0, 5);
+  CHECK(is_selection(0, 0));
+  CHECK(tv->selected_text().empty());
+}
+
+void test_text_view_highlights_draw() {
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text = colors::kBlack;
+  tc.field_bg = colors::kWhite;
+  tc.text_highlight = Color::rgba(10, 20, 30, 80);
+  tc.text_highlight_current = Color::rgba(40, 50, 60, 112);
+  tc.selection = Color::rgba(70, 80, 90, 60);
+  Theme::Scope scope(tc);
+  RootView root;
+  root.set_size({400, 200});
+  auto* tv = root.add_child(std::make_unique<TextView>());
+  tv->set_bounds({0, 0, 400, 200});
+  tv->set_base_style(mono, tc.text);
+  tv->set_plain_text("alpha beta gamma");
+
+  // Overlap and touching ranges merge; the current range wins and all
+  // highlight fills are disjoint even with translucent colors.
+  tv->set_highlights({{0, 5}, {3, 8}, {6, 10}}, 1);
+  NullCanvas c;
+  root.dispatch_paint(c);
+  CHECK(fill_count(c, tc.text_highlight) == 2);
+  CHECK(fill_count(c, tc.text_highlight_current) == 1);
+  const auto normal = fill_rects(c, tc.text_highlight);
+  const auto current = fill_rects(c, tc.text_highlight_current);
+  auto all = normal;
+  all.insert(all.end(), current.begin(), current.end());
+  CHECK(!rects_have_overlap(all));
+  if (normal.size() == 2 && current.size() == 1) {
+    CHECK(std::fabs(normal[0].x - 0.0f) < 0.05f);
+    CHECK(std::fabs(normal[0].w - measure_ui_text("alp", mono)) < 0.05f);
+    CHECK(std::fabs(current[0].x - measure_ui_text("alp", mono)) < 0.05f);
+    CHECK(std::fabs(current[0].w - measure_ui_text("ha be", mono)) < 0.05f);
+    CHECK(std::fabs(normal[1].x - measure_ui_text("alpha be", mono)) <
+          0.05f);
+    CHECK(std::fabs(normal[1].w - measure_ui_text("ta", mono)) < 0.05f);
+  }
+
+  // Touching normal ranges become one fill.
+  tv->set_plain_text("hello");
+  tv->set_highlights({{0, 2}, {2, 4}, {1, 5}});
+  NullCanvas touching;
+  tv->paint_tree(touching);
+  CHECK(fill_count(touching, tc.text_highlight) == 1);
+  const auto touch_rects = fill_rects(touching, tc.text_highlight);
+  CHECK(touch_rects.size() == 1);
+  if (!touch_rects.empty()) {
+    CHECK(std::fabs(touch_rects[0].w - measure_ui_text("hello", mono)) <
+          0.05f);
+  }
+
+  // Empty, inverted and out-of-bounds ranges.
+  tv->set_plain_text("hello");
+  tv->set_highlights({{5, 5}, {7, 999}});
+  NullCanvas empty_canvas;
+  tv->paint_tree(empty_canvas);
+  CHECK(fill_count(empty_canvas, tc.text_highlight) == 0);
+
+  tv->set_highlights({{3, 1}});
+  NullCanvas inverted;
+  tv->paint_tree(inverted);
+  const auto inv_rects = fill_rects(inverted, tc.text_highlight);
+  CHECK(inv_rects.size() == 1);
+  if (!inv_rects.empty()) {
+    CHECK(std::fabs(inv_rects[0].x - measure_ui_text("h", mono)) < 0.05f);
+    CHECK(std::fabs(inv_rects[0].w - measure_ui_text("el", mono)) < 0.05f);
+  }
+
+  tv->set_highlights({{999, 2}});
+  NullCanvas clamped;
+  tv->paint_tree(clamped);
+  const auto clamp_rects = fill_rects(clamped, tc.text_highlight);
+  CHECK(clamp_rects.size() == 1);
+  if (!clamp_rects.empty()) {
+    CHECK(std::fabs(clamp_rects[0].x - measure_ui_text("he", mono)) < 0.05f);
+    CHECK(std::fabs(clamp_rects[0].w - measure_ui_text("llo", mono)) <
+          0.05f);
+  }
+
+  // Highlights draw before selection and before text, without focus.
+  tv->set_plain_text("hello");
+  tv->set_highlights({{0, 5}});
+  tv->set_selection(2, 5);
+  root.set_focus(nullptr);
+  SequenceCanvas seq;
+  tv->paint_tree(seq);
+  bool seen_highlight = false, seen_selection = false, seen_text = false;
+  bool bad_order = false;
+  for (const auto& entry : seq.entries) {
+    if (entry.text) {
+      seen_text = true;
+      if (!seen_highlight || !seen_selection) bad_order = true;
+    } else if (entry.color == tc.text_highlight) {
+      if (seen_selection || seen_text) bad_order = true;
+      seen_highlight = true;
+    } else if (entry.color == tc.selection) {
+      if (!seen_highlight || seen_text) bad_order = true;
+      seen_selection = true;
+    }
+  }
+  CHECK(seen_highlight && seen_selection && seen_text && !bad_order);
+
+  // Non-selectable views still show highlights.
+  tv->set_selectable(false);
+  NullCanvas nonselectable;
+  tv->paint_tree(nonselectable);
+  CHECK(fill_count(nonselectable, tc.text_highlight) == 1);
+
+  // Setting the same list and current again does not repaint.
+  tv->set_plain_text("alpha beta");
+  root.take_damage();
+  tv->set_highlights({{0, 5}, {6, 10}}, 1);
+  root.take_damage();
+  const std::vector<TextView::Range> same{{0, 5}, {6, 10}};
+  tv->set_highlights(same, 1);
+  Damage d = root.take_damage();
+  CHECK(!d.full && d.rects.empty());
+  tv->set_highlights({{6, 10}, {0, 5}}, 0);
+  d = root.take_damage();
+  CHECK(!d.full && d.rects.empty());
+  tv->set_highlights(same, 0);
+  d = root.take_damage();
+  CHECK(d.full || !d.rects.empty());
+  tv->set_highlights(same, 0);
+  root.take_damage();
+  tv->clear_highlights();
+  d = root.take_damage();
+  CHECK(d.full || !d.rects.empty());
+  tv->clear_highlights();
+  d = root.take_damage();
+  CHECK(!d.full && d.rects.empty());
+}
+
+void test_text_view_highlights_shape_and_style() {
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text = colors::kBlack;
+  tc.field_bg = colors::kWhite;
+  const Color shared = Color::rgba(5, 6, 7, 100);
+  tc.text_highlight = shared;
+  tc.selection = shared;
+  tc.text_highlight_current = Color::rgba(20, 30, 40, 120);
+  Theme::Scope scope(tc);
+  RootView root;
+  root.set_size({300, 300});
+  auto* tv = root.add_child(std::make_unique<TextView>());
+  tv->set_base_style(mono, tc.text);
+  const float wrap_w = measure_ui_text("one two ", mono) + 1.0f;
+  tv->set_bounds({0, 0, wrap_w, 300});
+  tv->set_plain_text("one two three\n\nfour five six");
+  tv->layout();
+  const uint32_t glyphs = tv->layout_data().glyph_count();
+  CHECK(tv->layout_data().lines().size() > 2);
+
+  tv->set_highlights({{0, glyphs}});
+  NullCanvas hc;
+  tv->paint_tree(hc);
+  const auto hr = fill_rects(hc, shared);
+  CHECK(hr.size() > 1);
+  tv->clear_highlights();
+  tv->set_selection(0, glyphs);
+  NullCanvas sc;
+  tv->paint_tree(sc);
+  const auto sr = fill_rects(sc, shared);
+  CHECK(hr.size() == sr.size());
+  if (hr.size() == sr.size()) {
+    for (size_t i = 0; i < hr.size(); ++i) {
+      CHECK(std::fabs(hr[i].x - sr[i].x) < 0.001f);
+      CHECK(std::fabs(hr[i].y - sr[i].y) < 0.001f);
+      CHECK(std::fabs(hr[i].w - sr[i].w) < 0.001f);
+      CHECK(std::fabs(hr[i].h - sr[i].h) < 0.001f);
+    }
+  }
+
+  // Base style, width and theme changes keep the highlights.
+  tv->clear_selection();
+  tv->set_highlights({{0, 3}});
+  const FontSpec big{20, false, true};
+  tv->set_base_style(big, Color::rgb(0x12, 0x23, 0x34));
+  tv->set_bounds({0, 0, 300, 300});
+  NullCanvas bc;
+  tv->paint_tree(bc);
+  const auto br = fill_rects(bc, shared);
+  CHECK(br.size() == 1);
+  if (!br.empty()) CHECK(br[0].w > 0.0f);
+
+  ThemeColors tc2 = tc;
+  tc2.text_highlight = Color::rgba(90, 80, 70, 120);
+  Theme::Scope theme_scope(tc2);
+  NullCanvas theme_canvas;
+  tv->paint_tree(theme_canvas);
+  CHECK(fill_count(theme_canvas, tc2.text_highlight) == 1);
+
+  // Replacing or restyling the text clears the highlights.
+  tv->set_plain_text("changed");
+  NullCanvas changed;
+  tv->paint_tree(changed);
+  CHECK(fill_count(changed, tc2.text_highlight) == 0);
+  tv->set_highlights({{0, 2}});
+  tv->set_runs({{"other", {big, tc.text, false, {}}}});
+  NullCanvas runs;
+  tv->paint_tree(runs);
+  CHECK(fill_count(runs, tc2.text_highlight) == 0);
+}
+
+void test_text_view_highlights_visible_cost() {
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text = colors::kBlack;
+  tc.field_bg = colors::kWhite;
+  tc.text_highlight = Color::rgb(11, 22, 33);
+  tc.text_highlight_current = Color::rgb(44, 55, 66);
+  Theme::Scope scope(tc);
+  RootView root;
+  root.set_size({400, 120});
+  auto* sv = root.add_child(std::make_unique<ScrollView>());
+  sv->set_bounds({0, 0, 400, 120});
+  auto* tv = static_cast<TextView*>(
+      sv->set_contents(std::make_unique<TextView>()));
+  tv->set_base_style(mono, tc.text);
+  std::string text;
+  for (int i = 0; i < 120; ++i)
+    text += "line " + std::to_string(i) + " alpha beta\n";
+  tv->set_plain_text(text);
+  root.layout();
+  const auto& lines = tv->layout_data().lines();
+  CHECK(lines.size() >= 81);
+  if (lines.size() < 81) return;
+
+  // An offscreen highlight does not draw until scrolled into view.
+  tv->set_highlights(
+      {{lines[80].glyph_start, lines[80].glyph_start + 4}});
+  NullCanvas off;
+  tv->paint_tree(off);
+  CHECK(fill_count(off, tc.text_highlight) == 0);
+  const float lh = ui_line_height(mono);
+  sv->set_scroll_offset(80.0f * lh);
+  NullCanvas on;
+  tv->paint_tree(on);
+  CHECK(fill_count(on, tc.text_highlight) == 1);
+
+  // Many ranges in a long text draw only what is visible.
+  tv->set_plain_text(text);
+  root.layout();
+  const auto& all_lines = tv->layout_data().lines();
+  std::vector<TextView::Range> many;
+  for (const auto& line : all_lines) {
+    for (uint32_t k = 0; k < 5; ++k) {
+      const uint32_t start = line.glyph_start + k * 2;
+      if (start + 1 <= line.glyph_start + line.glyph_count)
+        many.push_back({start, start + 1});
+    }
+  }
+  tv->set_highlights(many);
+  sv->set_scroll_offset(80.0f * lh);
+  NullCanvas many_canvas;
+  tv->paint_tree(many_canvas);
+  const int visible_fills = fill_count(many_canvas, tc.text_highlight);
+  CHECK(visible_fills > 0 && visible_fills < 60);
+
+  // A range covering the whole text also draws only visible lines.
+  tv->set_highlights({{0, tv->layout_data().glyph_count()}});
+  NullCanvas whole_canvas;
+  tv->paint_tree(whole_canvas);
+  const int whole_fills = fill_count(whole_canvas, tc.text_highlight);
+  CHECK(whole_fills > 0 && whole_fills < 20);
+}
+
+void test_text_view_highlight_work_cost() {
+  CountingTextMeasurer measurer;
+  ScopedTextMeasurer scoped(&measurer);
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text_highlight = Color::rgb(11, 22, 33);
+  Theme::Scope theme(tc);
+  RootView root;
+  root.set_size({300, 100});
+  auto* sv = root.add_child(std::make_unique<ScrollView>());
+  sv->set_bounds({0, 0, 300, 100});
+  auto* tv = static_cast<TextView*>(
+      sv->set_contents(std::make_unique<TextView>()));
+  tv->set_base_style(mono, colors::kBlack);
+  std::string text;
+  for (int i = 0; i < 4000; ++i) text += "abcde";
+  tv->set_plain_text(text);
+  root.layout();
+  std::vector<TextView::Range> ranges;
+  ranges.reserve(4000);
+  for (int i = 0; i < 4000; ++i)
+    ranges.push_back({static_cast<uint32_t>(i * 5),
+                      static_cast<uint32_t>(i * 5 + 2)});
+  tv->set_highlights(ranges);
+  const float lh = ui_line_height(mono);
+  sv->set_scroll_offset(200.0f * lh);
+  tv->reset_highlight_counters();
+  measurer.reset();
+  NullCanvas canvas;
+  tv->paint_tree(canvas);
+  CHECK(fill_count(canvas, tc.text_highlight) > 0);
+  CHECK(tv->highlight_range_visits() > 0);
+  CHECK(tv->highlight_range_visits() < 200);
+  CHECK(tv->highlight_cluster_measures() > 0);
+  CHECK(tv->highlight_cluster_measures() < 1000);
+  CHECK(measurer.calls == tv->highlight_cluster_measures());
+}
+
+void test_highlight_measure_work_one_line() {
+  CountingTextMeasurer measurer;
+  ScopedTextMeasurer scoped(&measurer);
+  const FontSpec mono{13, false, true};
+  ThemeColors tc = classic_modern_theme();
+  tc.text = colors::kBlack;
+  tc.field_bg = colors::kWhite;
+  tc.text_highlight = Color::rgb(11, 22, 33);
+  tc.text_highlight_current = Color::rgb(44, 55, 66);
+  Theme::Scope theme(tc);
+
+  RootView root;
+  root.set_size({1000, 200});
+  auto* tv = root.add_child(std::make_unique<TextView>());
+  tv->set_bounds({0, 0, 1000, 200});
+  tv->set_base_style(mono, tc.text);
+  tv->set_plain_text(std::string(100, 'x'));
+  tv->preferred_height_for_width(1000);
+  tv->set_highlights({{0, 100}});
+  tv->reset_highlight_counters();
+  measurer.reset();
+  NullCanvas full_text;
+  tv->paint_tree(full_text);
+  const size_t text_calls = measurer.calls;
+  const size_t text_bytes = measurer.bytes;
+  CHECK(text_calls == 100);
+  CHECK(text_bytes == 100);
+  CHECK(tv->highlight_cluster_measures() == text_calls);
+
+  std::vector<TextView::Range> many_text;
+  for (int i = 0; i < 49; ++i)
+    many_text.push_back({static_cast<uint32_t>(i * 2),
+                         static_cast<uint32_t>(i * 2 + 1)});
+  many_text.push_back({98, 100});
+  tv->set_highlights(many_text, 0);
+  tv->reset_highlight_counters();
+  measurer.reset();
+  NullCanvas many_text_canvas;
+  tv->paint_tree(many_text_canvas);
+  CHECK(measurer.calls == text_calls);
+  CHECK(measurer.bytes == text_bytes);
+  CHECK(tv->highlight_cluster_measures() == text_calls);
+  CHECK(fill_count(many_text_canvas, tc.text_highlight) == 49);
+  CHECK(fill_count(many_text_canvas, tc.text_highlight_current) == 1);
+
+  TextAreaFixture f;
+  TextArea& area = *f.area;
+  area.set_base_style(mono);
+  area.set_bounds({0, 0, 1000, 200});
+  area.set_text(std::string(100, 'x'));
+  area.set_highlights({{0, 100}});
+  area.reset_highlight_counters();
+  measurer.reset();
+  NullCanvas full_area;
+  area.paint_tree(full_area);
+  const size_t area_calls = measurer.calls;
+  const size_t area_bytes = measurer.bytes;
+  CHECK(area_calls == 100);
+  CHECK(area_bytes == 100);
+  CHECK(area.highlight_cluster_measures() == area_calls);
+
+  std::vector<TextArea::Range> many_area;
+  for (int i = 0; i < 49; ++i)
+    many_area.push_back({static_cast<size_t>(i * 2),
+                         static_cast<size_t>(i * 2 + 1)});
+  many_area.push_back({98, 100});
+  area.set_highlights(many_area, 0);
+  area.reset_highlight_counters();
+  measurer.reset();
+  NullCanvas many_area_canvas;
+  area.paint_tree(many_area_canvas);
+  CHECK(measurer.calls == area_calls);
+  CHECK(measurer.bytes == area_bytes);
+  CHECK(area.highlight_cluster_measures() == area_calls);
+  CHECK(fill_count(many_area_canvas, tc.text_highlight) == 49);
+  CHECK(fill_count(many_area_canvas, tc.text_highlight_current) == 1);
+}
+
 void test_text_view_preferred_height() {
   TextView tv;
   const FontSpec mono{13, false, true};
@@ -7033,6 +9241,37 @@ void test_theme_scope() {
   CHECK(same_theme(Theme::colors(), first));
   Theme::clear_override();
   CHECK(same_theme(Theme::colors(), native));
+}
+
+void test_text_highlight_theme_contrast() {
+  Theme::clear_override();
+  const ThemeColors classic = classic_modern_theme();
+  CHECK(classic.text_highlight.a > 0 && classic.text_highlight.a < 255);
+  CHECK(classic.text_highlight_current.a > 0 &&
+        classic.text_highlight_current.a < 255);
+  CHECK(classic.text_highlight != classic.text_highlight_current);
+
+  const auto check = [](const ThemeColors& tc) {
+    const Color normal_bg = composite_over(tc.text_highlight, tc.field_bg);
+    const Color current_bg =
+        composite_over(tc.text_highlight_current, tc.field_bg);
+    CHECK(contrast_ratio(tc.text, normal_bg) >= 4.5);
+    CHECK(contrast_ratio(tc.text, current_bg) >= 4.5);
+  };
+  check(classic);
+  ThemeColors light = classic;
+  light.field_bg = colors::kWhite;
+  light.text = colors::kBlack;
+  check(light);
+  ThemeColors dark = classic;
+  dark.field_bg = Color::rgb(0x1e, 0x1e, 0x1e);
+  dark.text = colors::kWhite;
+  check(dark);
+  ThemeColors dark_gray = classic;
+  dark_gray.field_bg = Color::rgb(0x44, 0x44, 0x44);
+  dark_gray.text = colors::kWhite;
+  check(dark_gray);
+  check(Theme::colors());
 }
 
 void test_code_view_widget_colors() {
@@ -8164,6 +10403,84 @@ void test_menu_keyboard_handler_lifetime() {
   }
 }
 
+void test_menu_bar_handler_lifetime() {
+  // A bar handler may replace the menu bar while it runs.
+  {
+    RootView root;
+    root.set_size({400, 300});
+    int next_calls = 0;
+    int next_id = -1;
+    auto owner = std::make_shared<int>(42);
+    std::weak_ptr<int> weak = owner;
+    auto* bar = root.add_child(std::make_unique<MenuBarView>());
+    bar->set_bounds({0, 0, 400, MenuBarView::kHeight});
+    Menu first;
+    first.title = "File";
+    first.add(test_menu_item(1, "Replace"));
+    bar->set_menus({first}, [owner = std::move(owner), &weak, bar,
+                              &next_calls, &next_id](int id) {
+      if (id != 1) return;
+      std::weak_ptr<int>* check = &weak;
+      Menu next;
+      next.title = "File";
+      next.add(test_menu_item(2, "Next"));
+      bar->set_menus({next}, [&next_calls, &next_id](int next_command) {
+        ++next_calls;
+        next_id = next_command;
+      });
+      CHECK(!check->expired());
+    });
+    auto* back = root.add_child(std::make_unique<Button>("Back"));
+    back->set_bounds({280, 200, 80, 28});
+    root.set_focus(back);
+
+    MenuLayer* layer = open_bar_menu(root, bar, 0);
+    CHECK(layer != nullptr);
+    if (layer) {
+      press_key(root, kKeyDown);
+      press_key(root, kKeyEnter);
+    }
+    CHECK(!bar->menu_open());
+    CHECK(weak.expired());
+    CHECK(next_calls == 0);
+
+    layer = open_bar_menu(root, bar, 0);
+    CHECK(layer != nullptr);
+    if (layer) {
+      press_key(root, kKeyDown);
+      press_key(root, kKeyEnter);
+    }
+    CHECK(!bar->menu_open());
+    CHECK(next_calls == 1);
+    CHECK(next_id == 2);
+  }
+
+  // A bar handler may close its own window (the root view).
+  {
+    auto root = std::make_unique<RootView>();
+    root->set_size({400, 300});
+    auto* bar = root->add_child(std::make_unique<MenuBarView>());
+    bar->set_bounds({0, 0, 400, MenuBarView::kHeight});
+    Menu menu;
+    menu.title = "File";
+    menu.add(test_menu_item(3, "Close"));
+    int calls = 0;
+    bar->set_menus({menu}, [&](int id) {
+      if (id == 3) ++calls;
+      root.reset();
+    });
+    MenuLayer* layer = open_bar_menu(*root, bar, 0);
+    CHECK(layer != nullptr);
+    if (layer) {
+      root->dispatch_key(key_down(kKeyDown));
+      root->dispatch_key(key_up(kKeyDown));
+      root->dispatch_key(key_down(kKeyEnter));
+    }
+    CHECK(calls == 1);
+    CHECK(root == nullptr);
+  }
+}
+
 void test_menu_bar_keyboard() {
   RootView root;
   root.set_size({400, 300});
@@ -8597,6 +10914,1651 @@ void test_split_view_vertical() {
   root.dispatch_mouse(
       mouse(MouseKind::Up, 100, strip.y + 3 - 97, MouseButton::Left));
   CHECK(split->divider_position() == 100);
+}
+
+void test_split_view_small_geometry() {
+  const float strip_px = 6.0f;
+  const float cross_size = 113.0f;
+  auto approx = [](float a, float b) {
+    return std::fabs(a - b) <= 1e-3f;
+  };
+  struct MinPair {
+    float first_min;
+    float second_min;
+  };
+  const MinPair pairs[] = {
+      {0.0f, 0.0f}, {40.0f, 0.0f}, {0.0f, 60.0f}, {40.0f, 60.0f}};
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    const bool horizontal = orientation == SplitOrientation::Horizontal;
+    for (const MinPair& pair : pairs) {
+      RootView root;
+      root.set_size({600, 600});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_min_first(pair.first_min);
+      split->set_min_second(pair.second_min);
+      split->set_ratio(0.37f);
+      auto* first = split->set_first(std::make_unique<View>());
+      auto* second = split->set_second(std::make_unique<View>());
+
+      const float limit =
+          pair.first_min + pair.second_min + strip_px + 20.0f;
+      std::vector<float> extents;
+      for (int step = 0; step <= static_cast<int>(std::floor(limit)); ++step) {
+        for (float frac : {0.0f, 0.25f, 0.5f, 0.75f}) {
+          const float extent = static_cast<float>(step) + frac;
+          if (extent <= limit + 1e-3f) extents.push_back(extent);
+        }
+      }
+      extents.push_back(limit);
+
+      for (float extent : extents) {
+        if (horizontal) {
+          split->set_bounds({0, 0, extent, cross_size});
+        } else {
+          split->set_bounds({0, 0, cross_size, extent});
+        }
+        const Rect first_bounds = first->bounds();
+        const Rect second_bounds = second->bounds();
+        const Rect strip = split->divider_rect();
+        const float first_size =
+            horizontal ? first_bounds.w : first_bounds.h;
+        const float second_size =
+            horizontal ? second_bounds.w : second_bounds.h;
+        const float strip_size = horizontal ? strip.w : strip.h;
+        const float first_start =
+            horizontal ? first_bounds.x : first_bounds.y;
+        const float second_start =
+            horizontal ? second_bounds.x : second_bounds.y;
+        const float strip_start = horizontal ? strip.x : strip.y;
+
+        CHECK(first_size >= 0.0f);
+        CHECK(second_size >= 0.0f);
+        CHECK(strip_size >= 0.0f);
+        CHECK(first_size <= extent + 1e-3f);
+        CHECK(second_size <= extent + 1e-3f);
+        CHECK(strip_size <= extent + 1e-3f);
+        CHECK(approx(first_start, 0.0f));
+        CHECK(approx(strip_start, first_size));
+        CHECK(approx(split->divider_position(), strip_start));
+        CHECK(approx(second_start, first_size + strip_size));
+        CHECK(approx(first_size + strip_size + second_size, extent));
+        CHECK(approx(strip_start + strip_size, second_start));
+        if (horizontal) {
+          CHECK(first_bounds.y == 0.0f && first_bounds.h == cross_size);
+          CHECK(strip.y == 0.0f && strip.h == cross_size);
+          CHECK(second_bounds.y == 0.0f && second_bounds.h == cross_size);
+        } else {
+          CHECK(first_bounds.x == 0.0f && first_bounds.w == cross_size);
+          CHECK(strip.x == 0.0f && strip.w == cross_size);
+          CHECK(second_bounds.x == 0.0f && second_bounds.w == cross_size);
+        }
+      }
+    }
+  }
+
+  // Issue example: 60 px with a 220 px first minimum gives 54 + 6 + 0.
+  {
+    RootView root;
+    root.set_size({80, 100});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Horizontal));
+    split->set_bounds({0, 0, 60, 100});
+    split->set_min_first(220);
+    auto* first = split->set_first(std::make_unique<View>());
+    auto* second = split->set_second(std::make_unique<View>());
+    CHECK(first->bounds().x == 0.0f && first->bounds().w == 54.0f);
+    const Rect strip = split->divider_rect();
+    CHECK(strip.x == 54.0f && strip.w == 6.0f && strip.h == 100.0f);
+    CHECK(split->divider_position() == 54.0f);
+    CHECK(second->bounds().x == 60.0f && second->bounds().w == 0.0f);
+  }
+
+  // From the point where the first minimum and the strip fit, layout is
+  // the old formula written out here.
+  auto old_layout = [&](float extent, float ratio, float first_min,
+                        float second_min, float& old_first,
+                        float& old_second) {
+    const float avail = extent - strip_px;
+    const float lo = first_min;
+    const float hi = avail - second_min > lo ? avail - second_min : lo;
+    const float pos = std::clamp(avail * ratio, lo, hi);
+    old_first = pos;
+    old_second = avail - pos;
+  };
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    const bool horizontal = orientation == SplitOrientation::Horizontal;
+    for (const MinPair& pair : pairs) {
+      RootView root;
+      root.set_size({600, 600});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_min_first(pair.first_min);
+      split->set_min_second(pair.second_min);
+      auto* first = split->set_first(std::make_unique<View>());
+      auto* second = split->set_second(std::make_unique<View>());
+      const float start_extent = pair.first_min + strip_px;
+      const float end_extent =
+          pair.first_min + pair.second_min + strip_px + 40.0f;
+      for (float ratio : {0.0f, 0.25f, 0.37f, 0.5f, 0.73f, 1.0f}) {
+        split->set_ratio(ratio);
+        for (float base = start_extent; base <= end_extent + 1e-3f;
+             base += 1.0f) {
+          for (float frac : {0.0f, 0.5f}) {
+            const float extent = base + frac;
+            if (extent > end_extent + 1e-3f) continue;
+            if (horizontal) {
+              split->set_bounds({0, 0, extent, cross_size});
+            } else {
+              split->set_bounds({0, 0, cross_size, extent});
+            }
+            float old_first = 0.0f;
+            float old_second = 0.0f;
+            old_layout(extent, ratio, pair.first_min, pair.second_min,
+                       old_first, old_second);
+            const Rect first_bounds = first->bounds();
+            const Rect second_bounds = second->bounds();
+            const Rect strip = split->divider_rect();
+            const float first_size =
+                horizontal ? first_bounds.w : first_bounds.h;
+            const float second_size =
+                horizontal ? second_bounds.w : second_bounds.h;
+            CHECK(approx(split->divider_position(), old_first));
+            CHECK(approx(first_size, old_first));
+            CHECK(approx(second_size, old_second));
+            CHECK(approx(horizontal ? strip.w : strip.h, strip_px));
+          }
+        }
+      }
+    }
+  }
+}
+
+void test_split_view_small_ratio() {
+  const float cross_size = 240.0f;
+  const float normal_extent = 600.0f;
+  const float strip_px = 6.0f;
+  auto approx = [](float a, float b) {
+    return std::fabs(a - b) <= 1e-3f;
+  };
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    const bool horizontal = orientation == SplitOrientation::Horizontal;
+    RootView root;
+    root.set_size({800, 800});
+    auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+    split->set_min_first(220.0f);
+    split->set_min_second(100.0f);
+    split->set_ratio(0.55f);
+    auto* first = split->set_first(std::make_unique<View>());
+    auto* second = split->set_second(std::make_unique<View>());
+
+    auto set_extent = [&](float extent) {
+      if (horizontal) {
+        split->set_bounds({0, 0, extent, cross_size});
+      } else {
+        split->set_bounds({0, 0, cross_size, extent});
+      }
+    };
+    set_extent(normal_extent);
+    const float original_ratio = split->ratio();
+    const float original_position = split->divider_position();
+    CHECK(original_position > 220.0f);
+    CHECK(original_position < normal_extent - strip_px - 100.0f);
+    CHECK(original_ratio == 0.55f);
+
+    auto check_sizes = [&](float expected_first, float expected_strip,
+                           float expected_second) {
+      const Rect first_bounds = first->bounds();
+      const Rect second_bounds = second->bounds();
+      const Rect strip = split->divider_rect();
+      CHECK(approx(horizontal ? first_bounds.w : first_bounds.h,
+                   expected_first));
+      CHECK(approx(horizontal ? strip.w : strip.h, expected_strip));
+      CHECK(approx(horizontal ? second_bounds.w : second_bounds.h,
+                   expected_second));
+      CHECK(approx(split->divider_position(), expected_first));
+      CHECK(split->ratio() == original_ratio);
+    };
+
+    // Shrink to zero and grow back: ratio and divider position return.
+    set_extent(0.0f);
+    CHECK(split->ratio() == original_ratio);
+    CHECK(split->divider_position() == 0.0f);
+    check_sizes(0.0f, 0.0f, 0.0f);
+    set_extent(normal_extent);
+    CHECK(split->ratio() == original_ratio);
+    CHECK(approx(split->divider_position(), original_position));
+
+    // Drag attempt while the first minimum and strip fit, but both
+    // minimums do not: the divider stays at the first minimum and the
+    // ratio is kept.
+    const float first_only_extent = 220.0f + strip_px + 34.0f;
+    set_extent(first_only_extent);
+    check_sizes(220.0f, strip_px, 34.0f);
+    const Rect first_only_strip = split->divider_rect();
+    root.dispatch_mouse(mouse(
+        MouseKind::Move, horizontal ? first_only_strip.x + 3.0f : 120.0f,
+        horizontal ? 120.0f : first_only_strip.y + 3.0f));
+    root.dispatch_mouse(mouse(
+        MouseKind::Down, horizontal ? first_only_strip.x + 3.0f : 120.0f,
+        horizontal ? 120.0f : first_only_strip.y + 3.0f,
+        MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Move, horizontal ? 40.0f : 120.0f,
+                              horizontal ? 120.0f : 40.0f));
+    root.dispatch_mouse(mouse(MouseKind::Up, horizontal ? 40.0f : 120.0f,
+                              horizontal ? 120.0f : 40.0f,
+                              MouseButton::Left));
+    check_sizes(220.0f, strip_px, 34.0f);
+
+    // Drag attempt after the first pane has shrunk below its minimum too.
+    const float tiny_extent = 120.0f;
+    set_extent(tiny_extent);
+    check_sizes(114.0f, strip_px, 0.0f);
+    const Rect tiny_strip = split->divider_rect();
+    root.dispatch_mouse(mouse(
+        MouseKind::Move, horizontal ? tiny_strip.x + 3.0f : 120.0f,
+        horizontal ? 120.0f : tiny_strip.y + 3.0f));
+    root.dispatch_mouse(mouse(
+        MouseKind::Down, horizontal ? tiny_strip.x + 3.0f : 120.0f,
+        horizontal ? 120.0f : tiny_strip.y + 3.0f, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Move, horizontal ? 300.0f : 120.0f,
+                              horizontal ? 120.0f : 300.0f));
+    root.dispatch_mouse(mouse(MouseKind::Up, horizontal ? 300.0f : 120.0f,
+                              horizontal ? 120.0f : 300.0f,
+                              MouseButton::Left));
+    check_sizes(114.0f, strip_px, 0.0f);
+
+    // Grow back after the drag attempts: same ratio and divider position.
+    set_extent(normal_extent);
+    CHECK(split->ratio() == original_ratio);
+    CHECK(approx(split->divider_position(), original_position));
+  }
+}
+
+void test_split_view_small_nested() {
+  const float strip_px = 6.0f;
+  const float cross_size = 140.0f;
+  auto approx = [](float a, float b) {
+    return std::fabs(a - b) <= 1e-3f;
+  };
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    const bool horizontal = orientation == SplitOrientation::Horizontal;
+    RootView root;
+    root.set_size({500, 500});
+    auto* outer = root.add_child(std::make_unique<SplitView>(orientation));
+    outer->set_min_first(120.0f);
+    auto* outer_first = outer->set_first(std::make_unique<View>());
+    auto* inner = static_cast<SplitView*>(
+        outer->set_second(std::make_unique<SplitView>(orientation)));
+    inner->set_min_first(10.0f);
+    inner->set_min_second(20.0f);
+    inner->set_ratio(0.6f);
+    auto* inner_first = inner->set_first(std::make_unique<View>());
+    auto* inner_second = inner->set_second(std::make_unique<View>());
+
+    for (float extent : {50.0f, 130.0f, 140.0f, 150.0f, 170.0f}) {
+      if (horizontal) {
+        outer->set_bounds({0, 0, extent, cross_size});
+      } else {
+        outer->set_bounds({0, 0, cross_size, extent});
+      }
+
+      const Rect outer_first_bounds = outer_first->bounds();
+      const Rect inner_bounds = inner->bounds();
+      const Rect outer_strip = outer->divider_rect();
+      const float outer_first_size =
+          horizontal ? outer_first_bounds.w : outer_first_bounds.h;
+      const float outer_second_size =
+          horizontal ? inner_bounds.w : inner_bounds.h;
+      const float outer_strip_size =
+          horizontal ? outer_strip.w : outer_strip.h;
+      const float outer_second_start =
+          horizontal ? inner_bounds.x : inner_bounds.y;
+      const float outer_strip_start =
+          horizontal ? outer_strip.x : outer_strip.y;
+      CHECK(approx(outer_strip_start, outer_first_size));
+      CHECK(approx(outer_second_start, outer_first_size + outer_strip_size));
+      CHECK(approx(outer_first_size + outer_strip_size + outer_second_size,
+                   extent));
+
+      const Rect inner_first_bounds = inner_first->bounds();
+      const Rect inner_second_bounds = inner_second->bounds();
+      const Rect inner_strip = inner->divider_rect();
+      const float inner_extent =
+          horizontal ? inner_bounds.w : inner_bounds.h;
+      const float inner_first_size =
+          horizontal ? inner_first_bounds.w : inner_first_bounds.h;
+      const float inner_second_size =
+          horizontal ? inner_second_bounds.w : inner_second_bounds.h;
+      const float inner_strip_size =
+          horizontal ? inner_strip.w : inner_strip.h;
+      const float inner_second_start =
+          horizontal ? inner_second_bounds.x : inner_second_bounds.y;
+      const float inner_strip_start =
+          horizontal ? inner_strip.x : inner_strip.y;
+      CHECK(approx(inner_extent, outer_second_size));
+      CHECK(inner_first_size >= 0.0f);
+      CHECK(inner_second_size >= 0.0f);
+      CHECK(inner_strip_size >= 0.0f);
+      CHECK(approx(inner_strip_start, inner_first_size));
+      CHECK(approx(inner_second_start, inner_first_size + inner_strip_size));
+      CHECK(approx(inner_first_size + inner_strip_size + inner_second_size,
+                   inner_extent));
+      CHECK(approx(inner->divider_position(), inner_strip_start));
+      if (inner_extent >= strip_px) {
+        CHECK(approx(inner_strip_size, strip_px));
+      } else {
+        CHECK(approx(inner_strip_size, inner_extent));
+      }
+      if (horizontal) {
+        CHECK(inner_first_bounds.h == cross_size);
+        CHECK(inner_strip.h == cross_size);
+        CHECK(inner_second_bounds.h == cross_size);
+      } else {
+        CHECK(inner_first_bounds.w == cross_size);
+        CHECK(inner_strip.w == cross_size);
+        CHECK(inner_second_bounds.w == cross_size);
+      }
+    }
+  }
+}
+
+void test_split_view_small_paint_mouse() {
+  {
+    RootView root;
+    root.set_size({200, 200});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Horizontal));
+    split->set_bounds({0, 0, 60, 200});
+    split->set_min_first(220.0f);
+    split->set_first(std::make_unique<View>());
+    split->set_second(std::make_unique<View>());
+    const float original_ratio = split->ratio();
+
+    NullCanvas canvas;
+    root.dispatch_paint(canvas);
+    CHECK(canvas.fills == 2);
+    if (canvas.fills == 2) {
+      CHECK(canvas.fill_bounds[0].x == 54.0f);
+      CHECK(canvas.fill_bounds[0].y == 0.0f);
+      CHECK(canvas.fill_bounds[0].w == 6.0f);
+      CHECK(canvas.fill_bounds[0].h == 200.0f);
+      CHECK(canvas.fill_bounds[1].x == 54.0f + 3.0f - 0.5f);
+      CHECK(canvas.fill_bounds[1].y == 0.0f);
+      CHECK(canvas.fill_bounds[1].w == 1.0f);
+      CHECK(canvas.fill_bounds[1].h == 200.0f);
+    }
+
+    // Mouse hover and drag use the narrowed strip.
+    root.dispatch_mouse(mouse(MouseKind::Move, 57.0f, 100.0f));
+    CHECK(split->cursor_shape() == CursorShape::ResizeHorizontal);
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, 57.0f, 100.0f, MouseButton::Left));
+    root.dispatch_mouse(mouse(MouseKind::Move, 20.0f, 100.0f));
+    CHECK(split->divider_position() == 54.0f);
+    CHECK(split->ratio() == original_ratio);
+    root.dispatch_mouse(
+        mouse(MouseKind::Up, 20.0f, 100.0f, MouseButton::Left));
+  }
+
+  {
+    RootView root;
+    root.set_size({120, 40});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Vertical));
+    split->set_bounds({0, 0, 120, 3});
+    split->set_min_first(220.0f);
+    split->set_first(std::make_unique<View>());
+    split->set_second(std::make_unique<View>());
+
+    const Rect strip = split->divider_rect();
+    CHECK(strip.x == 0.0f && strip.y == 0.0f);
+    CHECK(strip.w == 120.0f && strip.h == 3.0f);
+    NullCanvas canvas;
+    root.dispatch_paint(canvas);
+    CHECK(canvas.fills == 2);
+    if (canvas.fills == 2) {
+      CHECK(canvas.fill_bounds[0].x == 0.0f);
+      CHECK(canvas.fill_bounds[0].y == 0.0f);
+      CHECK(canvas.fill_bounds[0].w == 120.0f);
+      CHECK(canvas.fill_bounds[0].h == 3.0f);
+      CHECK(canvas.fill_bounds[1].x == 0.0f);
+      CHECK(canvas.fill_bounds[1].y == 1.0f);
+      CHECK(canvas.fill_bounds[1].w == 120.0f);
+      CHECK(canvas.fill_bounds[1].h == 1.0f);
+    }
+    root.dispatch_mouse(mouse(MouseKind::Move, 60.0f, 1.0f));
+    CHECK(split->cursor_shape() == CursorShape::ResizeVertical);
+  }
+}
+
+float split_axis_extent(const Rect& rect, SplitOrientation orientation) {
+  return orientation == SplitOrientation::Horizontal ? rect.w : rect.h;
+}
+
+float split_axis_start(const Rect& rect, SplitOrientation orientation) {
+  return orientation == SplitOrientation::Horizontal ? rect.x : rect.y;
+}
+
+void set_split_main_extent(SplitView* split, SplitOrientation orientation,
+                           float extent, float cross) {
+  if (orientation == SplitOrientation::Horizontal) {
+    split->set_bounds({0, 0, extent, cross});
+  } else {
+    split->set_bounds({0, 0, cross, extent});
+  }
+}
+
+void test_split_view_fixed_layout() {
+  auto approx = [](float a, float b) {
+    return std::fabs(a - b) <= 1e-3f;
+  };
+  const float strip_px = 6.0f;
+  const float cross = 130.0f;
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    for (bool fix_first : {true, false}) {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_ratio(0.37f);
+      auto* first = split->set_first(std::make_unique<View>());
+      auto* second = split->set_second(std::make_unique<View>());
+      const float wanted = 180.0f;
+      if (fix_first) {
+        split->set_fixed_first(wanted);
+        CHECK(split->sizing() == SplitSizing::FixedFirst);
+      } else {
+        split->set_fixed_second(wanted);
+        CHECK(split->sizing() == SplitSizing::FixedSecond);
+      }
+      CHECK(split->fixed_size() == wanted);
+      CHECK(split->ratio() == 0.37f);
+
+      for (float extent : {500.0f, 400.0f, 800.0f, 640.5f}) {
+        set_split_main_extent(split, orientation, extent, cross);
+        CHECK(split->fixed_size() == wanted);
+        CHECK(split->ratio() == 0.37f);
+        const float first_size =
+            split_axis_extent(first->bounds(), orientation);
+        const float second_size =
+            split_axis_extent(second->bounds(), orientation);
+        const float strip_size =
+            split_axis_extent(split->divider_rect(), orientation);
+        CHECK(approx(strip_size, strip_px));
+        CHECK(approx(split_axis_start(first->bounds(), orientation), 0.0f));
+        CHECK(approx(split_axis_start(second->bounds(), orientation),
+                     first_size + strip_size));
+        if (fix_first) {
+          CHECK(approx(first_size, wanted));
+          CHECK(approx(second_size, extent - strip_px - wanted));
+          CHECK(approx(split->divider_position(), wanted));
+        } else {
+          CHECK(approx(second_size, wanted));
+          CHECK(approx(first_size, extent - strip_px - wanted));
+          CHECK(approx(split->divider_position(),
+                       extent - strip_px - wanted));
+        }
+      }
+
+      // Limited in a split too small for the fixed pane.
+      set_split_main_extent(split, orientation, 100.0f, cross);
+      CHECK(split->fixed_size() == wanted);
+      const float first_small =
+          split_axis_extent(first->bounds(), orientation);
+      const float second_small =
+          split_axis_extent(second->bounds(), orientation);
+      const float strip_small =
+          split_axis_extent(split->divider_rect(), orientation);
+      if (fix_first) {
+        CHECK(approx(first_small, 94.0f));
+        CHECK(approx(second_small, 0.0f));
+        CHECK(approx(split->divider_position(), 94.0f));
+      } else {
+        CHECK(approx(first_small, 0.0f));
+        CHECK(approx(second_small, 94.0f));
+        CHECK(approx(split->divider_position(), 0.0f));
+      }
+      CHECK(approx(strip_small, strip_px));
+
+      set_split_main_extent(split, orientation, 3.0f, cross);
+      CHECK(approx(split_axis_extent(first->bounds(), orientation), 0.0f));
+      CHECK(approx(split_axis_extent(second->bounds(), orientation), 0.0f));
+      CHECK(approx(split_axis_extent(split->divider_rect(), orientation),
+                   3.0f));
+      CHECK(split->fixed_size() == wanted);
+
+      // Back to the wanted size when the split grows again.
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      CHECK(split->fixed_size() == wanted);
+      if (fix_first) {
+        CHECK(approx(split_axis_extent(first->bounds(), orientation), wanted));
+      } else {
+        CHECK(approx(split_axis_extent(second->bounds(), orientation),
+                     wanted));
+      }
+      CHECK(split->ratio() == 0.37f);
+    }
+
+    struct FixedCase {
+      bool fix_first;
+      float fixed_px;
+      float first_limit;
+      float second_limit;
+      float extent;
+      float expected_first;
+      float expected_second;
+      float grow_extent;
+      float grow_first;
+      float grow_second;
+    };
+    const FixedCase cases[] = {
+        {true, 50.0f, 100.0f, 150.0f, 500.0f, 100.0f, 394.0f, 600.0f, 100.0f,
+         494.0f},
+        {true, 220.0f, 100.0f, 150.0f, 300.0f, 144.0f, 150.0f, 600.0f, 220.0f,
+         374.0f},
+        {true, 400.0f, 100.0f, 150.0f, 500.0f, 344.0f, 150.0f, 800.0f, 400.0f,
+         394.0f},
+        {false, 50.0f, 100.0f, 150.0f, 500.0f, 344.0f, 150.0f, 600.0f, 444.0f,
+         150.0f},
+        {false, 400.0f, 100.0f, 150.0f, 300.0f, 100.0f, 194.0f, 800.0f, 394.0f,
+         400.0f},
+    };
+    for (const FixedCase& c : cases) {
+      RootView root;
+      root.set_size({900, 900});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      auto* first = split->set_first(std::make_unique<View>());
+      auto* second = split->set_second(std::make_unique<View>());
+      split->set_min_first(c.first_limit);
+      split->set_min_second(c.second_limit);
+      if (c.fix_first) {
+        split->set_fixed_first(c.fixed_px);
+      } else {
+        split->set_fixed_second(c.fixed_px);
+      }
+      set_split_main_extent(split, orientation, c.extent, cross);
+      CHECK(split->sizing() ==
+            (c.fix_first ? SplitSizing::FixedFirst
+                         : SplitSizing::FixedSecond));
+      CHECK(split->fixed_size() == c.fixed_px);
+      CHECK(approx(split_axis_extent(first->bounds(), orientation),
+                   c.expected_first));
+      CHECK(approx(split_axis_extent(second->bounds(), orientation),
+                   c.expected_second));
+      CHECK(approx(split_axis_extent(split->divider_rect(), orientation),
+                   strip_px));
+      CHECK(approx(split->divider_position(), c.expected_first));
+
+      set_split_main_extent(split, orientation, c.grow_extent, cross);
+      CHECK(split->fixed_size() == c.fixed_px);
+      CHECK(approx(split_axis_extent(first->bounds(), orientation),
+                   c.grow_first));
+      CHECK(approx(split_axis_extent(second->bounds(), orientation),
+                   c.grow_second));
+      CHECK(approx(split->divider_position(), c.grow_first));
+    }
+
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      auto* first = split->set_first(std::make_unique<View>());
+      auto* second = split->set_second(std::make_unique<View>());
+      set_split_main_extent(split, orientation, 400.0f, cross);
+      CHECK(split->sizing() == SplitSizing::Ratio);
+      CHECK(split->fixed_size() == 0.0f);
+      CHECK(split->ratio() == 0.5f);
+
+      split->set_fixed_first(-25.0f);
+      CHECK(split->sizing() == SplitSizing::FixedFirst);
+      CHECK(split->fixed_size() == 0.0f);
+      CHECK(approx(split->divider_position(), 0.0f));
+
+      split->set_fixed_first(std::numeric_limits<float>::quiet_NaN());
+      CHECK(split->sizing() == SplitSizing::FixedFirst);
+      CHECK(split->fixed_size() == 0.0f);
+
+      split->set_fixed_second(std::numeric_limits<float>::infinity());
+      CHECK(split->sizing() == SplitSizing::FixedSecond);
+      CHECK(split->fixed_size() == 0.0f);
+      CHECK(approx(split->divider_position(), 394.0f));
+
+      split->set_fixed_first(150.0f);
+      CHECK(split->sizing() == SplitSizing::FixedFirst);
+      CHECK(split->fixed_size() == 150.0f);
+      CHECK(split->ratio() == 0.5f);
+      CHECK(approx(split->divider_position(), 150.0f));
+
+      split->set_ratio(0.25f);
+      CHECK(split->sizing() == SplitSizing::Ratio);
+      CHECK(split->fixed_size() == 0.0f);
+      CHECK(split->ratio() == 0.25f);
+      CHECK(approx(split->divider_position(), 394.0f * 0.25f));
+
+      split->set_fixed_second(120.0f);
+      CHECK(split->sizing() == SplitSizing::FixedSecond);
+      CHECK(split->fixed_size() == 120.0f);
+      CHECK(split->ratio() == 0.25f);
+      CHECK(approx(split->divider_position(), 394.0f - 120.0f));
+      CHECK(approx(split_axis_extent(second->bounds(), orientation), 120.0f));
+
+      split->set_fixed_second(-1.0f);
+      CHECK(split->fixed_size() == 0.0f);
+      CHECK(approx(split_axis_extent(second->bounds(), orientation), 0.0f));
+
+      split->set_fixed_first(160.0f);
+      CHECK(split->sizing() == SplitSizing::FixedFirst);
+      CHECK(split->fixed_size() == 160.0f);
+      CHECK(split->ratio() == 0.25f);
+      CHECK(approx(split_axis_extent(first->bounds(), orientation), 160.0f));
+
+      split->set_ratio(0.5f);
+      CHECK(split->sizing() == SplitSizing::Ratio);
+      CHECK(split->fixed_size() == 0.0f);
+      CHECK(split->ratio() == 0.5f);
+      CHECK(approx(split->divider_position(), 197.0f));
+      CHECK(approx(split_axis_extent(first->bounds(), orientation), 197.0f));
+    }
+  }
+}
+
+void test_split_view_fixed_drag() {
+  auto approx = [](float a, float b) {
+    return std::fabs(a - b) <= 1e-3f;
+  };
+  const float strip_px = 6.0f;
+  const float cross = 160.0f;
+  const float cross_mid = cross * 0.5f;
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    auto main_point = [&](float main_coord, float cross_coord) {
+      return orientation == SplitOrientation::Horizontal
+                 ? Point{main_coord, cross_coord}
+                 : Point{cross_coord, main_coord};
+    };
+
+    // Fixed first pane: dragging changes the wanted first size.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      auto* first = split->set_first(std::make_unique<View>());
+      auto* second = split->set_second(std::make_unique<View>());
+      split->set_ratio(0.4f);
+      split->set_fixed_first(180.0f);
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      int callbacks = 0;
+      SplitSizing seen_sizing = SplitSizing::Ratio;
+      float seen_fixed = -1.0f;
+      float seen_ratio = -1.0f;
+      float seen_position = -1.0f;
+      float seen_first = -1.0f;
+      float seen_second = -1.0f;
+      split->set_on_divider_dragged([&] {
+        ++callbacks;
+        seen_sizing = split->sizing();
+        seen_fixed = split->fixed_size();
+        seen_ratio = split->ratio();
+        seen_position = split->divider_position();
+        seen_first = split_axis_extent(first->bounds(), orientation);
+        seen_second = split_axis_extent(second->bounds(), orientation);
+      });
+      const float press_main = split->divider_position() + 3.0f;
+      const Point press = main_point(press_main, cross_mid);
+      const Point moved = main_point(press_main + 60.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      root.dispatch_mouse(mouse(MouseKind::Move, moved.x, moved.y));
+      CHECK(callbacks == 0);
+      CHECK(approx(split->fixed_size(), 240.0f));
+      CHECK(approx(split->divider_position(), 240.0f));
+      CHECK(split->ratio() == 0.4f);
+      CHECK(approx(split_axis_extent(first->bounds(), orientation), 240.0f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, moved.x, moved.y, MouseButton::Left));
+      CHECK(callbacks == 1);
+      CHECK(seen_sizing == SplitSizing::FixedFirst);
+      CHECK(approx(seen_fixed, 240.0f));
+      CHECK(seen_ratio == 0.4f);
+      CHECK(approx(seen_position, 240.0f));
+      CHECK(approx(seen_first, 240.0f));
+      CHECK(approx(seen_second, 500.0f - strip_px - 240.0f));
+    }
+
+    // Fixed second pane: dragging changes the wanted second size.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      auto* first = split->set_first(std::make_unique<View>());
+      auto* second = split->set_second(std::make_unique<View>());
+      split->set_ratio(0.4f);
+      split->set_fixed_second(180.0f);
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      int callbacks = 0;
+      SplitSizing seen_sizing = SplitSizing::Ratio;
+      float seen_fixed = -1.0f;
+      float seen_ratio = -1.0f;
+      float seen_position = -1.0f;
+      float seen_first = -1.0f;
+      float seen_second = -1.0f;
+      split->set_on_divider_dragged([&] {
+        ++callbacks;
+        seen_sizing = split->sizing();
+        seen_fixed = split->fixed_size();
+        seen_ratio = split->ratio();
+        seen_position = split->divider_position();
+        seen_first = split_axis_extent(first->bounds(), orientation);
+        seen_second = split_axis_extent(second->bounds(), orientation);
+      });
+      const float press_main = split->divider_position() + 3.0f;
+      const Point press = main_point(press_main, cross_mid);
+      const Point moved = main_point(press_main - 40.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      root.dispatch_mouse(mouse(MouseKind::Move, moved.x, moved.y));
+      CHECK(callbacks == 0);
+      CHECK(approx(split->fixed_size(), 220.0f));
+      CHECK(approx(split->divider_position(), 274.0f));
+      CHECK(split->ratio() == 0.4f);
+      CHECK(approx(split_axis_extent(second->bounds(), orientation), 220.0f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, moved.x, moved.y, MouseButton::Left));
+      CHECK(callbacks == 1);
+      CHECK(seen_sizing == SplitSizing::FixedSecond);
+      CHECK(approx(seen_fixed, 220.0f));
+      CHECK(seen_ratio == 0.4f);
+      CHECK(approx(seen_position, 274.0f));
+      CHECK(approx(seen_first, 274.0f));
+      CHECK(approx(seen_second, 220.0f));
+    }
+
+    // Ratio mode: dragging still changes the ratio and fires the callback.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      auto* first = split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_ratio(0.5f);
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      int callbacks = 0;
+      SplitSizing seen_sizing = SplitSizing::FixedSecond;
+      float seen_fixed = -1.0f;
+      float seen_ratio = -1.0f;
+      float seen_position = -1.0f;
+      split->set_on_divider_dragged([&] {
+        ++callbacks;
+        seen_sizing = split->sizing();
+        seen_fixed = split->fixed_size();
+        seen_ratio = split->ratio();
+        seen_position = split->divider_position();
+      });
+      const float press_main = split->divider_position() + 3.0f;
+      const Point press = main_point(press_main, cross_mid);
+      const Point moved = main_point(press_main + 50.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      root.dispatch_mouse(mouse(MouseKind::Move, moved.x, moved.y));
+      CHECK(callbacks == 0);
+      const float expected_ratio = 297.0f / 494.0f;
+      CHECK(approx(split->ratio(), expected_ratio));
+      CHECK(approx(split->divider_position(), 297.0f));
+      CHECK(approx(split_axis_extent(first->bounds(), orientation), 297.0f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, moved.x, moved.y, MouseButton::Left));
+      CHECK(callbacks == 1);
+      CHECK(seen_sizing == SplitSizing::Ratio);
+      CHECK(seen_fixed == 0.0f);
+      CHECK(approx(seen_ratio, expected_ratio));
+      CHECK(approx(seen_position, 297.0f));
+    }
+  }
+}
+
+void test_split_view_drag_rules() {
+  auto approx = [](float a, float b) {
+    return std::fabs(a - b) <= 1e-3f;
+  };
+  const float cross = 160.0f;
+  const float cross_mid = cross * 0.5f;
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    auto main_point = [&](float main_coord, float cross_coord) {
+      return orientation == SplitOrientation::Horizontal
+                 ? Point{main_coord, cross_coord}
+                 : Point{cross_coord, main_coord};
+    };
+
+    // Press and release without a move.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_fixed_first(180.0f);
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const Point press =
+          main_point(split->divider_position() + 3.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, press.x, press.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      CHECK(split->fixed_size() == 180.0f);
+      CHECK(approx(split->divider_position(), 180.0f));
+    }
+
+    // A wanted size larger than shown: a click and a move stopped by the
+    // minimums change nothing.
+    for (bool fix_first : {true, false}) {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_min_first(100.0f);
+      split->set_min_second(150.0f);
+      if (fix_first) {
+        split->set_fixed_first(500.0f);
+      } else {
+        split->set_fixed_second(500.0f);
+      }
+      set_split_main_extent(split, orientation, 400.0f, cross);
+      const float shown = split->divider_position();
+      CHECK(fix_first ? approx(shown, 244.0f) : approx(shown, 100.0f));
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const float press_main = shown + 3.0f;
+      const Point press = main_point(press_main, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      CHECK(split->fixed_size() == 500.0f);
+      const Point clamped = main_point(
+          fix_first ? press_main + 30.0f : press_main - 30.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Move, clamped.x, clamped.y));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, clamped.x, clamped.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      CHECK(split->fixed_size() == 500.0f);
+      CHECK(approx(split->divider_position(), shown));
+    }
+
+    // Drag against a minimum: moving to it changes the wanted size, then
+    // trying to go further changes nothing; starting at it fires nothing.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_min_first(100.0f);
+      split->set_min_second(150.0f);
+      split->set_fixed_first(200.0f);
+      set_split_main_extent(split, orientation, 400.0f, cross);
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const Point press =
+          main_point(split->divider_position() + 3.0f, cross_mid);
+      const Point at_min = main_point(0.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      root.dispatch_mouse(
+          mouse(MouseKind::Move, at_min.x, at_min.y));
+      CHECK(callbacks == 0);
+      CHECK(split->fixed_size() == 100.0f);
+      CHECK(approx(split->divider_position(), 100.0f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Move, at_min.x, at_min.y));
+      CHECK(split->fixed_size() == 100.0f);
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, at_min.x, at_min.y, MouseButton::Left));
+      CHECK(callbacks == 1);
+
+      const Point min_press =
+          main_point(split->divider_position() + 3.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, min_press.x, min_press.y,
+                MouseButton::Left));
+      root.dispatch_mouse(
+          mouse(MouseKind::Move, at_min.x, at_min.y));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, at_min.x, at_min.y, MouseButton::Left));
+      CHECK(callbacks == 1);
+      CHECK(split->fixed_size() == 100.0f);
+    }
+
+    // Drag out and back to where it began: no callback.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_min_first(100.0f);
+      split->set_min_second(150.0f);
+      split->set_fixed_first(200.0f);
+      set_split_main_extent(split, orientation, 400.0f, cross);
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const float press_main = split->divider_position() + 3.0f;
+      const Point press = main_point(press_main, cross_mid);
+      const Point away = main_point(press_main - 80.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      root.dispatch_mouse(mouse(MouseKind::Move, away.x, away.y));
+      CHECK(approx(split->fixed_size(), 120.0f));
+      CHECK(approx(split->divider_position(), 120.0f));
+      root.dispatch_mouse(mouse(MouseKind::Move, press.x, press.y));
+      CHECK(approx(split->fixed_size(), 200.0f));
+      CHECK(approx(split->divider_position(), 200.0f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, press.x, press.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      CHECK(split->fixed_size() == 200.0f);
+      CHECK(approx(split->divider_position(), 200.0f));
+    }
+
+    // Resize during a drag with no drag movement: no callback.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_fixed_second(180.0f);
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const Point press =
+          main_point(split->divider_position() + 3.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      set_split_main_extent(split, orientation, 600.0f, cross);
+      CHECK(approx(split->divider_position(), 414.0f));
+      CHECK(split->fixed_size() == 180.0f);
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, press.x, press.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      CHECK(split->fixed_size() == 180.0f);
+      CHECK(approx(split->divider_position(), 414.0f));
+    }
+
+    // Drag movement before a resize still counts once.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_ratio(0.3f);
+      split->set_fixed_second(180.0f);
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      int callbacks = 0;
+      float seen_fixed = -1.0f;
+      float seen_position = -1.0f;
+      float seen_ratio = -1.0f;
+      split->set_on_divider_dragged([&] {
+        ++callbacks;
+        seen_fixed = split->fixed_size();
+        seen_position = split->divider_position();
+        seen_ratio = split->ratio();
+      });
+      const float press_main = split->divider_position() + 3.0f;
+      const Point press = main_point(press_main, cross_mid);
+      const Point moved = main_point(press_main - 40.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      root.dispatch_mouse(mouse(MouseKind::Move, moved.x, moved.y));
+      CHECK(approx(split->fixed_size(), 220.0f));
+      CHECK(approx(split->divider_position(), 274.0f));
+      set_split_main_extent(split, orientation, 600.0f, cross);
+      CHECK(approx(split->divider_position(), 374.0f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, moved.x, moved.y, MouseButton::Left));
+      CHECK(callbacks == 1);
+      CHECK(approx(split->fixed_size(), 220.0f));
+      CHECK(approx(seen_fixed, 220.0f));
+      CHECK(approx(seen_position, 374.0f));
+      CHECK(approx(seen_ratio, 0.3f));
+    }
+
+    // The app setting a size during a drag is not a drag movement.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_fixed_first(180.0f);
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const Point press =
+          main_point(split->divider_position() + 3.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      split->set_fixed_first(260.0f);
+      CHECK(approx(split->divider_position(), 260.0f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, press.x, press.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      CHECK(split->fixed_size() == 260.0f);
+      CHECK(approx(split->divider_position(), 260.0f));
+    }
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_ratio(0.5f);
+      set_split_main_extent(split, orientation, 400.0f, cross);
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const Point press =
+          main_point(split->divider_position() + 3.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      split->set_ratio(0.25f);
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, press.x, press.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      CHECK(split->sizing() == SplitSizing::Ratio);
+      CHECK(split->ratio() == 0.25f);
+    }
+
+    // External changes never fire the callback.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      set_split_main_extent(split, orientation, 400.0f, cross);
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      split->set_min_first(40.0f);
+      split->set_min_second(60.0f);
+      split->set_ratio(0.25f);
+      split->set_fixed_first(180.0f);
+      set_split_main_extent(split, orientation, 300.0f, cross);
+      split->set_fixed_second(120.0f);
+      split->set_min_first(20.0f);
+      split->layout();
+      CHECK(callbacks == 0);
+    }
+
+    // Ratio drag stopped by a minimum changes nothing and fires nothing.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_min_first(100.0f);
+      split->set_min_second(150.0f);
+      split->set_ratio(1.0f);
+      set_split_main_extent(split, orientation, 400.0f, cross);
+      CHECK(approx(split->divider_position(), 244.0f));
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const Point press =
+          main_point(split->divider_position() + 3.0f, cross_mid);
+      const Point beyond = main_point(400.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      root.dispatch_mouse(
+          mouse(MouseKind::Move, beyond.x, beyond.y));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, beyond.x, beyond.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      CHECK(split->ratio() == 1.0f);
+      CHECK(approx(split->divider_position(), 244.0f));
+    }
+
+    // Ratio drag out and back keeps the ratio and fires nothing.
+    {
+      RootView root;
+      root.set_size({800, 800});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      split->set_min_first(100.0f);
+      split->set_min_second(150.0f);
+      split->set_ratio(0.5f);
+      set_split_main_extent(split, orientation, 400.0f, cross);
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const float press_main = split->divider_position() + 3.0f;
+      const Point press = main_point(press_main, cross_mid);
+      const Point away = main_point(press_main - 50.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      root.dispatch_mouse(mouse(MouseKind::Move, away.x, away.y));
+      CHECK(approx(split->divider_position(), 147.0f));
+      root.dispatch_mouse(mouse(MouseKind::Move, press.x, press.y));
+      CHECK(approx(split->ratio(), 0.5f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, press.x, press.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      CHECK(approx(split->divider_position(), 197.0f));
+    }
+  }
+}
+
+void test_split_view_drag_callback_lifetimes() {
+  // The callback removes the split itself.
+  {
+    RootView root;
+    root.set_size({800, 300});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Horizontal));
+    split->set_bounds({0, 0, 500, 200});
+    split->set_first(std::make_unique<View>());
+    split->set_second(std::make_unique<View>());
+    split->set_fixed_first(180.0f);
+    int callbacks = 0;
+    split->set_on_divider_dragged([&] {
+      ++callbacks;
+      root.remove_child(split);
+    });
+    const float start = split->divider_position();
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, start + 3.0f, 100.0f, MouseButton::Left));
+    root.dispatch_mouse(
+        mouse(MouseKind::Move, start + 43.0f, 100.0f));
+    root.dispatch_mouse(
+        mouse(MouseKind::Up, start + 43.0f, 100.0f, MouseButton::Left));
+    CHECK(callbacks == 1);
+    CHECK(root.children().empty());
+  }
+
+  // The callback replaces a pane.
+  {
+    RootView root;
+    root.set_size({800, 300});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Horizontal));
+    split->set_bounds({0, 0, 500, 200});
+    split->set_first(std::make_unique<View>());
+    split->set_second(std::make_unique<View>());
+    split->set_fixed_first(180.0f);
+    int callbacks = 0;
+    View* replacement = nullptr;
+    split->set_on_divider_dragged([&] {
+      ++callbacks;
+      CHECK(split->fixed_size() == 220.0f);
+      replacement = split->set_first(std::make_unique<View>());
+      replacement->set_bounds({0, 0, 220, 200});
+    });
+    const float start = split->divider_position();
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, start + 3.0f, 100.0f, MouseButton::Left));
+    root.dispatch_mouse(
+        mouse(MouseKind::Move, start + 43.0f, 100.0f));
+    root.dispatch_mouse(
+        mouse(MouseKind::Up, start + 43.0f, 100.0f, MouseButton::Left));
+    CHECK(callbacks == 1);
+    CHECK(replacement != nullptr);
+    CHECK(split->first() == replacement);
+    CHECK(split->first()->bounds().w == 220.0f);
+    CHECK(split->second()->bounds().x == 226.0f);
+  }
+
+  // The callback replaces itself; the running copy stays alive.
+  {
+    RootView root;
+    root.set_size({800, 300});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Horizontal));
+    split->set_bounds({0, 0, 500, 200});
+    split->set_first(std::make_unique<View>());
+    split->set_second(std::make_unique<View>());
+    split->set_fixed_first(180.0f);
+    int old_calls = 0;
+    int new_calls = 0;
+    std::string seen;
+    split->set_on_divider_dragged([&, tag = std::string(64, 'x')] {
+      ++old_calls;
+      split->set_on_divider_dragged([&] { ++new_calls; });
+      seen = tag;
+    });
+    const float start = split->divider_position();
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, start + 3.0f, 100.0f, MouseButton::Left));
+    root.dispatch_mouse(
+        mouse(MouseKind::Move, start + 33.0f, 100.0f));
+    root.dispatch_mouse(
+        mouse(MouseKind::Up, start + 33.0f, 100.0f, MouseButton::Left));
+    CHECK(old_calls == 1);
+    CHECK(new_calls == 0);
+    CHECK(seen == std::string(64, 'x'));
+    CHECK(split->fixed_size() == 210.0f);
+
+    const float second_start = split->divider_position();
+    root.dispatch_mouse(mouse(MouseKind::Down, second_start + 3.0f, 100.0f,
+                              MouseButton::Left));
+    root.dispatch_mouse(
+        mouse(MouseKind::Move, second_start + 33.0f, 100.0f));
+    root.dispatch_mouse(mouse(MouseKind::Up, second_start + 33.0f, 100.0f,
+                              MouseButton::Left));
+    CHECK(old_calls == 1);
+    CHECK(new_calls == 1);
+    CHECK(split->fixed_size() == 240.0f);
+  }
+
+  // The callback changes the sizing with set_fixed_*.
+  {
+    RootView root;
+    root.set_size({800, 300});
+    auto* split = root.add_child(
+        std::make_unique<SplitView>(SplitOrientation::Horizontal));
+    split->set_bounds({0, 0, 500, 200});
+    split->set_first(std::make_unique<View>());
+    split->set_second(std::make_unique<View>());
+    split->set_fixed_first(180.0f);
+    int callbacks = 0;
+    split->set_on_divider_dragged([&] {
+      ++callbacks;
+      split->set_fixed_second(140.0f);
+    });
+    const float start = split->divider_position();
+    root.dispatch_mouse(
+        mouse(MouseKind::Down, start + 3.0f, 100.0f, MouseButton::Left));
+    root.dispatch_mouse(
+        mouse(MouseKind::Move, start + 23.0f, 100.0f));
+    root.dispatch_mouse(
+        mouse(MouseKind::Up, start + 23.0f, 100.0f, MouseButton::Left));
+    CHECK(callbacks == 1);
+    CHECK(split->sizing() == SplitSizing::FixedSecond);
+    CHECK(split->fixed_size() == 140.0f);
+    CHECK(split->divider_position() == 354.0f);
+    CHECK(split->second()->bounds().w == 140.0f);
+  }
+}
+
+void test_split_view_drag_tolerance() {
+  auto approx = [](float a, float b) {
+    return std::fabs(a - b) <= 1e-3f;
+  };
+  const float cross = 160.0f;
+  const float cross_mid = cross * 0.5f;
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    auto main_point = [&](float main_coord, float cross_coord) {
+      return orientation == SplitOrientation::Horizontal
+                 ? Point{main_coord, cross_coord}
+                 : Point{cross_coord, main_coord};
+    };
+    for (SplitSizing kind :
+         {SplitSizing::Ratio, SplitSizing::FixedFirst,
+          SplitSizing::FixedSecond}) {
+      auto stored_of = [](SplitView* split) {
+        return split->sizing() == SplitSizing::Ratio ? split->ratio()
+                                                     : split->fixed_size();
+      };
+      auto configure = [&](SplitView* split) {
+        split->set_min_first(100.0f);
+        split->set_min_second(150.0f);
+        if (kind == SplitSizing::FixedFirst) {
+          split->set_ratio(0.37f);
+          split->set_fixed_first(900.0f);
+        } else if (kind == SplitSizing::FixedSecond) {
+          split->set_ratio(0.37f);
+          split->set_fixed_second(900.0f);
+        } else {
+          split->set_ratio(1.0f);
+        }
+      };
+      const float remembered = kind == SplitSizing::Ratio ? 1.0f : 900.0f;
+      const float start =
+          kind == SplitSizing::FixedSecond ? 100.0f : 344.0f;
+      const float delta =
+          kind == SplitSizing::FixedSecond ? 100.0f : -100.0f;
+      const float away_value =
+          kind == SplitSizing::FixedFirst
+              ? 244.0f
+              : kind == SplitSizing::FixedSecond ? 294.0f
+                                                 : 244.0f / 494.0f;
+
+      // There and back keeps the remembered value exactly.
+      {
+        RootView root;
+        root.set_size({1000, 1000});
+        auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+        split->set_first(std::make_unique<View>());
+        split->set_second(std::make_unique<View>());
+        set_split_main_extent(split, orientation, 500.0f, cross);
+        configure(split);
+        int callbacks = 0;
+        split->set_on_divider_dragged([&] { ++callbacks; });
+        const float press_main = split->divider_position() + 3.0f;
+        const Point press = main_point(press_main, cross_mid);
+        const Point away = main_point(press_main + delta, cross_mid);
+        root.dispatch_mouse(
+            mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+        root.dispatch_mouse(mouse(MouseKind::Move, away.x, away.y));
+        CHECK(split->sizing() == kind);
+        CHECK(approx(stored_of(split), away_value));
+        root.dispatch_mouse(mouse(MouseKind::Move, press.x, press.y));
+        CHECK(split->sizing() == kind);
+        CHECK(stored_of(split) == remembered);
+        CHECK(approx(split->divider_position(), start));
+        root.dispatch_mouse(
+            mouse(MouseKind::Up, press.x, press.y, MouseButton::Left));
+        CHECK(callbacks == 0);
+        CHECK(stored_of(split) == remembered);
+        CHECK(approx(split->divider_position(), start));
+      }
+
+      // Released elsewhere stores the new value and calls back once.
+      {
+        RootView root;
+        root.set_size({1000, 1000});
+        auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+        split->set_first(std::make_unique<View>());
+        split->set_second(std::make_unique<View>());
+        set_split_main_extent(split, orientation, 500.0f, cross);
+        configure(split);
+        int callbacks = 0;
+        SplitSizing seen_kind = SplitSizing::Ratio;
+        float seen_value = -1.0f;
+        float seen_position = -1.0f;
+        float seen_ratio = -1.0f;
+        split->set_on_divider_dragged([&] {
+          ++callbacks;
+          seen_kind = split->sizing();
+          seen_value = stored_of(split);
+          seen_position = split->divider_position();
+          seen_ratio = split->ratio();
+        });
+        const float press_main = split->divider_position() + 3.0f;
+        const Point press = main_point(press_main, cross_mid);
+        const Point away = main_point(press_main + delta, cross_mid);
+        root.dispatch_mouse(
+            mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+        root.dispatch_mouse(mouse(MouseKind::Move, away.x, away.y));
+        CHECK(callbacks == 0);
+        root.dispatch_mouse(
+            mouse(MouseKind::Up, away.x, away.y, MouseButton::Left));
+        CHECK(callbacks == 1);
+        CHECK(split->sizing() == kind);
+        CHECK(stored_of(split) == away_value);
+        CHECK(approx(split->divider_position(), start + delta));
+        CHECK(seen_kind == kind);
+        CHECK(seen_value == away_value);
+        CHECK(approx(seen_position, start + delta));
+        CHECK(seen_ratio == split->ratio());
+      }
+
+      // Resize during the drag, then back to the remembered position under
+      // the new size and minimums.
+      {
+        RootView root;
+        root.set_size({1000, 1000});
+        auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+        split->set_first(std::make_unique<View>());
+        split->set_second(std::make_unique<View>());
+        set_split_main_extent(split, orientation, 500.0f, cross);
+        configure(split);
+        int callbacks = 0;
+        split->set_on_divider_dragged([&] { ++callbacks; });
+        const float press_main = split->divider_position() + 3.0f;
+        const Point press = main_point(press_main, cross_mid);
+        const Point away = main_point(press_main + delta, cross_mid);
+        root.dispatch_mouse(
+            mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+        root.dispatch_mouse(mouse(MouseKind::Move, away.x, away.y));
+        set_split_main_extent(split, orientation, 700.0f, cross);
+        const float remembered_position =
+            kind == SplitSizing::FixedSecond ? 100.0f : 544.0f;
+        const Point restored =
+            main_point(remembered_position + 3.0f, cross_mid);
+        root.dispatch_mouse(mouse(MouseKind::Move, restored.x, restored.y));
+        CHECK(stored_of(split) == remembered);
+        CHECK(approx(split->divider_position(), remembered_position));
+        root.dispatch_mouse(
+            mouse(MouseKind::Up, restored.x, restored.y, MouseButton::Left));
+        CHECK(callbacks == 0);
+        CHECK(stored_of(split) == remembered);
+        CHECK(approx(split->divider_position(), remembered_position));
+      }
+
+      // Released elsewhere after a resize during the drag.
+      {
+        RootView root;
+        root.set_size({1000, 1000});
+        auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+        split->set_first(std::make_unique<View>());
+        split->set_second(std::make_unique<View>());
+        set_split_main_extent(split, orientation, 500.0f, cross);
+        configure(split);
+        int callbacks = 0;
+        float seen_value = -1.0f;
+        float seen_position = -1.0f;
+        split->set_on_divider_dragged([&] {
+          ++callbacks;
+          seen_value = stored_of(split);
+          seen_position = split->divider_position();
+        });
+        const float press_main = split->divider_position() + 3.0f;
+        const Point press = main_point(press_main, cross_mid);
+        const Point away = main_point(press_main + delta, cross_mid);
+        root.dispatch_mouse(
+            mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+        root.dispatch_mouse(mouse(MouseKind::Move, away.x, away.y));
+        set_split_main_extent(split, orientation, 700.0f, cross);
+        const float target =
+            kind == SplitSizing::FixedFirst ? 200.0f : 300.0f;
+        const float expected_new =
+            kind == SplitSizing::FixedFirst
+                ? 200.0f
+                : kind == SplitSizing::FixedSecond
+                      ? 694.0f - 300.0f
+                      : 300.0f / 694.0f;
+        const Point elsewhere = main_point(target + 3.0f, cross_mid);
+        root.dispatch_mouse(mouse(MouseKind::Move, elsewhere.x, elsewhere.y));
+        root.dispatch_mouse(
+            mouse(MouseKind::Up, elsewhere.x, elsewhere.y, MouseButton::Left));
+        CHECK(callbacks == 1);
+        CHECK(split->sizing() == kind);
+        CHECK(stored_of(split) == expected_new);
+        CHECK(approx(split->divider_position(), target));
+        CHECK(seen_value == expected_new);
+        CHECK(approx(seen_position, target));
+      }
+    }
+  }
+}
+
+void test_split_view_drag_mid_set() {
+  auto approx = [](float a, float b) {
+    return std::fabs(a - b) <= 1e-3f;
+  };
+  const float cross = 160.0f;
+  const float cross_mid = cross * 0.5f;
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    auto main_point = [&](float main_coord, float cross_coord) {
+      return orientation == SplitOrientation::Horizontal
+                 ? Point{main_coord, cross_coord}
+                 : Point{cross_coord, main_coord};
+    };
+
+    // set_fixed_first during a drag with no move does not call back.
+    {
+      RootView root;
+      root.set_size({1000, 1000});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      split->set_fixed_first(180.0f);
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      const Point press =
+          main_point(split->divider_position() + 3.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      split->set_fixed_first(260.0f);
+      CHECK(split->fixed_size() == 260.0f);
+      CHECK(approx(split->divider_position(), 260.0f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, press.x, press.y, MouseButton::Left));
+      CHECK(callbacks == 0);
+      CHECK(split->fixed_size() == 260.0f);
+    }
+
+    // set_fixed_first during a drag, then a move and release calls back.
+    {
+      RootView root;
+      root.set_size({1000, 1000});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      set_split_main_extent(split, orientation, 500.0f, cross);
+      split->set_fixed_first(180.0f);
+      int callbacks = 0;
+      float seen_size = -1.0f;
+      float seen_position = -1.0f;
+      split->set_on_divider_dragged([&] {
+        ++callbacks;
+        seen_size = split->fixed_size();
+        seen_position = split->divider_position();
+      });
+      const Point press =
+          main_point(split->divider_position() + 3.0f, cross_mid);
+      root.dispatch_mouse(
+          mouse(MouseKind::Down, press.x, press.y, MouseButton::Left));
+      split->set_fixed_first(260.0f);
+      const Point moved = main_point(303.0f, cross_mid);
+      root.dispatch_mouse(mouse(MouseKind::Move, moved.x, moved.y));
+      CHECK(approx(split->fixed_size(), 300.0f));
+      CHECK(approx(split->divider_position(), 300.0f));
+      root.dispatch_mouse(
+          mouse(MouseKind::Up, moved.x, moved.y, MouseButton::Left));
+      CHECK(callbacks == 1);
+      CHECK(seen_size == 300.0f);
+      CHECK(approx(seen_position, 300.0f));
+    }
+  }
+}
+
+void test_split_view_drag_random() {
+  const float old_scale = ui_scale();
+  std::mt19937 rng(0x51F17Du);
+
+  for (SplitOrientation orientation :
+       {SplitOrientation::Horizontal, SplitOrientation::Vertical}) {
+    for (float scale : {1.25f, 1.5f, 1.75f}) {
+      set_ui_scale(scale);
+      RootView root;
+      root.set_size({1600, 1600});
+      auto* split = root.add_child(std::make_unique<SplitView>(orientation));
+      split->set_first(std::make_unique<View>());
+      split->set_second(std::make_unique<View>());
+      int callbacks = 0;
+      split->set_on_divider_dragged([&] { ++callbacks; });
+      auto unit = [&]() {
+        return static_cast<float>(rng() & 0xFFFFu) / 65536.0f;
+      };
+      auto quantize = [&](float value) {
+        return std::floor(value * scale) / scale;
+      };
+      auto stored_of = [](SplitView* view) {
+        return view->sizing() == SplitSizing::Ratio ? view->ratio()
+                                                    : view->fixed_size();
+      };
+
+      for (int i = 0; i < 750; ++i) {
+        const float origin_x = quantize(20.0f + unit() * 120.0f);
+        const float origin_y = quantize(15.0f + unit() * 100.0f);
+        const float extent = quantize(240.0f + unit() * 480.0f);
+        const float cross = quantize(80.0f + unit() * 160.0f);
+        const float first_limit = quantize(unit() * 60.0f);
+        const float second_limit = quantize(unit() * 60.0f);
+        if (orientation == SplitOrientation::Horizontal) {
+          split->set_bounds({origin_x, origin_y, extent, cross});
+        } else {
+          split->set_bounds({origin_x, origin_y, cross, extent});
+        }
+        split->set_min_first(first_limit);
+        split->set_min_second(second_limit);
+        const int kind_index = i % 3;
+        if (kind_index == 0) {
+          split->set_ratio(unit());
+        } else if (kind_index == 1) {
+          split->set_ratio(unit());
+          split->set_fixed_first(quantize(unit() * 900.0f));
+        } else {
+          split->set_ratio(unit());
+          split->set_fixed_second(quantize(unit() * 900.0f));
+        }
+        const float remembered = stored_of(split);
+        const float shown = split->divider_position();
+        const float press_offset = 0.25f + unit() * 5.5f;
+        const float press_main = shown + press_offset;
+        const float press_cross = cross * (0.2f + unit() * 0.6f);
+        const Point press_local =
+            orientation == SplitOrientation::Horizontal
+                ? Point{press_main, press_cross}
+                : Point{press_cross, press_main};
+        const Point root_press = split->point_to_root(press_local);
+
+        // A click with a zero move.
+        root.dispatch_mouse(
+            mouse(MouseKind::Down, root_press.x, root_press.y,
+                  MouseButton::Left));
+        root.dispatch_mouse(mouse(MouseKind::Move, root_press.x, root_press.y));
+        root.dispatch_mouse(
+            mouse(MouseKind::Up, root_press.x, root_press.y,
+                  MouseButton::Left));
+        CHECK(callbacks == 0);
+        CHECK(stored_of(split) == remembered);
+
+        // There and back with fractional coordinates and a non-zero origin.
+        const float direction = unit() < 0.5f ? -1.0f : 1.0f;
+        const float drag_delta = direction * (15.0f + unit() * 130.0f);
+        const Point away_local =
+            orientation == SplitOrientation::Horizontal
+                ? Point{press_local.x + drag_delta, press_local.y}
+                : Point{press_local.x, press_local.y + drag_delta};
+        const Point root_away = split->point_to_root(away_local);
+        root.dispatch_mouse(
+            mouse(MouseKind::Down, root_press.x, root_press.y,
+                  MouseButton::Left));
+        root.dispatch_mouse(
+            mouse(MouseKind::Move, root_away.x, root_away.y));
+        root.dispatch_mouse(mouse(MouseKind::Move, root_press.x, root_press.y));
+        root.dispatch_mouse(
+            mouse(MouseKind::Up, root_press.x, root_press.y,
+                  MouseButton::Left));
+        CHECK(callbacks == 0);
+        CHECK(stored_of(split) == remembered);
+      }
+    }
+  }
+  set_ui_scale(old_scale);
 }
 
 uint32_t bl_pixel(const BLImageData& data, int x, int y) {
@@ -10665,6 +14627,153 @@ void test_widget_close_requests() {
     CHECK(calls == 0 && closes == 1);
   }
 #endif
+}
+
+void test_widget_session_end() {
+  const auto pump = [] {
+    kumiko::detail::pump_loop_for_test(std::chrono::steady_clock::now());
+  };
+
+  // The delegate defaults agree and do nothing.
+  {
+    struct DefaultDelegate final : WindowDelegate {
+      void on_paint(Canvas&) override {}
+    };
+    DefaultDelegate delegate;
+    CHECK(delegate.on_session_end_requested());
+    CHECK(delegate.session_end_block_reason().empty());
+    delegate.on_session_ending();
+  }
+
+  // The block reason is stored as set; empty lets Windows use its own text.
+  {
+    Widget widget;
+    CHECK(widget.session_end_block_reason().empty());
+    widget.set_session_end_block_reason("Unsaved changes");
+    CHECK(widget.session_end_block_reason() == "Unsaved changes");
+    widget.set_session_end_block_reason("");
+    CHECK(widget.session_end_block_reason().empty());
+  }
+
+  // Asking agrees, does not close, and does not consume on_close.
+  {
+    Widget widget;
+    int requests = 0;
+    int closes = 0;
+    widget.set_on_close([&] { ++closes; });
+    widget.set_on_close_request([&] {
+      ++requests;
+      return true;
+    });
+    CHECK(widget.on_session_end_requested());
+    pump();
+    CHECK(requests == 1 && closes == 0);
+    widget.on_session_ending();
+    CHECK(closes == 1);
+    widget.on_session_ending();
+    CHECK(closes == 1);
+    widget.close();
+    pump();
+    CHECK(closes == 1);
+  }
+
+  // Refusing reports the answer and does not close.
+  {
+    Widget widget;
+    int requests = 0;
+    int closes = 0;
+    widget.set_on_close([&] { ++closes; });
+    widget.set_on_close_request([&] {
+      ++requests;
+      return false;
+    });
+    CHECK(!widget.on_session_end_requested());
+    pump();
+    CHECK(requests == 1 && closes == 0);
+  }
+
+  // Without a handler asking agrees and ending does not call on_close.
+  {
+    Widget widget;
+    int closes = 0;
+    widget.set_on_close([&] { ++closes; });
+    CHECK(widget.on_session_end_requested());
+    widget.on_session_ending();
+    pump();
+    CHECK(closes == 0);
+  }
+
+  // Agreeing, then a cancelled sign-out, leaves a later normal close as before.
+  {
+    Widget widget;
+    int requests = 0;
+    int closes = 0;
+    widget.set_on_close([&] { ++closes; });
+    widget.set_on_close_request([&] {
+      ++requests;
+      return true;
+    });
+    CHECK(widget.on_session_end_requested());
+    pump();
+    CHECK(requests == 1 && closes == 0);
+    CHECK(widget.on_close_requested());
+    pump();
+    CHECK(requests == 2 && closes == 1);
+  }
+
+  // on_session_ending runs on_close directly and exactly once.
+  {
+    Widget widget;
+    int closes = 0;
+    widget.set_on_close([&] { ++closes; });
+    widget.set_on_close_request([] { return true; });
+    CHECK(widget.on_session_end_requested());
+    CHECK(closes == 0);
+    widget.on_session_ending();
+    CHECK(closes == 1);
+    pump();
+    CHECK(closes == 1);
+    widget.on_session_ending();
+    pump();
+    CHECK(closes == 1);
+  }
+
+  // A handler that deletes the widget counts as agreed and touches no member.
+  {
+    auto widget = std::make_unique<Widget>();
+    Widget* raw = widget.get();
+    int requests = 0;
+    widget->set_on_close_request([&] {
+      ++requests;
+      widget.reset();
+      return false;
+    });
+    CHECK(raw->on_session_end_requested());
+    CHECK(requests == 1 && widget == nullptr);
+    pump();
+  }
+
+  // The handler may delete another Widget and open a Kit dialog.
+  {
+    auto owner = std::make_unique<Widget>();
+    owner->root().set_size({200, 100});
+    auto other = std::make_unique<Widget>();
+    DialogLayer* dialog = nullptr;
+    int requests = 0;
+    owner->set_on_close_request([&] {
+      ++requests;
+      other.reset();
+      if (!dialog) {
+        dialog = owner->show_dialog(std::make_unique<View>(),
+                                    DialogLayer::Options{});
+      }
+      return false;
+    });
+    CHECK(!owner->on_session_end_requested());
+    CHECK(requests == 1 && other == nullptr);
+    CHECK(dialog != nullptr && owner->root().focus_trap() == dialog);
+    if (dialog) dialog->close();
+  }
 }
 
 void test_checkbox_radio_switch() {
@@ -15815,6 +19924,7 @@ int main() {
   RUN(test_focus_click_rules);
   RUN(test_button_mouse);
   RUN(test_button_keyboard);
+  RUN(test_button_preferred_size);
   RUN(test_icon_button);
   RUN(test_toolbar_button_paint_and_label);
   RUN(test_toolbar_button_fractional_scale_paint);
@@ -15857,6 +19967,13 @@ int main() {
   RUN(test_root_click_count_reset);
   RUN(test_other_widgets_ignore_click_count);
   RUN(test_text_area_mouse_selection_and_scroll);
+  RUN(test_text_area_highlights_draw);
+  RUN(test_text_area_highlights_shape_and_style);
+  RUN(test_text_area_highlights_clear_on_text_changes);
+  RUN(test_text_highlights_unused_draw_unchanged);
+  RUN(test_text_area_highlights_composition_and_disabled);
+  RUN(test_text_area_highlights_visible_cost);
+  RUN(test_text_area_highlight_work_cost);
   RUN(test_text_area_click_counts);
   RUN(test_text_area_click_reset_is_per_view);
   RUN(test_text_area_click_widgets_and_popup);
@@ -15887,6 +20004,14 @@ int main() {
   RUN(test_loop_core_posts_fifo_and_threads);
   RUN(test_loop_core_hooks);
   RUN(test_loop_core_post_wake_exception);
+  RUN(test_loop_core_nested_one_shot);
+  RUN(test_loop_core_nested_repeating);
+  RUN(test_loop_core_repeating_second_timer);
+  RUN(test_loop_core_repeating_cancel_and_throw);
+  RUN(test_loop_core_running_timer_rearm);
+  RUN(test_loop_core_nested_batch);
+  RUN(test_loop_core_nested_cancel);
+  RUN(test_loop_core_timer_add_and_throw);
   RUN(test_caret_blink);
 #ifdef _WIN32
   RUN(test_embed_surface_win32);
@@ -15919,6 +20044,12 @@ int main() {
   RUN(test_list_view_lazy_scroll_to_row);
   RUN(test_list_view_lazy_wheel_walk_both_ways);
   RUN(test_list_view_lazy_tall_anchor_fraction);
+  RUN(test_list_view_growing_row_stays);
+  RUN(test_list_view_growing_row_context);
+  RUN(test_list_view_growing_row_bottom);
+  RUN(test_list_view_growing_row_estimates);
+  RUN(test_list_view_growing_row_viewport_width);
+  RUN(test_list_view_shrinking_row_matches_eager);
   RUN(test_list_view_lazy_offset_writes);
   RUN(test_list_view_lazy_scroll_callback_budget);
   RUN(test_scroll_view_content_width_settles);
@@ -15932,14 +20063,22 @@ int main() {
   RUN(test_font_italic_styles);
   RUN(test_text_layout_caret);
   RUN(test_text_layout_line_breaks);
+  RUN(test_text_layout_byte_glyph_conversion);
   RUN(test_text_layout_emoji_clusters);
   RUN(test_text_view_selection);
   RUN(test_text_view_links);
   RUN(test_text_view_click_callback);
   RUN(test_text_view_empty_line_clicks);
+  RUN(test_text_view_set_selection);
+  RUN(test_text_view_highlights_draw);
+  RUN(test_text_view_highlights_shape_and_style);
+  RUN(test_text_view_highlights_visible_cost);
+  RUN(test_text_view_highlight_work_cost);
+  RUN(test_highlight_measure_work_one_line);
   RUN(test_text_view_preferred_height);
   RUN(test_code_view);
   RUN(test_theme_scope);
+  RUN(test_text_highlight_theme_contrast);
   RUN(test_code_view_widget_colors);
   RUN(test_scroll_view_scrollbar_colors);
   RUN(test_list_view_background);
@@ -15955,12 +20094,24 @@ int main() {
   RUN(test_menu_keyboard_submenus);
   RUN(test_menu_space_preserves_text);
   RUN(test_menu_keyboard_handler_lifetime);
+  RUN(test_menu_bar_handler_lifetime);
   RUN(test_menu_bar_keyboard);
   RUN(test_menu_keyboard_highlight_paint);
   RUN(test_menu_a11y_focus_notifications);
   RUN(test_split_view);
   RUN(test_split_cursor);
   RUN(test_split_view_vertical);
+  RUN(test_split_view_small_geometry);
+  RUN(test_split_view_small_ratio);
+  RUN(test_split_view_small_nested);
+  RUN(test_split_view_small_paint_mouse);
+  RUN(test_split_view_fixed_layout);
+  RUN(test_split_view_fixed_drag);
+  RUN(test_split_view_drag_rules);
+  RUN(test_split_view_drag_callback_lifetimes);
+  RUN(test_split_view_drag_tolerance);
+  RUN(test_split_view_drag_mid_set);
+  RUN(test_split_view_drag_random);
   RUN(test_split_view_paint);
   RUN(test_fractional_repaint_all_edges);
   RUN(test_fractional_textarea_blur_repaint);
@@ -15981,6 +20132,7 @@ int main() {
   RUN(test_space_focus_change_ime_state);
   RUN(test_space_focus_change_lifetimes);
   RUN(test_widget_close_requests);
+  RUN(test_widget_session_end);
   RUN(test_tree_row_style);
   RUN(test_native_tree_icon_provider);
   RUN(test_checkbox_radio_switch);

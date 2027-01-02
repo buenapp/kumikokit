@@ -34,9 +34,11 @@ class ScrollView;
 // slightly as estimates are replaced (the scroll bar may move a little).
 // Scrolling to row_offset(index) places row index at the viewport top when
 // the offset is not clamped at an end. When the first visible row starts
-// above the viewport and its height changes on a width change, reload or row
-// change, the same fraction of that row stays above the top edge; a row
-// whose top is visible keeps its position.
+// above the viewport, only a change of list width rescales the same fraction
+// of that row above the top edge (even if the row also grew). At the same
+// width, a row that grows or shrinks keeps its visible text in place, with
+// the offset limited by the end of the list. A row whose top is visible
+// keeps its position.
 //
 // Place the ListView as the direct content of a ScrollView — its
 // preferred_height_for_width reports the total row height and it reads
@@ -189,6 +191,7 @@ class ListView : public View {
     size_t row = 0;
     float screen_y = 0;  // row top relative to the viewport top
     float row_height = 0;
+    float list_width = 0;  // list width the row heights were measured at
     bool valid = false;
   };
 

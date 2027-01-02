@@ -1,12 +1,63 @@
 #include "kumikokit/ui/splitview.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "kumikokit/canvas.h"
 #include "kumikokit/events.h"
 #include "kumikokit/theme.h"
 
 namespace kumiko {
+
+namespace {
+
+struct SplitGeometry {
+  float first = 0.0f;
+  float strip = 0.0f;
+  float second = 0.0f;
+  bool both_minimums_fit = false;
+};
+
+// Single main-axis calculation shared by layout, divider geometry, paint
+// and mouse handling. See splitview.h for the order in which space is
+// taken when the minimums do not fit.
+SplitGeometry solve_split(float extent, float requested_first,
+                          float min_first, float min_second,
+                          float divider_hit) {
+  const float total = std::max(0.0f, extent);
+  const float m1 = std::max(0.0f, min_first);
+  const float m2 = std::max(0.0f, min_second);
+  const float avail = total - divider_hit;
+  if (avail >= m1) {
+    const float hi = std::max(m1, avail - m2);
+    const float pos = std::clamp(requested_first, m1, hi);
+    return {pos, divider_hit, avail - pos, avail >= m1 + m2};
+  }
+  if (avail >= 0.0f) return {avail, divider_hit, 0.0f, false};
+  return {0.0f, total, 0.0f, false};
+}
+
+SplitGeometry split_for_sizing(float extent, SplitSizing sizing, float ratio,
+                               float fixed_size, float min_first,
+                               float min_second, float divider_hit) {
+  const float avail = std::max(0.0f, extent) - divider_hit;
+  float requested_first = avail * ratio;
+  if (sizing == SplitSizing::FixedFirst) {
+    requested_first = fixed_size;
+  } else if (sizing == SplitSizing::FixedSecond) {
+    requested_first = avail - fixed_size;
+  }
+  return solve_split(extent, requested_first, min_first, min_second,
+                     divider_hit);
+}
+
+float clean_fixed_size(float value) {
+  return std::isfinite(value) && value > 0.0f ? value : 0.0f;
+}
+
+constexpr float kDragTolerance = 1.0f / 64.0f;
+
+}  // namespace
 
 SplitView::SplitView(SplitOrientation orientation)
     : orientation_(orientation) {}
@@ -29,56 +80,104 @@ float SplitView::main_extent() const {
   return orientation_ == SplitOrientation::Horizontal ? size().w : size().h;
 }
 
-float SplitView::clamp_position(float pos) const {
-  const float avail = main_extent() - kDividerHit;
-  if (avail <= 0) return 0;
-  const float lo = min_first_;
-  const float hi = std::max(lo, avail - min_second_);
-  return std::clamp(pos, lo, hi);
-}
-
 float SplitView::divider_position() const {
-  const float avail = main_extent() - kDividerHit;
-  return clamp_position(avail * ratio_);
+  return split_for_sizing(main_extent(), sizing_, ratio_, fixed_size_,
+                          min_first_, min_second_, kDividerHit)
+      .first;
 }
 
 void SplitView::set_position(float pos) {
-  const float avail = main_extent() - kDividerHit;
-  if (avail <= 0) return;
-  const float clamped = clamp_position(pos);
-  const float r = clamped / avail;
-  if (r == ratio_) return;
-  ratio_ = r;
+  const float extent = std::max(0.0f, main_extent());
+  const SplitGeometry current =
+      split_for_sizing(extent, sizing_, ratio_, fixed_size_, min_first_,
+                       min_second_, kDividerHit);
+  const SplitGeometry next =
+      solve_split(extent, pos, min_first_, min_second_, kDividerHit);
+  const float avail = extent - kDividerHit;
+  if (!next.both_minimums_fit || avail <= 0.0f) return;
+  if (std::fabs(next.first - current.first) <= kDragTolerance) return;
+
+  const float remembered_ratio =
+      sizing_ == SplitSizing::Ratio ? drag_remembered_value_ : ratio_;
+  const float remembered_fixed =
+      sizing_ == SplitSizing::Ratio ? fixed_size_ : drag_remembered_value_;
+  const SplitGeometry remembered =
+      split_for_sizing(extent, sizing_, remembered_ratio, remembered_fixed,
+                       min_first_, min_second_, kDividerHit);
+  if (std::fabs(next.first - remembered.first) <= kDragTolerance) {
+    if (sizing_ == SplitSizing::Ratio) {
+      ratio_ = drag_remembered_value_;
+    } else {
+      fixed_size_ = drag_remembered_value_;
+    }
+    layout();
+    invalidate();
+    return;
+  }
+
+  switch (sizing_) {
+    case SplitSizing::Ratio:
+      ratio_ = next.first / avail;
+      break;
+    case SplitSizing::FixedFirst:
+      fixed_size_ = next.first;
+      break;
+    case SplitSizing::FixedSecond:
+      fixed_size_ = next.second;
+      break;
+  }
   layout();
   invalidate();
 }
 
 void SplitView::set_ratio(float r) {
+  sizing_ = SplitSizing::Ratio;
+  fixed_size_ = 0.0f;
   ratio_ = std::clamp(r, 0.0f, 1.0f);
+  if (dragging_) drag_remembered_value_ = ratio_;
+  layout();
+  invalidate();
+}
+
+void SplitView::set_fixed_first(float px) {
+  sizing_ = SplitSizing::FixedFirst;
+  fixed_size_ = clean_fixed_size(px);
+  if (dragging_) drag_remembered_value_ = fixed_size_;
+  layout();
+  invalidate();
+}
+
+void SplitView::set_fixed_second(float px) {
+  sizing_ = SplitSizing::FixedSecond;
+  fixed_size_ = clean_fixed_size(px);
+  if (dragging_) drag_remembered_value_ = fixed_size_;
   layout();
   invalidate();
 }
 
 Rect SplitView::divider_rect() const {
-  const float pos = divider_position();
+  const SplitGeometry parts =
+      split_for_sizing(main_extent(), sizing_, ratio_, fixed_size_,
+                       min_first_, min_second_, kDividerHit);
   return orientation_ == SplitOrientation::Horizontal
-             ? Rect{pos, 0, kDividerHit, size().h}
-             : Rect{0, pos, size().w, kDividerHit};
+             ? Rect{parts.first, 0, parts.strip, size().h}
+             : Rect{0, parts.first, size().w, parts.strip};
 }
 
 void SplitView::layout() {
-  const float pos = divider_position();
-  const float end = main_extent();
+  const SplitGeometry parts =
+      split_for_sizing(main_extent(), sizing_, ratio_, fixed_size_,
+                       min_first_, min_second_, kDividerHit);
   if (orientation_ == SplitOrientation::Horizontal) {
-    if (first_) first_->set_bounds({0, 0, pos, size().h});
+    if (first_) first_->set_bounds({0, 0, parts.first, size().h});
     if (second_)
       second_->set_bounds(
-          {pos + kDividerHit, 0, end - pos - kDividerHit, size().h});
+          {parts.first + parts.strip, 0, parts.second, size().h});
   } else {
-    if (first_) first_->set_bounds({0, 0, size().w, pos});
+    if (first_) first_->set_bounds({0, 0, size().w, parts.first});
     if (second_)
       second_->set_bounds(
-          {0, pos + kDividerHit, size().w, end - pos - kDividerHit});
+          {0, parts.first + parts.strip, size().w, parts.second});
   }
   View::layout();
 }
@@ -132,9 +231,12 @@ bool SplitView::on_mouse(const MouseEvent& e) {
       divider_rect().contains(e.pos)) {
     dragging_ = true;
     hovered_ = true;
-    drag_grab_ = (orientation_ == SplitOrientation::Horizontal ? e.pos.x
-                                                               : e.pos.y) -
-                 divider_position();
+    const float shown = divider_position();
+    drag_grab_ =
+        (orientation_ == SplitOrientation::Horizontal ? e.pos.x : e.pos.y) -
+        shown;
+    drag_remembered_value_ =
+        sizing_ == SplitSizing::Ratio ? ratio_ : fixed_size_;
     invalidate();
     return true;
   }
@@ -142,6 +244,13 @@ bool SplitView::on_mouse(const MouseEvent& e) {
     dragging_ = false;
     hovered_ = divider_rect().contains(e.pos);
     invalidate();
+    const float stored =
+        sizing_ == SplitSizing::Ratio ? ratio_ : fixed_size_;
+    const bool notify = stored != drag_remembered_value_;
+    if (notify) {
+      auto callback = on_divider_dragged_;
+      if (callback) callback();
+    }
     return true;
   }
   return false;

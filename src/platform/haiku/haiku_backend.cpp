@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "../../core/app_loop.h"
+#include "../../core/drop_host.h"
 #if KUMIKOKIT_HAIKU_NATIVE_CANVAS
 #include "../../raster/haiku_canvas.h"
 #else
@@ -53,6 +54,8 @@
 #include "kumikokit/ui/tree_row.h"
 #include "kumikokit/window.h"
 #include "../window_title.h"
+#include "haiku_drop.h"
+#include "haiku_drop_hooks.h"
 
 namespace kumiko::detail {
 void shutdown_open_file_dialog();
@@ -160,8 +163,9 @@ class KumikoApplication : public BApplication {
   // Every message serves all pending work, whichever kind woke the loop: a
   // full port may have dropped the message meant for it.
   void DispatchMessage(BMessage* message, BHandler* handler) override;
-  // Asks each window in turn; the first veto keeps the app running.
   ~KumikoApplication() override;
+  // System quit requests ask each window in turn; the first refusal keeps
+  // the app running.
   bool QuitRequested() override;
   void Quit() override;
 };
@@ -288,6 +292,15 @@ class FrameStore {
   std::unique_ptr<BBitmap> bitmap_;
 };
 
+struct HaikuDropPayload {
+  Point position;
+  bool files_offered = false;
+  bool text_offered = false;
+  bool text_ok = false;
+  std::vector<std::string> files;
+  std::string text;
+};
+
 // Content view; all hooks run on the window thread.
 class KumikoView : public BView {
  public:
@@ -306,6 +319,9 @@ class KumikoView : public BView {
   void SetInputMethodAware(bool aware);
   // A key held while the window loses focus never sends its KeyUp.
   void ClearHeldKey() { held_key_.clear(); }
+  // The dropped-message handler shared with the test hook. Returns false
+  // for a message without refs or text/plain so it falls through as before.
+  bool HandleDropMessage(const BMessage* message, BPoint screen_point);
 
  private:
   // Mouse hooks read the live pointer: the position carried by the event
@@ -323,6 +339,7 @@ class KumikoView : public BView {
   int32 last_native_clicks_ = 0;
   int last_click_count_ = 0;
   std::string held_key_;
+  bool drag_hover_ = false;
 };
 
 class KumikoBWindow : public BWindow {
@@ -390,6 +407,7 @@ class HaikuWindow final : public Window {
   }
 
   void close() override {
+    drag_active_ = false;
     KumikoBWindow* w = std::exchange(bwin_, nullptr);
     if (!w) return;
     end_im_session();
@@ -479,6 +497,92 @@ class HaikuWindow final : public Window {
 
   void on_mouse(const MouseEvent& e) { delegate_.on_mouse(e); }
 
+  void on_drag_hover(Point position, bool files, bool text) {
+    if (!files && !text) return;
+    if (!can_accept_drop_now()) {
+      on_drag_leave();
+      return;
+    }
+    const uint64_t id = id_;
+    drag_active_ = true;
+    (void)delegate_.on_drag({position, files, text});
+    if (!window_for(id)) return;
+    if (!can_accept_drop_now()) on_drag_leave();
+  }
+
+  void on_drag_leave() {
+    if (!drag_active_) return;
+    drag_active_ = false;
+    delegate_.on_drag_leave();
+  }
+
+  void on_drop_payload(const HaikuDropPayload& payload) {
+    const uint64_t id = id_;
+    if (!can_accept_drop_now()) {
+      on_drag_leave();
+      return;
+    }
+    drag_active_ = true;
+    const DropKind asked = delegate_.on_drag(
+        {payload.position, payload.files_offered, payload.text_offered});
+    if (!window_for(id)) return;
+    if (!can_accept_drop_now()) {
+      on_drag_leave();
+      return;
+    }
+    if (asked != DropKind::Files && asked != DropKind::Text) {
+      on_drag_leave();
+      return;
+    }
+    detail::DropHostHooks hooks;
+    const bool has_hooks =
+        detail::drop_host_for(&delegate_, &hooks) && hooks.release;
+    if (has_hooks) {
+      DropKind kind = DropKind::None;
+      const uint64_t token = hooks.release(hooks.context, &kind);
+      drag_active_ = false;
+      if (!window_for(id)) return;
+      if (!token || (kind != DropKind::Files && kind != DropKind::Text))
+        return;
+      DropEvent event;
+      event.position = payload.position;
+      event.kind = kind;
+      bool ok = true;
+      if (kind == DropKind::Files) {
+        event.files = payload.files;
+        ok = !event.files.empty();
+      } else {
+        ok = payload.text_ok;
+        if (ok) event.text = payload.text;
+      }
+      if (!window_for(id)) return;
+      if (!ok) {
+        if (hooks.fail) hooks.fail(hooks.context, token);
+        return;
+      }
+      if (hooks.deliver) hooks.deliver(hooks.context, token, event);
+      return;
+    }
+    DropEvent event;
+    event.position = payload.position;
+    event.kind = asked;
+    bool ok = true;
+    if (asked == DropKind::Files) {
+      event.files = payload.files;
+      ok = !event.files.empty();
+    } else {
+      ok = payload.text_ok;
+      if (ok) event.text = payload.text;
+    }
+    if (!window_for(id)) return;
+    if (!ok) {
+      on_drag_leave();
+      return;
+    }
+    drag_active_ = false;
+    delegate_.on_drop(event);
+  }
+
   void on_key_event(const std::string& bytes, bool down, uint32_t mods,
                     bool repeat = false) {
     if (bytes.empty()) return;
@@ -534,6 +638,9 @@ class HaikuWindow final : public Window {
   void send_im_location(const IMETarget& ime);
   void end_im_session();
   void end_stale_im_session(const IMETarget* current);
+  bool can_accept_drop_now() const {
+    return bwin_ && shown_ && !bwin_->IsHidden() && !bwin_->IsMinimized();
+  }
 
   const uint64_t id_;
   WindowDelegate& delegate_;
@@ -550,6 +657,7 @@ class HaikuWindow final : public Window {
   int h_;
   bool shown_ = false;
   bool dirty_ = false;  // repaint due at the end of this pass
+  bool drag_active_ = false;
   MenuHandler menu_handler_;
   bool im_aware_ = false;  // what the input server was last told
   // Target of the input method session, null outside one. Set from STARTED to
@@ -730,7 +838,7 @@ void KumikoApplication::DispatchMessage(BMessage* message, BHandler* handler) {
   }
   g.dispatching = false;
 
-  if (g.quit_pending.exchange(false) && QuitRequested()) Quit();
+  if (g.quit_pending.exchange(false)) Quit();
 }
 
 KumikoApplication::~KumikoApplication() {
@@ -738,6 +846,7 @@ KumikoApplication::~KumikoApplication() {
 }
 
 void KumikoApplication::Quit() {
+  g.quit_pending = false;
   // Base BApplication::Quit() posts _QUIT_ when called off the looper thread,
   // so only touch native panels inline when already on the looper thread.
   if (be_app && find_thread(NULL) == be_app->Thread())
@@ -850,12 +959,70 @@ void KumikoView::MouseUp(BPoint where) {
   BView::MouseUp(where);
 }
 
-void KumikoView::MouseMoved(BPoint, uint32 code, const BMessage*) {
+void KumikoView::MouseMoved(BPoint where, uint32 code,
+                            const BMessage* message) {
   // A drag goes on outside the view.
   const bool left = down_button_ == MouseButton::None &&
                     (code == B_EXITED_VIEW || code == B_OUTSIDE_VIEW);
-  push_mouse({left ? MouseKind::Leave : MouseKind::Move, pointer_position(),
-              MouseButton::None, 0});
+  const MouseEvent mouse{left ? MouseKind::Leave : MouseKind::Move,
+                         pointer_position(), MouseButton::None, 0};
+  if (message) {
+    const bool files = haiku_drop::message_has_files(*message);
+    const bool text = haiku_drop::message_has_text(*message);
+    if (code == B_EXITED_VIEW || code == B_OUTSIDE_VIEW) {
+      const bool had_drag = drag_hover_ || files || text;
+      drag_hover_ = false;
+      if (had_drag) {
+        push_event({window_, UiEvent::Merge::kNever,
+                    [](HaikuWindow& w) { w.on_drag_leave(); }});
+      }
+      push_mouse(mouse);
+      return;
+    }
+    if (files || text) {
+      drag_hover_ = true;
+      const uint64_t window = window_;
+      push_event({window, UiEvent::Merge::kMove,
+                  [window, mouse, p = Point{where.x, where.y}, files,
+                   text](HaikuWindow& w) {
+                    w.on_mouse(mouse);
+                    if (HaikuWindow* live = window_for(window))
+                      live->on_drag_hover(p, files, text);
+                  }});
+      return;
+    }
+    push_mouse(mouse);
+    return;
+  }
+  if (drag_hover_) {
+    drag_hover_ = false;
+    push_event({window_, UiEvent::Merge::kNever,
+                [](HaikuWindow& w) { w.on_drag_leave(); }});
+  }
+  push_mouse(mouse);
+}
+
+bool KumikoView::HandleDropMessage(const BMessage* message,
+                                   BPoint screen_point) {
+  if (!message) return false;
+  const bool files_offered = haiku_drop::message_has_files(*message);
+  const bool text_offered = haiku_drop::message_has_text(*message);
+  if (!files_offered && !text_offered) return false;
+  BPoint where = screen_point;
+  ConvertFromScreen(&where);
+  auto payload = std::make_shared<HaikuDropPayload>();
+  payload->position = {static_cast<float>(where.x),
+                       static_cast<float>(where.y)};
+  payload->files_offered = files_offered;
+  payload->text_offered = text_offered;
+  if (files_offered)
+    payload->files = haiku_drop::files_from_message(*message);
+  if (text_offered)
+    payload->text_ok = haiku_drop::text_from_message(*message, payload->text);
+  drag_hover_ = false;
+  push_event({window_, UiEvent::Merge::kNever,
+              [payload](HaikuWindow& w) { w.on_drop_payload(*payload); }});
+  return true;
 }
 
 void KumikoView::KeyDown(const char* bytes, int32 numBytes) {
@@ -877,6 +1044,14 @@ void KumikoView::KeyUp(const char* bytes, int32 numBytes) {
 }
 
 void KumikoView::MessageReceived(BMessage* message) {
+  // A dropped message is handled before the shortcut and editing codes,
+  // whatever its what is. No reply is sent, so the source keeps its data.
+  if (message->WasDropped()) {
+    const BPoint screen = message->DropPoint();
+    if (HandleDropMessage(message, screen)) return;
+    BView::MessageReceived(message);
+    return;
+  }
   if (message->what == B_MOUSE_WHEEL_CHANGED) {
     // Haiku reports notches, positive = down; three lines per notch as on
     // the other platforms.
@@ -973,6 +1148,23 @@ void KumikoBWindow::InstallMenuBar(const std::vector<Menu>& menus) {
 
 }  // namespace
 
+namespace detail {
+
+bool haiku_drop_message_for_test(BView* view, const BMessage* message,
+                                 BPoint screen_point) {
+  auto* content = dynamic_cast<KumikoView*>(view);
+  if (!content) return false;
+  return content->HandleDropMessage(message, screen_point);
+}
+
+void haiku_mouse_moved_for_test(BView* view, BPoint where, uint32 transit,
+                                const BMessage* drag_message) {
+  auto* content = dynamic_cast<KumikoView*>(view);
+  if (content) content->MouseMoved(where, transit, drag_message);
+}
+
+}  // namespace detail
+
 std::unique_ptr<Window> Window::create(const WindowDesc& desc,
                                        WindowDelegate& delegate) {
   if (!g.app) g.app = new KumikoApplication();
@@ -998,6 +1190,8 @@ int run() {
 }
 
 void quit() {
+  // Recorded for the next UI pass; Quit() ends the loop without asking
+  // windows, unlike a B_QUIT_REQUESTED quit request.
   g.quit_pending = true;
   wake_ui();
 }

@@ -18,6 +18,7 @@
 #include "kumikokit/events.h"
 #include "kumikokit/file_dialog.h"
 #include "kumikokit/measure.h"
+#include "kumikokit/path.h"
 #include "kumikokit/theme.h"
 #include "kumikokit/ui/button.h"
 #include "kumikokit/ui/checkbox.h"
@@ -525,8 +526,8 @@ class NavTreeView final : public View {
          {{"Lists & Tables"}, {"Tree View"}, {"Tabs & Layout"}}},
         {"Overlays", true, false, false, 4,
          {{"Menus"}, {"Dialogs"}, {"Tooltips"}, {"Notifications"}}},
-        {"Feedback", true, false, false, 3,
-         {{"Status bar"}, {"Progress"}, {"Info strip"}}},
+        {"Feedback", true, false, false, 4,
+         {{"Status bar"}, {"Progress"}, {"Info strip"}, {"Drag & Drop"}}},
     };
   }
 
@@ -1216,6 +1217,125 @@ class InfoStripView final : public View {
   std::string text_;
 };
 
+class PathPictureView final : public View {
+ public:
+  void on_paint(Canvas& c) override {
+    const ThemeColors& t = palette();
+    const Size s = size();
+    const Rect outer{0, 0, s.w, s.h};
+    c.fill_rounded_rect(outer, 4.0f, Color::rgb(0xb3, 0xb7, 0xb5));
+    c.fill_rounded_rect(outer.inset(1.0f), 3.0f, Color::rgb(0xf5, 0xf7, 0xfb));
+    const float left = 12.0f;
+    const float right = s.w - 12.0f;
+    const float top = 14.0f;
+    const float bottom = s.h - 14.0f;
+    auto at = [&](float u, float v) {
+      return Point{left + (right - left) * u,
+                   bottom - (bottom - top) * v};
+    };
+    Path line;
+    line.move_to(at(0.0f, 0.30f));
+    line.cubic_to(at(0.22f, 0.88f), at(0.38f, 0.12f), at(0.56f, 0.58f));
+    line.cubic_to(at(0.70f, 0.92f), at(0.84f, 0.30f), at(1.0f, 0.66f));
+    Path area = line;
+    area.line_to(at(1.0f, 0.0f));
+    area.line_to(at(0.0f, 0.0f));
+    area.close();
+    c.fill_path(area, with_alpha(t.accent, 48));
+    c.stroke_line({left, bottom}, {right, bottom},
+                  with_alpha(t.card_border, 160), 1.0f);
+    c.stroke_path(line, t.accent_strong, 1.8f);
+  }
+};
+
+class DropAreaView final : public View {
+ public:
+  DropKind accepts_drop(const DragInfo& info) const override {
+    if (info.files) return DropKind::Files;
+    if (info.text) return DropKind::Text;
+    return DropKind::None;
+  }
+
+  void on_drag_enter(const DragInfo&) override { set_active(true); }
+  void on_drag_move(const DragInfo&) override { set_active(true); }
+  void on_drag_leave() override { set_active(false); }
+
+  void on_drop(const DropEvent& event) override {
+    set_active(false);
+    if (event.kind == DropKind::Files) {
+      for (const std::string& path : event.files)
+        add_line("file: " + display_line(path));
+    } else if (event.kind == DropKind::Text) {
+      add_line("text: " + display_line(event.text));
+    }
+  }
+
+  void on_paint(Canvas& c) override {
+    const ThemeColors& t = palette();
+    const Size s = size();
+    const Rect outer{0, 0, s.w, s.h};
+    c.fill_rounded_rect(outer, 4.0f,
+                        active_ ? t.selection_border : t.card_border);
+    c.fill_rounded_rect(outer.inset(1.0f), 3.0f, t.card);
+    c.draw_text("Drag & Drop", {12.0f, 22.0f},
+                FontSpec{12.0f, true, false}, t.text);
+    c.draw_text(active_ ? "Drop files or text here"
+                        : "Drop files or text to list received paths and text",
+                {12.0f, 40.0f}, FontSpec{10.5f},
+                active_ ? t.accent_strong : t.text_dim);
+    float y = 62.0f;
+    if (lines_.empty()) {
+      c.draw_text("Nothing received yet.", {12.0f, y}, FontSpec{10.5f},
+                  t.text_dim);
+      return;
+    }
+    size_t visible = 0;
+    for (const std::string& line : lines_) {
+      if (y + 16.0f > s.h - 6.0f) break;
+      c.draw_text(line, {12.0f, y}, FontSpec{10.5f}, t.text);
+      y += 16.0f;
+      ++visible;
+    }
+    if (visible < lines_.size()) {
+      const std::string more =
+          "... " + std::to_string(lines_.size() - visible) + " more";
+      c.draw_text(more, {12.0f, y}, FontSpec{10.5f}, t.text_dim);
+    }
+  }
+
+ private:
+  void set_active(bool active) {
+    if (active_ == active) return;
+    active_ = active;
+    invalidate();
+  }
+
+  static std::string display_line(std::string text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char ch : text) {
+      if (ch == '\n') {
+        out += "\\n";
+      } else if (ch == '\r') {
+        out += "\\r";
+      } else if (ch == '\0') {
+        out += "\xEF\xBF\xBD";
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  void add_line(std::string line) {
+    lines_.push_back(std::move(line));
+    invalidate();
+  }
+
+  bool active_ = false;
+  std::vector<std::string> lines_;
+};
+
 struct GalleryCallbacks {
   std::function<void(std::string)> status;
   std::function<void(Point)> open_context_menu;
@@ -1238,6 +1358,7 @@ class GalleryContent final : public View {
     build_tabs();
     build_menus();
     build_toolbar_strip();
+    build_drop_area();
     progress_timer_ = set_timer(
         std::chrono::milliseconds(900),
         [this] {
@@ -1264,7 +1385,7 @@ class GalleryContent final : public View {
     }
   }
 
-  float preferred_height_for_width(float) const override { return 1050.0f; }
+  float preferred_height_for_width(float) const override { return 1360.0f; }
 
   float category_y(const std::string& category) const {
     if (category == "Text & Inputs") return std::max(0.0f, text_group_->bounds().y - 14.0f);
@@ -1276,6 +1397,8 @@ class GalleryContent final : public View {
         category == "Notifications" || category == "Status bar" ||
         category == "Progress" || category == "Info strip")
       return std::max(0.0f, menus_group_->bounds().y - 14.0f);
+    if (category == "Drag & Drop")
+      return std::max(0.0f, drop_area_->bounds().y - 14.0f);
     return 0.0f;
   }
 
@@ -1303,6 +1426,7 @@ class GalleryContent final : public View {
     y += 364.0f + gap;
     lists_group_->set_bounds({x_left, y, left_w, 388.0f});
     layout_lists();
+    const float left_bottom = y + 388.0f;
 
     y = pad_top;
     selection_group_->set_bounds({x_right, y, right_w, 336.0f});
@@ -1316,6 +1440,10 @@ class GalleryContent final : public View {
     y += 229.0f + gap;
     toolbar_tabs_group_->set_bounds({x_right, y, right_w, 164.0f});
     layout_toolbar_strip();
+    const float right_bottom = y + 164.0f;
+    const float drop_y = std::max(left_bottom, right_bottom) + gap;
+    drop_area_->set_bounds({x_left, drop_y, usable, 170.0f});
+    path_picture_->set_bounds({x_left, drop_y + 170.0f + gap, 260.0f, 96.0f});
     View::layout();
   }
 
@@ -1718,6 +1846,12 @@ class GalleryContent final : public View {
         "inside this window. Context menus support shortcuts, checkmarks and "
         "disabled rows; tooltips float without stealing input.",
         11.0f, false, true, true);
+    family_note_ = add_label(menus_group_, "Named serif family caption.",
+                             11.0f, false, true);
+    family_note_->set_font(
+        FontSpec{11.0f, false, false, false,
+                 FontFamily({"DejaVu Serif", "Liberation Serif",
+                             "Times New Roman", "Georgia"})});
   }
 
   void layout_menus() {
@@ -1736,9 +1870,15 @@ class GalleryContent final : public View {
                                std::max(40.0f, inner_w - 176.0f), 34.0f});
     info_strip_->set_bounds({inner_x, 104.0f, inner_w, 26.0f});
     menus_note_->set_bounds({inner_x, 140.0f, inner_w, 58.0f});
+    family_note_->set_bounds({inner_x, 202.0f, inner_w, 16.0f});
   }
 
   // --- Toolbar buttons & document tab strip card ------------------------
+  void build_drop_area() {
+    drop_area_ = add_child(std::make_unique<DropAreaView>());
+    path_picture_ = add_child(std::make_unique<PathPictureView>());
+  }
+
   void build_toolbar_strip() {
     toolbar_tabs_group_ = add_group("Toolbar & Document Tabs");
     toolbar_subhead_ =
@@ -1938,8 +2078,11 @@ class GalleryContent final : public View {
   Label* tooltip_hint_ = nullptr;
   InfoStripView* info_strip_ = nullptr;
   Label* menus_note_ = nullptr;
+  Label* family_note_ = nullptr;
 
   GroupBox* toolbar_tabs_group_ = nullptr;
+  DropAreaView* drop_area_ = nullptr;
+  PathPictureView* path_picture_ = nullptr;
   Label* toolbar_subhead_ = nullptr;
   ToolbarButton* connect_btn_ = nullptr;
   ToolbarButton* disconnect_btn_ = nullptr;

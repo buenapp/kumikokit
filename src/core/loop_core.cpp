@@ -68,34 +68,54 @@ size_t LoopCore::run_pending() {
 }
 
 size_t LoopCore::run_due_timers(Clock::time_point now) {
-  std::vector<std::shared_ptr<TimerEntry>> due;
+  struct Due {
+    std::shared_ptr<TimerEntry> entry;
+    Clock::time_point deadline;
+  };
+  std::vector<Due> due;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& [id, entry] : timers_)
-      if (entry->deadline <= now) due.push_back(entry);
+      if (!entry->cancelled && !entry->running && entry->deadline <= now)
+        due.push_back({entry, entry->deadline});
   }
   // Fire in deadline order, not registration order.
-  std::sort(due.begin(), due.end(), [](const auto& a, const auto& b) {
-    return a->deadline < b->deadline;
+  std::sort(due.begin(), due.end(), [](const Due& a, const Due& b) {
+    return a.deadline < b.deadline;
   });
 
   size_t ran = 0;
-  for (const auto& entry : due) {
+  for (const Due& item : due) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (entry->cancelled) continue;
+      const auto it = timers_.find(item.entry->id);
+      if (it == timers_.end() || it->second != item.entry ||
+          item.entry->cancelled || item.entry->running ||
+          item.entry->deadline != item.deadline ||
+          item.entry->deadline > now)
+        continue;
+      if (item.entry->period > Milliseconds::zero()) {
+        // Keep the rhythm; skip beats that fell behind instead of bursting.
+        const auto beats =
+            (now - item.entry->deadline) / item.entry->period + 1;
+        item.entry->deadline += beats * item.entry->period;
+      } else {
+        timers_.erase(it);
+      }
+      item.entry->running = true;
     }
-    entry->fn();
+    const auto clear_running = [&] {
+      std::lock_guard<std::mutex> lock(mutex_);
+      item.entry->running = false;
+    };
+    try {
+      item.entry->fn();
+    } catch (...) {
+      clear_running();
+      throw;
+    }
+    clear_running();
     ++ran;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (entry->cancelled) continue;  // cancelled itself from the callback
-    if (entry->period > Milliseconds::zero()) {
-      // Keep the rhythm; skip beats that fell behind instead of bursting.
-      const auto beats = (now - entry->deadline) / entry->period + 1;
-      entry->deadline += beats * entry->period;
-    } else {
-      timers_.erase(entry->id);
-    }
   }
   rearm();
   return ran;
@@ -110,8 +130,10 @@ std::optional<LoopCore::Milliseconds> LoopCore::next_timer_delay(
 std::optional<LoopCore::Milliseconds> LoopCore::next_delay_locked(
     Clock::time_point now) const {
   std::optional<Clock::time_point> nearest;
-  for (auto& [id, entry] : timers_)
+  for (auto& [id, entry] : timers_) {
+    if (entry->cancelled || entry->running) continue;
     if (!nearest || entry->deadline < *nearest) nearest = entry->deadline;
+  }
   if (!nearest) return std::nullopt;
   if (*nearest <= now) return Milliseconds::zero();
   // Round up: truncating sub-millisecond remainders to 0 would arm a

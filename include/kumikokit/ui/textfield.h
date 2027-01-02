@@ -105,6 +105,7 @@ class TextField : public View, public IMETarget {
   }
   Rect ime_caret_rect() const override;
   Rect ime_rect_at(size_t offset) const override;
+  bool ime_is_password() const override { return password_; }
 
  private:
   static constexpr float kFontSize = 13;

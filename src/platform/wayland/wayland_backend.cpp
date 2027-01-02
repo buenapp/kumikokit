@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../core/drop_host.h"
 #include "../../raster/blend2d_canvas.h"
 #include "../../raster/platform_text.h"
 #include "../unix_common/atspi_bridge.h"
@@ -275,6 +276,7 @@ class WlWindow final : public Window {
 
   void destroy() {
     if (!surface_) return;
+    wayland::drop_surface_destroyed(surface_);
     const uintptr_t key = reinterpret_cast<uintptr_t>(this);
     const bool was_focused = g.focused == this;
     if (was_focused) {
@@ -356,6 +358,21 @@ class WlWindow final : public Window {
   wl_surface* surface() const { return surface_; }
 
   uint64_t id() const { return id_; }
+
+  WindowDelegate& window_delegate() { return delegate_; }
+
+  Point drag_point(double x, double y) const {
+    return to_content(
+        {static_cast<float>(x), static_cast<float>(y)});
+  }
+
+  DropKind deliver_drag(double x, double y, bool files, bool text) {
+    const DragInfo info{drag_point(x, y), files, text};
+    const DropKind kind = delegate_.on_drag(info);
+    return kind;
+  }
+
+  void deliver_drag_leave() { delegate_.on_drag_leave(); }
 
   void apply_title(const std::string& clean) {
     if (!toplevel_ || !g.display) return;
@@ -1042,6 +1059,26 @@ bool is_open(uint64_t id) {
       [id](const auto& entry) { return entry.second->id() == id; });
 }
 
+struct DropEndpoint {
+  wl_surface* surface = nullptr;
+  bool raw = false;
+  detail::DropHostHooks hooks;
+  uint64_t root_token = 0;
+  WindowDelegate* delegate = nullptr;
+  uint64_t window_id = 0;
+  DropKind kind = DropKind::None;
+  Point position{};
+};
+
+std::map<uint64_t, DropEndpoint> g_drop_endpoints;
+uint64_t g_next_drop_endpoint = 1;
+
+uint64_t next_drop_endpoint() {
+  uint64_t id = g_next_drop_endpoint++;
+  if (id == 0) id = g_next_drop_endpoint++;
+  return id;
+}
+
 // --- Seat input -----------------------------------------------------------
 
 // Repeats `key` into the focused window until it is released, another key
@@ -1446,6 +1483,112 @@ void flush() {
   if (g.display) wl_display_flush(g.display);
 }
 
+DropKind drag_update(wl_surface* surface, double x, double y, bool files,
+                     bool text) {
+  WlWindow* window = window_for(surface);
+  if (!window) return DropKind::None;
+  return window->deliver_drag(x, y, files, text);
+}
+
+void drag_leave(wl_surface* surface) {
+  WlWindow* window = window_for(surface);
+  if (window) window->deliver_drag_leave();
+}
+
+uint64_t drag_release(wl_surface* surface, double x, double y,
+                      DropKind accepted_kind, DropKind* released_kind) {
+  if (released_kind) *released_kind = DropKind::None;
+  WlWindow* window = window_for(surface);
+  if (!window) return 0;
+  const uint64_t window_id = window->id();
+  const Point position = window->drag_point(x, y);
+  WindowDelegate& delegate = window->window_delegate();
+  detail::DropHostHooks hooks;
+  if (detail::drop_host_for(&delegate, &hooks) && hooks.release) {
+    DropKind kind = DropKind::None;
+    const uint64_t root_token = hooks.release(hooks.context, &kind);
+    if (!root_token) return 0;
+    if (kind != DropKind::Files && kind != DropKind::Text) {
+      if (hooks.fail) hooks.fail(hooks.context, root_token);
+      return 0;
+    }
+    const uint64_t endpoint = next_drop_endpoint();
+    DropEndpoint entry;
+    entry.surface = surface;
+    entry.raw = false;
+    entry.hooks = hooks;
+    entry.root_token = root_token;
+    entry.window_id = window_id;
+    entry.kind = kind;
+    entry.position = position;
+    g_drop_endpoints[endpoint] = entry;
+    if (released_kind) *released_kind = kind;
+    return endpoint;
+  }
+  if (accepted_kind != DropKind::Files && accepted_kind != DropKind::Text)
+    return 0;
+  const uint64_t endpoint = next_drop_endpoint();
+  DropEndpoint entry;
+  entry.surface = surface;
+  entry.raw = true;
+  entry.delegate = &delegate;
+  entry.window_id = window_id;
+  entry.kind = accepted_kind;
+  entry.position = position;
+  g_drop_endpoints[endpoint] = entry;
+  if (released_kind) *released_kind = accepted_kind;
+  return endpoint;
+}
+
+bool drag_deliver(uint64_t token, const DropEvent& event) {
+  auto it = g_drop_endpoints.find(token);
+  if (it == g_drop_endpoints.end()) return false;
+  const DropEndpoint entry = it->second;
+  g_drop_endpoints.erase(it);
+  if (entry.raw) {
+    if (!is_open(entry.window_id) || !entry.delegate) return false;
+    DropEvent local = event;
+    local.position = entry.position;
+    local.kind = entry.kind;
+    entry.delegate->on_drop(local);
+    return true;
+  }
+  if (entry.hooks.deliver)
+    return entry.hooks.deliver(entry.hooks.context, entry.root_token, event);
+  return false;
+}
+
+void drag_fail(uint64_t token) {
+  auto it = g_drop_endpoints.find(token);
+  if (it == g_drop_endpoints.end()) return;
+  const DropEndpoint entry = it->second;
+  g_drop_endpoints.erase(it);
+  if (entry.raw) {
+    if (is_open(entry.window_id) && entry.delegate)
+      entry.delegate->on_drag_leave();
+  } else if (entry.hooks.fail) {
+    entry.hooks.fail(entry.hooks.context, entry.root_token);
+  }
+}
+
+void drag_discard(uint64_t token) {
+  auto it = g_drop_endpoints.find(token);
+  if (it == g_drop_endpoints.end()) return;
+  const DropEndpoint entry = it->second;
+  g_drop_endpoints.erase(it);
+  if (!entry.raw && entry.hooks.discard)
+    entry.hooks.discard(entry.hooks.context, entry.root_token);
+}
+
+void drop_surface_destroyed(wl_surface* surface) {
+  if (!surface) return;
+  clipboard_surface_destroying(surface);
+  std::vector<uint64_t> tokens;
+  for (const auto& [token, entry] : g_drop_endpoints)
+    if (entry.surface == surface) tokens.push_back(token);
+  for (uint64_t token : tokens) drag_discard(token);
+}
+
 }  // namespace wayland
 
 namespace {
@@ -1494,7 +1637,18 @@ int run() {
     wl_display_flush(g.display);
   };
   handlers.quit_requested = [] { return g.quit.load(); };
-  return unix::run_unix_loop(handlers);
+  handlers.collect_extra_fds = [](std::vector<unix::UnixLoopFdWatch>& out) {
+    wayland::drop_collect_fds(out);
+  };
+  handlers.extra_fd_ready = [](int fd, bool readable, bool) {
+    if (readable) wayland::drop_fd_ready(fd, true);
+  };
+  wayland::drop_set_forget_fd([&handlers](int fd) {
+    if (handlers.forget_extra_fd) handlers.forget_extra_fd(fd);
+  });
+  const int result = unix::run_unix_loop(handlers);
+  wayland::drop_set_forget_fd({});
+  return result;
 }
 
 void quit() {

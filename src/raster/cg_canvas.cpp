@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <mutex>
+#include <string>
 #include <utility>
 
+#include "font_family_backend.h"
 #include "image_impl.h"
 #include "platform_text.h"
 
@@ -40,6 +42,31 @@ void add_rounded_rect_path(CGContextRef ctx, CGRect rect, double radius) {
   CGContextClosePath(ctx);
 }
 
+void add_path_steps(CGContextRef ctx, const raster::DeviceSpace& space,
+                    const Path& path) {
+  for (const Path::Step& step : path.steps()) {
+    const double x0 = space.x(step.p0.x, step.p0.y);
+    const double y0 = space.y(step.p0.x, step.p0.y);
+    switch (step.kind) {
+      case Path::Kind::Move:
+        CGContextMoveToPoint(ctx, x0, y0);
+        break;
+      case Path::Kind::Line:
+        CGContextAddLineToPoint(ctx, x0, y0);
+        break;
+      case Path::Kind::Cubic:
+        CGContextAddCurveToPoint(
+            ctx, x0, y0, space.x(step.p1.x, step.p1.y),
+            space.y(step.p1.x, step.p1.y), space.x(step.p2.x, step.p2.y),
+            space.y(step.p2.x, step.p2.y));
+        break;
+      case Path::Kind::Close:
+        CGContextClosePath(ctx);
+        break;
+    }
+  }
+}
+
 CFAttributedStringRef attributed_string(std::string_view utf8, CTFontRef font) {
   CFStringRef str = CFStringCreateWithBytes(
       kCFAllocatorDefault, reinterpret_cast<const UInt8*>(utf8.data()),
@@ -65,17 +92,68 @@ struct CoreTextFontData {
   bool synthetic_italic = false;
 };
 
+CFStringRef cf_string(std::string_view utf8) {
+  if (utf8.empty()) return nullptr;
+  return CFStringCreateWithBytes(
+      kCFAllocatorDefault, reinterpret_cast<const UInt8*>(utf8.data()),
+      static_cast<CFIndex>(utf8.size()), kCFStringEncodingUTF8, false);
+}
+
+bool cf_family_matches(CFStringRef actual, CFStringRef requested) {
+  return actual && requested &&
+         CFStringCompare(actual, requested, kCFCompareCaseInsensitive) ==
+             kCFCompareEqualTo;
+}
+
+bool create_named_core_text_font(const FontSpec& font, float px,
+                                 CTFontRef* out_base) {
+  for (const std::string& name : font.family.names()) {
+    CFStringRef requested = cf_string(name);
+    if (!requested) continue;
+    CTFontRef candidate = CTFontCreateWithName(requested, px, nullptr);
+    bool matches = false;
+    if (candidate) {
+      CFStringRef actual = CTFontCopyFamilyName(candidate);
+      matches = cf_family_matches(actual, requested);
+      if (actual) CFRelease(actual);
+    }
+    CFRelease(requested);
+    if (matches) {
+      *out_base = candidate;
+      return true;
+    }
+    if (candidate) CFRelease(candidate);
+  }
+  return false;
+}
+
 bool create_core_text_font(const FontSpec& font, float px,
                            CoreTextFontData* out) {
-  CTFontUIFontType type = kCTFontUIFontSystem;
-  if (!font.monospace && font.bold) type = kCTFontUIFontEmphasizedSystem;
-  CTFontRef base = font.monospace
-                       ? CTFontCreateWithName(CFSTR("Menlo"), px, nullptr)
-                       : CTFontCreateUIFontForLanguage(type, px, nullptr);
-  if (!base) return false;
+  CTFontRef base = nullptr;
+  const bool named_found =
+      !font.family.is_default() &&
+      create_named_core_text_font(font, px, &base);
+  if (!named_found) {
+    CTFontUIFontType type = kCTFontUIFontSystem;
+    if (!font.monospace && font.bold) type = kCTFontUIFontEmphasizedSystem;
+    base = font.monospace
+               ? CTFontCreateWithName(CFSTR("Menlo"), px, nullptr)
+               : CTFontCreateUIFontForLanguage(type, px, nullptr);
+    if (!base) return false;
+  }
   CoreTextFontData result;
   result.font = base;
-  if (font.monospace && font.bold) {
+  if (named_found && font.bold) {
+    CTFontRef bold = CTFontCreateCopyWithSymbolicTraits(
+        result.font, px, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
+    if (bold && (CTFontGetSymbolicTraits(bold) & kCTFontBoldTrait) != 0) {
+      CFRelease(result.font);
+      result.font = bold;
+    } else {
+      if (bold) CFRelease(bold);
+    }
+  }
+  if (!named_found && font.monospace && font.bold) {
     CTFontRef bold = CTFontCreateCopyWithSymbolicTraits(
         result.font, px, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
     if (bold) {
@@ -120,6 +198,26 @@ bool core_text_width(CTFontRef font, std::string_view utf8, float* out) {
 }
 
 }  // namespace
+
+namespace raster {
+
+bool cg_font_family_installed(std::string_view name) {
+  if (name.empty()) return false;
+  CFStringRef requested = cf_string(name);
+  if (!requested) return false;
+  CTFontRef font = CTFontCreateWithName(requested, 12.0f, nullptr);
+  bool ok = false;
+  if (font) {
+    CFStringRef actual = CTFontCopyFamilyName(font);
+    ok = cf_family_matches(actual, requested);
+    if (actual) CFRelease(actual);
+    CFRelease(font);
+  }
+  CFRelease(requested);
+  return ok;
+}
+
+}  // namespace raster
 
 CGCanvas::CGCanvas() { cs_ = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); }
 
@@ -216,7 +314,8 @@ const CGCanvas::TextFont* CGCanvas::font_for(const FontSpec& font) {
   // hit-testing and carets agree with the glyphs that get drawn.
   const float px = raster::device_font_size(font.size, scale_);
   const auto key = std::make_tuple(static_cast<int>(px), font.bold,
-                                   font.monospace, font.italic);
+                                   font.monospace, font.italic,
+                                   font.family.id());
   auto it = fonts_.find(key);
   if (it != fonts_.end()) return &it->second;
 
@@ -332,6 +431,33 @@ void CGCanvas::stroke_line(Point a, Point b, Color c, float width) {
     CGContextAddLineToPoint(ctx_, std::round(bx), std::round(by));
     CGContextStrokePath(ctx_);
   }
+}
+
+void CGCanvas::fill_path(const Path& path, Color c) {
+  if (!ctx_ || path.empty()) return;
+  CGContextSaveGState(ctx_);
+  set_fill(c);
+  CGContextBeginPath(ctx_);
+  add_path_steps(ctx_, space_, path);
+  // CGContextFillPath is the nonzero winding fill.
+  CGContextFillPath(ctx_);
+  CGContextBeginPath(ctx_);
+  CGContextRestoreGState(ctx_);
+}
+
+void CGCanvas::stroke_path(const Path& path, Color c, float width) {
+  if (!ctx_ || path.empty() || !(width > 0.0f)) return;
+  double w = static_cast<double>(width) * space_.scale();
+  if (w < 1.0) w = 1.0;
+  CGContextSaveGState(ctx_);
+  set_stroke(c, w);
+  CGContextSetLineCap(ctx_, kCGLineCapButt);
+  CGContextSetLineJoin(ctx_, kCGLineJoinRound);
+  CGContextBeginPath(ctx_);
+  add_path_steps(ctx_, space_, path);
+  CGContextStrokePath(ctx_);
+  CGContextBeginPath(ctx_);
+  CGContextRestoreGState(ctx_);
 }
 
 void CGCanvas::draw_text(std::string_view utf8, Point origin,
@@ -470,7 +596,8 @@ class CoreTextMetrics {
   const CoreTextFontData* font_for(const FontSpec& font, float scale) {
     const float px = raster::device_font_size(font.size, scale);
     const auto key = std::make_tuple(static_cast<int>(px), font.bold,
-                                     font.monospace, font.italic);
+                                     font.monospace, font.italic,
+                                     font.family.id());
     auto it = fonts_.find(key);
     if (it != fonts_.end()) return &it->second;
     CoreTextFontData built;
@@ -481,7 +608,8 @@ class CoreTextMetrics {
   // Deliberately leaked so cached Core Foundation objects outlive static
   // destruction order; they live for the process lifetime.
   std::mutex mu_;
-  std::map<std::tuple<int, bool, bool, bool>, CoreTextFontData> fonts_;
+  std::map<std::tuple<int, bool, bool, bool, uint32_t>, CoreTextFontData>
+      fonts_;
 };
 
 CoreTextMetrics& core_text_metrics() {

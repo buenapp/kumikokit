@@ -11,8 +11,15 @@
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <vector>
 
 namespace kumiko::unix {
+
+struct UnixLoopFdWatch {
+  int fd = -1;
+  bool read = false;
+  bool write = false;
+};
 
 struct UnixLoopHandlers {
   // Registered level-triggered: the client library decides how much of the
@@ -25,9 +32,18 @@ struct UnixLoopHandlers {
   std::function<void()> drain_platform;
   // Checked once per iteration; loop exits when it returns true.
   std::function<bool()> quit_requested;
+  // Optional dynamic descriptors beyond platform_fd and the wake pipe.
+  // Filled before each wait; interest changes are staged into the kernel
+  // wait and readiness calls extra_fd_ready. Owners may remove or close a
+  // descriptor: call forget_extra_fd(fd) first, so recorded interest and
+  // staged changes are dropped before the number can be reused.
+  std::function<void(std::vector<UnixLoopFdWatch>& out)> collect_extra_fds;
+  std::function<void(int fd, bool readable, bool writable)> extra_fd_ready;
+  // Installed by run_unix_loop before the first wait and cleared on exit.
+  std::function<void(int fd)> forget_extra_fd;
 };
 
-int run_unix_loop(const UnixLoopHandlers& handlers);
+int run_unix_loop(UnixLoopHandlers& handlers);
 
 // Thread-safe wakeup for kumiko::quit() from another thread; no-op when no
 // loop is running. (post_to_ui wakes through LoopCore's own hook.)

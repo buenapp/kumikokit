@@ -2,12 +2,18 @@
 
 #include <Application.h>
 #include <GradientLinear.h>
+#include <Shape.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <mutex>
+#include <string>
 #include <utility>
+#include <vector>
 
+#include "font_family_backend.h"
+#include "font_style_choice.h"
 #include "image_impl.h"
 #include "platform_text.h"
 
@@ -26,6 +32,31 @@ BRect to_haiku(const raster::PixelRect& p) {
 
 rgb_color to_haiku(Color c) { return rgb_color{c.r, c.g, c.b, c.a}; }
 
+bool build_haiku_shape(BShape& shape, const Path& path,
+                       const raster::DeviceSpace& space) {
+  auto map = [&](Point p) {
+    return BPoint(space.x(p.x, p.y), space.y(p.x, p.y));
+  };
+  for (const Path::Step& step : path.steps()) {
+    switch (step.kind) {
+      case Path::Kind::Move:
+        if (shape.MoveTo(map(step.p0)) != B_OK) return false;
+        break;
+      case Path::Kind::Line:
+        if (shape.LineTo(map(step.p0)) != B_OK) return false;
+        break;
+      case Path::Kind::Cubic:
+        if (shape.BezierTo(map(step.p0), map(step.p1), map(step.p2)) != B_OK)
+          return false;
+        break;
+      case Path::Kind::Close:
+        if (shape.Close() != B_OK) return false;
+        break;
+    }
+  }
+  return true;
+}
+
 // Haiku composites bitmaps as straight alpha while Blend2D decodes to
 // premultiplied, so the channels are expanded before blitting.
 uint32_t unpremultiply(uint32_t px) {
@@ -38,10 +69,123 @@ uint32_t unpremultiply(uint32_t px) {
          (expand((px >> 8) & 0xFF) << 8) | expand(px & 0xFF);
 }
 
+bool ascii_iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+std::string_view c_string_view(const char* text, size_t max_length) {
+  size_t length = 0;
+  while (length < max_length && text[length] != '\0') ++length;
+  return {text, length};
+}
+
+std::string_view haiku_family_view(const font_family& family) {
+  return c_string_view(family, B_FONT_FAMILY_LENGTH);
+}
+
+std::string_view haiku_style_view(const font_style& style) {
+  return c_string_view(style, B_FONT_STYLE_LENGTH);
+}
+
+bool find_haiku_family(std::string_view requested, std::string* canonical) {
+  if (!be_app || requested.empty()) return false;
+  const int32 count = count_font_families();
+  if (count <= 0) return false;
+  for (int32 i = 0; i < count; ++i) {
+    font_family family{};
+    if (get_font_family(i, &family, nullptr) != B_OK) continue;
+    const std::string_view name = haiku_family_view(family);
+    if (!ascii_iequals(name, requested)) continue;
+    if (canonical) canonical->assign(name);
+    return true;
+  }
+  return false;
+}
+
+struct HaikuStyle {
+  std::string name;
+  uint16 flags = 0;
+};
+
+bool build_named_haiku_font(const FontSpec& font, float px, BFont* out,
+                            float* line_height_px) {
+  std::string canonical;
+  bool found_family = false;
+  for (const std::string& name : font.family.names()) {
+    if (find_haiku_family(name, &canonical)) {
+      found_family = true;
+      break;
+    }
+  }
+  if (!found_family) return false;
+
+  font_family family{};
+  const size_t copy_length =
+      std::min(canonical.size(), static_cast<size_t>(B_FONT_FAMILY_LENGTH));
+  std::memcpy(family, canonical.data(), copy_length);
+  family[copy_length] = '\0';
+  const int32 style_count = count_font_styles(family);
+  if (style_count <= 0) return false;
+
+  std::vector<HaikuStyle> styles;
+  for (int32 i = 0; i < style_count; ++i) {
+    font_style style_name{};
+    uint16 face = 0;
+    if (get_font_style(family, i, &style_name, &face, nullptr) != B_OK)
+      continue;
+    HaikuStyle style;
+    style.name.assign(haiku_style_view(style_name));
+    style.flags = face;
+    styles.push_back(std::move(style));
+  }
+  if (styles.empty()) return false;
+
+  std::vector<raster::FontStyleOption> options;
+  options.reserve(styles.size());
+  for (const HaikuStyle& style : styles)
+    options.push_back({style.name, style.flags});
+  const raster::FontStyleChoice choice =
+      raster::choose_font_style(options, font.bold, font.italic);
+  if (choice.index >= styles.size()) return false;
+  const HaikuStyle& style = styles[choice.index];
+
+  BFont built;
+  if (be_plain_font) built = *be_plain_font;
+  if (built.SetFamilyAndStyle(canonical.c_str(), style.name.c_str()) != B_OK)
+    return false;
+  font_family actual_family{};
+  font_style actual_style{};
+  built.GetFamilyAndStyle(&actual_family, &actual_style);
+  if (!ascii_iequals(haiku_family_view(actual_family), canonical) ||
+      !ascii_iequals(haiku_style_view(actual_style), style.name))
+    return false;
+  if (font.italic && !choice.italic) built.SetShear(kSyntheticShear);
+  built.SetSize(px);
+  font_height height{};
+  built.GetHeight(&height);
+  const float line = static_cast<float>(
+      std::round(height.ascent + height.descent + height.leading));
+  if (!std::isfinite(line) || line <= 0.0f) return false;
+  *out = built;
+  *line_height_px = line;
+  return true;
+}
+
 // System font globals are only initialized while a BApplication exists.
 bool build_haiku_font(const FontSpec& font, float px, BFont* out,
                       float* line_height_px) {
   if (!be_app) return false;
+  if (!font.family.is_default() &&
+      build_named_haiku_font(font, px, out, line_height_px))
+    return true;
   const BFont* base = font.monospace
                           ? be_fixed_font
                           : (font.bold ? be_bold_font : be_plain_font);
@@ -70,6 +214,15 @@ bool build_haiku_font(const FontSpec& font, float px, BFont* out,
 }
 
 }  // namespace
+
+namespace raster {
+
+bool haiku_font_family_installed(std::string_view name) {
+  if (!be_app || name.empty()) return false;
+  return find_haiku_family(name, nullptr);
+}
+
+}  // namespace raster
 
 HaikuCanvas::HaikuCanvas() = default;
 
@@ -174,7 +327,8 @@ const HaikuCanvas::TextFont* HaikuCanvas::font_for(const FontSpec& font) {
   // hit-testing and carets agree with the glyphs that get drawn.
   const float px = raster::device_font_size(font.size, scale_);
   const auto key = std::make_tuple(static_cast<int>(px), font.bold,
-                                   font.monospace, font.italic);
+                                   font.monospace, font.italic,
+                                   font.family.id());
   auto it = fonts_.find(key);
   if (it != fonts_.end()) return &it->second;
 
@@ -276,6 +430,33 @@ void HaikuCanvas::stroke_line(Point a, Point b, Color c, float width) {
     view_->StrokeLine(BPoint(std::round(ax), std::round(ay)),
                       BPoint(std::round(bx), std::round(by)));
   }
+}
+
+void HaikuCanvas::fill_path(const Path& path, Color c) {
+  if (!ready() || path.empty()) return;
+  BShape shape;
+  if (!build_haiku_shape(shape, path, space_)) return;
+  view_->PushState();
+  view_->MovePenTo(BPoint(0, 0));
+  view_->SetFillRule(B_NONZERO);
+  set_color(c);
+  view_->FillShape(&shape);
+  view_->PopState();
+}
+
+void HaikuCanvas::stroke_path(const Path& path, Color c, float width) {
+  if (!ready() || path.empty() || !(width > 0.0f)) return;
+  double w = static_cast<double>(width) * space_.scale();
+  if (w < 1.0) w = 1.0;
+  BShape shape;
+  if (!build_haiku_shape(shape, path, space_)) return;
+  view_->PushState();
+  view_->MovePenTo(BPoint(0, 0));
+  view_->SetFillRule(B_NONZERO);
+  view_->SetLineMode(B_BUTT_CAP, B_ROUND_JOIN);
+  set_pen(c, w);
+  view_->StrokeShape(&shape);
+  view_->PopState();
 }
 
 void HaikuCanvas::draw_text(std::string_view utf8, Point origin,
@@ -415,7 +596,8 @@ class HaikuMetrics {
   const HaikuFontData* font_for(const FontSpec& font, float scale) {
     const float px = raster::device_font_size(font.size, scale);
     const auto key = std::make_tuple(static_cast<int>(px), font.bold,
-                                     font.monospace, font.italic);
+                                     font.monospace, font.italic,
+                                     font.family.id());
     auto it = fonts_.find(key);
     if (it != fonts_.end()) return &it->second;
     HaikuFontData built;
@@ -426,7 +608,8 @@ class HaikuMetrics {
 
   std::mutex mu_;
   const BApplication* app_ = nullptr;
-  std::map<std::tuple<int, bool, bool, bool>, HaikuFontData> fonts_;
+  std::map<std::tuple<int, bool, bool, bool, uint32_t>, HaikuFontData>
+      fonts_;
 };
 
 HaikuMetrics& haiku_metrics() {

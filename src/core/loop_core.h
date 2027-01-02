@@ -41,8 +41,9 @@ class LoopCore {
   // `delay` is the first fire; when repeat is set it is also the period.
   // Returns an id for cancel_timer().
   uint64_t set_timer(Milliseconds delay, Fn fn, bool repeat);
-  // UI thread. Cancelling an id that already fired (or was cancelled) is a
-  // no-op; a repeating timer may cancel itself from its own callback.
+  // UI thread. Cancelling an id that already ran or was cancelled is a
+  // no-op; a one-shot id is gone while its callback runs, and a repeating
+  // timer may cancel itself from its own callback.
   void cancel_timer(uint64_t id);
 
   // Any thread. fn runs on the UI thread during run_pending(). Either queues
@@ -53,8 +54,12 @@ class LoopCore {
   size_t run_pending();
   // UI thread. Runs one-shot timers due by `now` and reschedules repeating
   // ones (missed beats are skipped, never burst); returns the count run.
+  // One-shots leave before their callback, repeating timers count again
+  // after it, and a timer never runs inside its own callback. Each collected
+  // timer is checked again before it runs.
   size_t run_due_timers(Clock::time_point now);
-  // Any thread. Delay from `now` to the nearest deadline, if any.
+  // Any thread. Delay from `now` to the nearest deadline, if any. A timer
+  // whose callback is running is left out until the callback ends.
   std::optional<Milliseconds> next_timer_delay(Clock::time_point now) const;
 
  private:
@@ -64,6 +69,7 @@ class LoopCore {
     Milliseconds period{};  // zero = one-shot
     Fn fn;
     bool cancelled = false;
+    bool running = false;
   };
 
   // Recomputes the nearest deadline and notifies hooks_.arm_timer.

@@ -4,6 +4,7 @@
 
 #include "kumikokit/app.h"
 #include "kumikokit/canvas.h"
+#include "core/drop_host.h"
 #include "kumikokit/ui/menubar.h"
 
 namespace kumiko {
@@ -14,6 +15,23 @@ namespace {
 std::vector<Widget*>& widget_registry() {
   static std::vector<Widget*> registry;
   return registry;
+}
+
+uint64_t widget_drop_release(void* context, DropKind* kind_out) {
+  return static_cast<Widget*>(context)->root().release_drag_drop(kind_out);
+}
+
+bool widget_drop_deliver(void* context, uint64_t token,
+                         const DropEvent& event) {
+  return static_cast<Widget*>(context)->root().deliver_drop(token, event);
+}
+
+void widget_drop_fail(void* context, uint64_t token) {
+  static_cast<Widget*>(context)->root().fail_drop(token);
+}
+
+void widget_drop_discard(void* context, uint64_t token) {
+  static_cast<Widget*>(context)->root().discard_drop(token);
 }
 
 }  // namespace
@@ -36,6 +54,9 @@ std::unique_ptr<Widget> Widget::create(const WindowDesc& desc) {
       });
   widget->root_.set_size(widget->window_->client_size());
   widget_registry().push_back(widget.get());
+  detail::register_drop_host(
+      widget.get(), {widget.get(), widget_drop_release, widget_drop_deliver,
+                     widget_drop_fail, widget_drop_discard});
   return widget;
 }
 
@@ -49,6 +70,7 @@ std::unique_ptr<Widget> Widget::create_dialog(const WindowDesc& desc,
 }
 
 Widget::~Widget() {
+  detail::unregister_drop_host(this, this);
   auto& registry = widget_registry();
   registry.erase(std::remove(registry.begin(), registry.end(), this),
                  registry.end());
@@ -132,6 +154,27 @@ bool Widget::on_close_requested() {
   return allow;
 }
 
+bool Widget::on_session_end_requested() {
+  auto handler = on_close_request_;
+  if (!handler) return true;
+  std::weak_ptr<char> lifetime = lifetime_;
+  const bool allow = handler();
+  if (lifetime.expired()) return true;
+  return allow;
+}
+
+std::string Widget::session_end_block_reason() {
+  return session_end_block_reason_;
+}
+
+void Widget::on_session_ending() {
+  if (!on_close_request_ || close_notified_) return;
+  close_notified_ = true;
+  auto cb = std::move(on_close_);
+  on_close_ = nullptr;
+  if (cb) cb();
+}
+
 void Widget::on_paint(Canvas& canvas) { root_.dispatch_paint(canvas); }
 
 void Widget::on_resize(Size logical_size) {
@@ -148,6 +191,14 @@ void Widget::on_key(const KeyEvent& e) {
   if (on_key_hook_ && on_key_hook_(e)) return;
   root_.dispatch_key(e);
 }
+
+DropKind Widget::on_drag(const DragInfo& info) {
+  return root_.dispatch_drag(info);
+}
+
+void Widget::on_drag_leave() { root_.dispatch_drag_leave(); }
+
+void Widget::on_drop(const DropEvent& event) { root_.dispatch_drop(event); }
 
 bool Widget::note_ime_key(const KeyEvent& e) {
   return root_.note_ime_key(e);

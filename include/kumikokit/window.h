@@ -8,6 +8,7 @@
 
 #include "kumikokit/a11y.h"
 #include "kumikokit/cursor.h"
+#include "kumikokit/drop.h"
 #include "kumikokit/events.h"
 #include "kumikokit/geometry.h"
 #include "kumikokit/ime.h"
@@ -35,13 +36,22 @@ class WindowDelegate {
  public:
   virtual ~WindowDelegate() = default;
 
-  // on_paint, on_resize, on_key and on_close_requested may close or delete
-  // the window. The canvas stays valid until on_paint returns; that frame is
-  // then discarded.
+  // on_paint, on_resize, on_key, on_close_requested and the session-end
+  // callbacks may close or delete the window. The canvas stays valid until
+  // on_paint returns; that frame is then discarded.
   virtual void on_paint(Canvas& canvas) = 0;
   virtual void on_resize(Size /*logical_size*/) {}
   virtual void on_mouse(const MouseEvent& /*e*/) {}
   virtual void on_key(const KeyEvent& /*e*/) {}
+  // Drag and drop: on_drag is called for enter and every move with
+  // window-local coordinates and returns which offered data the window
+  // accepts. on_drag_leave ends a drag without a drop; on_drop runs once
+  // after a successful read. Callbacks may close or delete the window.
+  virtual DropKind on_drag(const DragInfo& /*info*/) {
+    return DropKind::None;
+  }
+  virtual void on_drag_leave() {}
+  virtual void on_drop(const DropEvent& /*event*/) {}
   // Called before a focused input method consumes a key event. Updates the
   // held-Space state and returns true when the Space text inserted for this
   // repeated key belongs to a Space press that moved focus and must drop.
@@ -65,6 +75,17 @@ class WindowDelegate {
   virtual CursorShape cursor_shape() const { return CursorShape::Default; }
   // Return true to allow the close, false to veto.
   virtual bool on_close_requested() { return true; }
+  // Session end (Windows only today): ask whether the session may end
+  // without closing the window. Return immediately: refuse and show a
+  // dialog rather than wait inside the handler.
+  virtual bool on_session_end_requested() { return true; }
+  // Session end (Windows only today): reason shown while refusing, read
+  // only after on_session_end_requested returns false. Empty uses the
+  // platform's own text.
+  virtual std::string session_end_block_reason() { return {}; }
+  // Session end (Windows only today): the session is ending. Windows may
+  // end the process as soon as this returns, so it must not post work.
+  virtual void on_session_ending() {}
 };
 
 class Window {

@@ -28,6 +28,13 @@ float sanitize_measured(float height) {
   return height;
 }
 
+float anchor_screen_y(float screen_y, float old_height, float new_height,
+                      float old_width, float new_width) {
+  if (new_width == old_width || screen_y >= -0.01f) return screen_y;
+  if (old_height <= 0.0f || new_height <= 0.0f) return screen_y;
+  return screen_y * (new_height / old_height);
+}
+
 // Re-run layout after an incremental change so offsets and scroll
 // extents follow the new row count. The parent layout may skip calling
 // back into the list when its outer bounds did not change, so layout the
@@ -111,6 +118,7 @@ void ListView::prepare_scroll_viewport(Size old_viewport, Size new_viewport) {
   anchor.row = row;
   anchor.screen_y = offsets_[row] - anchor.offset;
   anchor.row_height = heights_[row];
+  anchor.list_width = measured_width_;
   anchor.valid = true;
   pending_anchor_ = anchor;
   pending_anchor_valid_ = true;
@@ -245,6 +253,7 @@ ListView::ScrollAnchor ListView::capture_scroll_anchor() const {
   anchor.row = row;
   anchor.screen_y = offsets_[row] - anchor.offset;
   anchor.row_height = heights_[row];
+  anchor.list_width = measured_width_;
   anchor.valid = true;
   return anchor;
 }
@@ -398,13 +407,9 @@ void ListView::measure_height_for_width(float width, float viewport_h) {
         update_offsets_from(anchor);
       }
       float screen_y = a.screen_y;
-      if (a.screen_y < -0.01f && a.row_height > 0.0f &&
-          measured_[anchor]) {
-        const float new_height = heights_[anchor];
-        if (new_height > 0.0f &&
-            std::fabs(new_height - a.row_height) > 0.0001f) {
-          screen_y = a.screen_y * (new_height / a.row_height);
-        }
+      if (measured_[anchor]) {
+        screen_y = anchor_screen_y(a.screen_y, a.row_height,
+                                   heights_[anchor], a.list_width, width);
       }
       fill_around(anchor, screen_y, width, viewport_h);
       return;
@@ -519,13 +524,9 @@ void ListView::prepare_estimates(float width, float scroll_hint_value,
         update_offsets_from(anchor);
       }
       float screen_y = a.screen_y;
-      if (a.screen_y < -0.01f && a.row_height > 0.0f &&
-          measured_[anchor]) {
-        const float new_height = heights_[anchor];
-        if (new_height > 0.0f &&
-            std::fabs(new_height - a.row_height) > 0.0001f) {
-          screen_y = a.screen_y * (new_height / a.row_height);
-        }
+      if (measured_[anchor]) {
+        screen_y = anchor_screen_y(a.screen_y, a.row_height,
+                                   heights_[anchor], a.list_width, width);
       }
       auto settle_anchor = [&]() {
         const float desired = offsets_[anchor] - screen_y;
@@ -1016,14 +1017,9 @@ void ListView::layout() {
         target = maximum;
       } else if (a.valid) {
         const size_t row = std::min(a.row, n - 1);
-        float screen_y = a.screen_y;
-        if (a.screen_y < -0.01f && a.row_height > 0.0f) {
-          const float new_height = heights_[row];
-          if (new_height > 0.0f &&
-              std::fabs(new_height - a.row_height) > 0.0001f) {
-            screen_y = a.screen_y * (new_height / a.row_height);
-          }
-        }
+        const float screen_y =
+            anchor_screen_y(a.screen_y, a.row_height, heights_[row],
+                            a.list_width, width);
         target = std::clamp(offsets_[row] - screen_y, 0.0f, maximum);
       }
     }

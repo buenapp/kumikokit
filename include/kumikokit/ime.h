@@ -56,6 +56,11 @@ class IMETarget {
   virtual Rect ime_rect_at(size_t /*offset*/) const {
     return ime_caret_rect();
   }
+
+  // True when the target holds secret text (for example a password field).
+  // Platform input methods must not receive its keystrokes or composition;
+  // keys go straight to the app instead.
+  virtual bool ime_is_password() const { return false; }
 };
 
 }  // namespace kumiko

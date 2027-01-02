@@ -34,7 +34,8 @@ headless test suite.
 * **Theming**: native palettes plus the deterministic `classic_modern_theme()`
   token set and widget styling.
 * **Platform integration**: accessibility snapshot and Win32 UIA / macOS
-  NSAccessibility bridges, clipboard, notifications, IME drivers, DPI scaling.
+  NSAccessibility bridges, clipboard, notifications, IME drivers (including
+  IBus on X11), DPI scaling.
 * **Build**: CMake install/export package (`find_package(KumikoKit)`), demo
   programs (`hello`, `widgets`, `gallery`) and headless CTest coverage.
 
@@ -45,11 +46,14 @@ headless test suite.
 * **Controls**: editable rich text, table/tree model helpers on top of
   `ListView`, calendar/date controls, tooltips with delay and placement
   policies.
+* **Blocks**: charts is the first Block; a catalog on the website follows
+  after it.
 * **Known text-area cost**: typing in one 100,000 byte hard line takes about
   49 ms per character because the whole hard line is laid out again.
 * **Accessibility**: AT-SPI bridge on X11/Wayland, live accessibility change
   notifications, and expanded keyboard navigation coverage.
-* **Input**: X11 IME (IBus/fcitx via D-Bus) and drag-and-drop backends.
+* **Input**: fcitx on X11 and drag-and-drop backends (IBus over D-Bus is
+  implemented on X11).
 * **Rendering performance**: glyph atlas/cache, partial-present dirty regions
   where the platform supports them, and batched invalidation.
 * **Packaging**: reproducible binary/source packages and broader CI coverage on

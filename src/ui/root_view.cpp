@@ -295,6 +295,212 @@ bool RootView::dispatch_key(const KeyEvent& e) {
   return handled;
 }
 
+DropKind RootView::find_drop_target(const DragInfo& info, View** target,
+                                    Point* local_position) const {
+  if (target) *target = nullptr;
+  if (input_blocked_) return DropKind::None;
+  View* hit = const_cast<RootView*>(this)->hit_test(info.position);
+  if (!hit) return DropKind::None;
+  for (View* v = hit; v; v = v->parent()) {
+    if (focus_trap_ && !focus_trap_->contains(v)) return DropKind::None;
+    DragInfo local = info;
+    local.position = v->point_from_root(info.position);
+    DropKind kind = v->accepts_drop(local);
+    if (kind == DropKind::Files && !info.files) kind = DropKind::None;
+    if (kind == DropKind::Text && !info.text) kind = DropKind::None;
+    if (kind != DropKind::None) {
+      if (target) *target = v;
+      if (local_position) *local_position = local.position;
+      return kind;
+    }
+    if (v == focus_trap_) break;
+  }
+  return DropKind::None;
+}
+
+void RootView::clear_active_drag() {
+  drag_target_id_ = 0;
+  drag_kind_ = DropKind::None;
+  drag_local_position_ = {};
+  drag_info_ = {};
+}
+
+void RootView::cancel_active_drag() {
+  const uint64_t id = drag_target_id_;
+  clear_active_drag();
+  if (!id) return;
+  if (View* target = find_view(id)) target->on_drag_leave();
+}
+
+void RootView::discard_pending_in(const View* v, bool hidden,
+                                  std::vector<uint64_t>* leave_ids) {
+  for (auto it = pending_drops_.begin(); it != pending_drops_.end();) {
+    View* target = find_view(it->second.view_id);
+    if (!target || v->contains(target)) {
+      if (hidden && target) {
+        const uint64_t id = target->a11y_id();
+        if (std::find(leave_ids->begin(), leave_ids->end(), id) ==
+            leave_ids->end())
+          leave_ids->push_back(id);
+      }
+      it = pending_drops_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+DropKind RootView::dispatch_drag(const DragInfo& info) {
+  const auto alive = alive_;
+  if (input_blocked_) {
+    if (drag_target_id_) cancel_active_drag();
+    return DropKind::None;
+  }
+  View* found = nullptr;
+  Point local{};
+  DropKind kind = find_drop_target(info, &found, &local);
+  const uint64_t old_id = drag_target_id_;
+  if (old_id != 0) {
+    View* old = find_view(old_id);
+    if (old && old == found) {
+      drag_kind_ = kind;
+      drag_local_position_ = local;
+      drag_info_ = info;
+      DragInfo view_info = info;
+      view_info.position = local;
+      old->on_drag_move(view_info);
+      if (!*alive) return kind;
+      if (drag_target_id_ != old_id) return DropKind::None;
+      View* verified = nullptr;
+      Point verified_local{};
+      DropKind verified_kind =
+          find_drop_target(info, &verified, &verified_local);
+      if (verified != old) {
+        cancel_active_drag();
+        if (!*alive) return DropKind::None;
+        return DropKind::None;
+      }
+      drag_kind_ = verified_kind;
+      drag_local_position_ = verified_local;
+      drag_info_ = info;
+      return verified_kind;
+    }
+    clear_active_drag();
+    if (old) {
+      old->on_drag_leave();
+      if (!*alive) return DropKind::None;
+    }
+  }
+  if (input_blocked_) return DropKind::None;
+  found = nullptr;
+  local = {};
+  kind = find_drop_target(info, &found, &local);
+  if (!found) return DropKind::None;
+  drag_target_id_ = found->a11y_id();
+  drag_kind_ = kind;
+  drag_local_position_ = local;
+  drag_info_ = info;
+  const uint64_t target_id = drag_target_id_;
+  DragInfo view_info = info;
+  view_info.position = local;
+  found->on_drag_enter(view_info);
+  if (!*alive) return kind;
+  if (drag_target_id_ != target_id) return DropKind::None;
+  View* verified = nullptr;
+  Point verified_local{};
+  DropKind verified_kind =
+      find_drop_target(info, &verified, &verified_local);
+  if (verified != found) {
+    cancel_active_drag();
+    if (!*alive) return DropKind::None;
+    return DropKind::None;
+  }
+  drag_kind_ = verified_kind;
+  drag_local_position_ = verified_local;
+  drag_info_ = info;
+  return verified_kind;
+}
+
+void RootView::dispatch_drag_leave() {
+  const uint64_t id = drag_target_id_;
+  clear_active_drag();
+  if (!id) return;
+  if (View* target = find_view(id)) target->on_drag_leave();
+}
+
+void RootView::dispatch_drop(const DropEvent& event) {
+  const uint64_t id = drag_target_id_;
+  const DragInfo info = drag_info_;
+  if (!id) return;
+  View* found = nullptr;
+  Point local_position{};
+  const DropKind kind = find_drop_target(info, &found, &local_position);
+  if (!found || found->a11y_id() != id ||
+      (kind != DropKind::Files && kind != DropKind::Text)) {
+    cancel_active_drag();
+    return;
+  }
+  clear_active_drag();
+  DropEvent local = event;
+  local.position = found->point_from_root(event.position);
+  local.kind = kind;
+  found->on_drop(local);
+}
+
+uint64_t RootView::release_drag_drop(DropKind* kind_out) {
+  if (kind_out) *kind_out = DropKind::None;
+  const uint64_t id = drag_target_id_;
+  if (!id || (drag_kind_ != DropKind::Files &&
+              drag_kind_ != DropKind::Text)) {
+    clear_active_drag();
+    return 0;
+  }
+  View* found = nullptr;
+  Point local_position{};
+  const DropKind kind = find_drop_target(drag_info_, &found, &local_position);
+  if (!found || found->a11y_id() != id ||
+      (kind != DropKind::Files && kind != DropKind::Text)) {
+    cancel_active_drag();
+    return 0;
+  }
+  uint64_t token = ++next_drop_token_;
+  if (token == 0) token = ++next_drop_token_;
+  pending_drops_[token] = {id, kind, local_position};
+  if (kind_out) *kind_out = kind;
+  clear_active_drag();
+  return token;
+}
+
+void RootView::set_focus_trap(View* v) {
+  focus_trap_ = v;
+  if (v && drag_target_id_) cancel_active_drag();
+}
+
+bool RootView::deliver_drop(uint64_t token, const DropEvent& event) {
+  const auto it = pending_drops_.find(token);
+  if (it == pending_drops_.end()) return false;
+  const PendingDrop pending = it->second;
+  pending_drops_.erase(it);
+  View* target = find_view(pending.view_id);
+  if (!target) return false;
+  DropEvent local = event;
+  local.position = pending.position;
+  local.kind = pending.kind;
+  target->on_drop(local);
+  return true;
+}
+
+void RootView::fail_drop(uint64_t token) {
+  const auto it = pending_drops_.find(token);
+  if (it == pending_drops_.end()) return;
+  const PendingDrop pending = it->second;
+  pending_drops_.erase(it);
+  View* target = find_view(pending.view_id);
+  if (target) target->on_drag_leave();
+}
+
+void RootView::discard_drop(uint64_t token) { pending_drops_.erase(token); }
+
 bool RootView::set_focus(View* v) {
   if (v && (!v->can_focus() || !v->shown())) v = nullptr;
   if (v == focused_) return true;
@@ -350,9 +556,19 @@ void RootView::on_view_removed(View* v) {
   }
   if (hovered_ == v) hovered_ = nullptr;
   if (focused_ == v) focused_ = nullptr;
+  if (drag_target_id_ == v->a11y_id()) clear_active_drag();
+  for (auto it = pending_drops_.begin(); it != pending_drops_.end();) {
+    if (it->second.view_id == v->a11y_id())
+      it = pending_drops_.erase(it);
+    else
+      ++it;
+  }
 }
 
-void RootView::release_subtree(View* v) {
+void RootView::release_subtree(View* v, bool hidden) {
+  const auto alive = alive_;
+  std::vector<uint64_t> pending_leave;
+  discard_pending_in(v, hidden, &pending_leave);
   // Each callback may delete any of these views, `v` included, so what is
   // still to be told is held by id.
   const auto id_within = [v](View* held) {
@@ -361,11 +577,26 @@ void RootView::release_subtree(View* v) {
   const uint64_t pressed = id_within(mouse_target_);
   const uint64_t hovered = id_within(hovered_);
   const uint64_t focused = id_within(focused_);
+  const uint64_t drag = drag_target_id_ && find_view(drag_target_id_) &&
+                                id_within(find_view(drag_target_id_))
+                            ? drag_target_id_
+                            : 0;
+  if (drag) clear_active_drag();
   if (hovered) hovered_ = nullptr;
   if (pressed) cancel_press();
+  if (!*alive) return;
+  for (uint64_t id : pending_leave) {
+    if (!*alive) return;
+    if (View* target = find_view(id)) target->on_drag_leave();
+  }
+  if (!*alive) return;
   if (hovered)
     if (View* left = find_view(hovered))
       left->on_mouse({MouseKind::Leave, {}, MouseButton::None, 0});
+  if (!*alive) return;
+  if (drag)
+    if (View* target = find_view(drag)) target->on_drag_leave();
+  if (!*alive) return;
   if (focused && focused_ && focused_->a11y_id() == focused)
     set_focus(nullptr);
 }
@@ -379,8 +610,12 @@ void RootView::cancel_press() {
 }
 
 void RootView::set_input_blocked(bool blocked) {
+  const auto alive = alive_;
   input_blocked_ = blocked;
-  if (blocked) cancel_press();
+  if (!blocked) return;
+  if (drag_target_id_) cancel_active_drag();
+  if (!*alive) return;
+  cancel_press();
 }
 
 void RootView::update_cursor(CursorShape shape) {

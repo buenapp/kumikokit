@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 # C is needed for the wayland-scanner generated protocol marshalling.
-project(KumikoKit VERSION 0.1.0 LANGUAGES C CXX)
+project(KumikoKit VERSION 0.1.2 LANGUAGES C CXX)
+set(KUMIKOKIT_PACKAGE_COMPATIBILITY SameMinorVersion)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,9 +32,13 @@ add_subdirectory(third_party/blend2d)
 
 add_library(kumikokit-core STATIC
   src/core/app_loop.cpp
+  src/core/drop_host.cpp
+  src/core/drop_utils.cpp
   src/core/loop_core.cpp
   src/core/url.cpp
   src/raster/blend2d_canvas.cpp
+  src/raster/font_family.cpp
+  src/raster/path.cpp
   src/raster/image.cpp
   src/raster/text_layout.cpp
   src/ui/a11y.cpp
@@ -70,6 +75,7 @@ add_library(kumikokit-core STATIC
   src/ui/groupbox.cpp
   src/ui/tooltip.cpp
 )
+add_library(KumikoKit::kumikokit-core ALIAS kumikokit-core)
 
 if(WIN32)
   target_sources(kumikokit-core PRIVATE
@@ -81,11 +87,12 @@ if(WIN32)
     src/platform/win32/win32_theme.cpp
     src/platform/win32/win32_folder_icon.cpp
     src/platform/win32/win32_file_dialog.cpp
+    src/platform/win32/win32_drop.cpp
     src/platform/win32/win32_open_url.cpp
     src/raster/d2d_canvas.cpp
   )
   target_link_libraries(kumikokit-core PUBLIC
-    uiautomationcore imm32 shell32 ole32 d2d1 dwrite comdlg32)
+    uiautomationcore imm32 shell32 ole32 uuid d2d1 dwrite comdlg32)
   target_compile_definitions(kumikokit-core PRIVATE UNICODE _UNICODE
     KUMIKOKIT_WIN32_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_WIN32_NATIVE_CANVAS}>)
   set(KUMIKOKIT_HAVE_BACKEND ON)
@@ -99,6 +106,7 @@ elseif(APPLE)
     src/platform/macos/macos_theme.mm
     src/platform/macos/macos_folder_icon.mm
     src/platform/macos/macos_file_dialog.mm
+    src/platform/macos/macos_drop.mm
     src/platform/macos/macos_open_url.mm
     src/raster/cg_canvas.cpp
   )
@@ -122,6 +130,7 @@ elseif(UNIX AND NOT APPLE)
       src/platform/haiku/haiku_theme.cpp
       src/platform/haiku/haiku_folder_icon.cpp
       src/platform/haiku/haiku_file_dialog.cpp
+      src/platform/haiku/haiku_drop.cpp
       src/platform/haiku/haiku_open_url.cpp
       src/raster/haiku_canvas.cpp
     )
@@ -136,9 +145,18 @@ elseif(UNIX AND NOT APPLE)
       target_sources(kumikokit-core PRIVATE
         src/platform/unix_common/atspi_bridge.cpp)
       target_link_libraries(kumikokit-core PUBLIC PkgConfig::DBUS)
-      target_compile_definitions(kumikokit-core PRIVATE KUMIKOKIT_HAVE_ATSPI=1)
+      target_compile_definitions(kumikokit-core PRIVATE
+        KUMIKOKIT_HAVE_ATSPI=1 KUMIKOKIT_HAVE_IBUS=1)
     else()
-      message(STATUS "Kumiko Kit: libdbus-1 not found; AT-SPI bridge disabled")
+      message(STATUS "Kumiko Kit: libdbus-1 not found; AT-SPI bridge and IBus IME disabled")
+    endif()
+    pkg_check_modules(FONTCONFIG QUIET IMPORTED_TARGET fontconfig)
+    if(FONTCONFIG_FOUND)
+      target_link_libraries(kumikokit-core PUBLIC PkgConfig::FONTCONFIG)
+      target_compile_definitions(kumikokit-core PRIVATE
+        KUMIKOKIT_HAVE_FONTCONFIG=1)
+    else()
+      message(STATUS "Kumiko Kit: fontconfig not found; named font families disabled")
     endif()
     # Linux polls with epoll; the BSDs keep kqueue. Both implement the
     # loop interface declared in unix_loop.h.
@@ -199,6 +217,7 @@ elseif(UNIX AND NOT APPLE)
       pkg_check_modules(XCB_CURSOR IMPORTED_TARGET xcb-cursor)
       target_sources(kumikokit-core PRIVATE
         src/platform/unix_xcb/xcb_backend.cpp
+        src/platform/unix_xcb/ibus_ime.cpp
         ${_unix_loop_source}
         src/platform/unix_common/notify_freedesktop.cpp
         src/platform/unix_common/theme_fallback.cpp
@@ -267,6 +286,9 @@ foreach(_dependency IN LISTS _kumikokit_export_links)
     elseif(_pkg_target STREQUAL "WAYLAND")
       list(APPEND _kumikokit_pkg_config_lines
         "pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client xkbcommon)")
+    elseif(_pkg_target STREQUAL "FONTCONFIG")
+      list(APPEND _kumikokit_pkg_config_lines
+        "pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)")
     else()
       message(FATAL_ERROR
         "KumikoKitConfig.cmake.in has no modules for PkgConfig::${_pkg_target}")
@@ -307,7 +329,7 @@ configure_package_config_file(
 write_basic_package_version_file(
   "${CMAKE_CURRENT_BINARY_DIR}/KumikoKitConfigVersion.cmake"
   VERSION "${PROJECT_VERSION}"
-  COMPATIBILITY SameMajorVersion)
+  COMPATIBILITY "${KUMIKOKIT_PACKAGE_COMPATIBILITY}")
 install(FILES
   "${CMAKE_CURRENT_BINARY_DIR}/KumikoKitConfig.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/KumikoKitConfigVersion.cmake"
@@ -338,12 +360,50 @@ if(KUMIKOKIT_BUILD_TESTS)
   add_executable(widgets_test tests/widgets_test.cpp)
   target_include_directories(widgets_test PRIVATE src)
   target_link_libraries(widgets_test PRIVATE kumikokit-core)
+  if(MSVC)
+    target_compile_options(widgets_test PRIVATE /bigobj)
+  endif()
+  add_executable(font_family_test tests/font_family_test.cpp)
+  target_include_directories(font_family_test PRIVATE src)
+  target_link_libraries(font_family_test PRIVATE kumikokit-core)
+  if(WIN32)
+    target_compile_definitions(font_family_test PRIVATE
+      KUMIKOKIT_TEST_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_WIN32_NATIVE_CANVAS}>)
+  elseif(APPLE)
+    target_compile_definitions(font_family_test PRIVATE
+      KUMIKOKIT_TEST_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_MACOS_NATIVE_CANVAS}>)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    target_compile_definitions(font_family_test PRIVATE
+      KUMIKOKIT_TEST_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_HAIKU_NATIVE_CANVAS}>)
+  endif()
+  add_executable(canvas_path_test tests/canvas_path_test.cpp)
+  target_include_directories(canvas_path_test PRIVATE src)
+  target_link_libraries(canvas_path_test PRIVATE kumikokit-core)
+  if(WIN32)
+    target_compile_definitions(canvas_path_test PRIVATE
+      KUMIKOKIT_TEST_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_WIN32_NATIVE_CANVAS}>)
+  elseif(APPLE)
+    target_compile_definitions(canvas_path_test PRIVATE
+      KUMIKOKIT_TEST_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_MACOS_NATIVE_CANVAS}>)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    target_compile_definitions(canvas_path_test PRIVATE
+      KUMIKOKIT_TEST_NATIVE_CANVAS=$<BOOL:${KUMIKOKIT_HAIKU_NATIVE_CANVAS}>)
+  endif()
+  add_executable(tab_stops_test tests/tab_stops_test.cpp)
+  target_link_libraries(tab_stops_test PRIVATE kumikokit-core)
+  add_executable(run_background_test tests/run_background_test.cpp)
+  target_link_libraries(run_background_test PRIVATE kumikokit-core)
+  add_executable(drop_test tests/drop_test.cpp)
+  target_include_directories(drop_test PRIVATE src)
+  target_link_libraries(drop_test PRIVATE kumikokit-core)
   if(KUMIKOKIT_HAVE_BACKEND)
     add_test(NAME package_install_test
       COMMAND ${CMAKE_COMMAND}
         "-DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
         "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
         "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/package_install_test"
+        "-DPROJECT_VERSION=${PROJECT_VERSION}"
+        "-DPACKAGE_COMPATIBILITY=${KUMIKOKIT_PACKAGE_COMPATIBILITY}"
         "-DGENERATOR=${CMAKE_GENERATOR}"
         "-DGENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
         "-DGENERATOR_TOOLSET=${CMAKE_GENERATOR_TOOLSET}"
@@ -355,6 +415,21 @@ if(KUMIKOKIT_BUILD_TESTS)
         "-DLINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_install_test.cmake)
     set_tests_properties(package_install_test PROPERTIES
+      TIMEOUT 180 RUN_SERIAL TRUE)
+    add_test(NAME source_package_test
+      COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/source_package_test"
+        "-DGENERATOR=${CMAKE_GENERATOR}"
+        "-DGENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+        "-DGENERATOR_TOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+        "-DCONFIG=$<CONFIG>"
+        "-DMULTI_CONFIG=$<BOOL:${CMAKE_CONFIGURATION_TYPES}>"
+        "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"
+        "-DCXX_FLAGS=${CMAKE_CXX_FLAGS}"
+        "-DLINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/source_package_test.cmake")
+    set_tests_properties(source_package_test PROPERTIES
       TIMEOUT 180 RUN_SERIAL TRUE)
   endif()
   if(KUMIKOKIT_HAVE_BACKEND AND DBUS_FOUND AND UNIX AND NOT APPLE
@@ -555,6 +630,146 @@ if(KUMIKOKIT_BUILD_TESTS)
     set_tests_properties(input_lifetime_test PROPERTIES
       SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
   endif()
+
+  if(KUMIKOKIT_PLATFORM_NAME STREQUAL "xcb")
+    add_executable(xcb_drop_test tests/xcb_drop_test.cpp)
+    target_include_directories(xcb_drop_test PRIVATE src tests)
+    target_compile_definitions(xcb_drop_test PRIVATE KUMIKOKIT_TEST_XCB=1)
+    target_link_libraries(xcb_drop_test PRIVATE kumikokit-core PkgConfig::XCB)
+    add_test(NAME xcb_drop_test COMMAND "$<TARGET_FILE:xcb_drop_test>")
+    set_tests_properties(xcb_drop_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 90 RESOURCE_LOCK window_display)
+    if(XCB_XKB_FOUND)
+      add_executable(xcb_layout_test tests/xcb_layout_test.cpp)
+      target_include_directories(xcb_layout_test PRIVATE src tests)
+      target_link_libraries(xcb_layout_test PRIVATE kumikokit-core
+        PkgConfig::XCB)
+      foreach(_mode usde burst held repeat shift groups ctrl plain_dead
+          failure)
+        add_test(NAME xcb_layout_${_mode}_test
+                 COMMAND "$<TARGET_FILE:xcb_layout_test>" ${_mode})
+      endforeach()
+      set_tests_properties(xcb_layout_usde_test xcb_layout_burst_test
+        xcb_layout_held_test xcb_layout_repeat_test xcb_layout_shift_test
+        xcb_layout_groups_test xcb_layout_ctrl_test
+        xcb_layout_plain_dead_test xcb_layout_failure_test PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    endif()
+  elseif(KUMIKOKIT_PLATFORM_NAME STREQUAL "wayland")
+    pkg_check_modules(WAYLAND_DROP_SERVER QUIET IMPORTED_TARGET wayland-server)
+    if(WAYLAND_DROP_SERVER_FOUND)
+      set(_drop_test_sources tests/wayland_drop_test.cpp
+        tests/wayland_test_server.cpp)
+      foreach(_proto stable/xdg-shell/xdg-shell.xml
+                     unstable/text-input/text-input-unstable-v3.xml)
+        get_filename_component(_name "${_proto}" NAME_WE)
+        set(_header "${KUMIKOKIT_WL_GEN}/${_name}-server.h")
+        add_custom_command(
+          OUTPUT "${_header}"
+          COMMAND "${WAYLAND_SCANNER}" server-header
+                  "${WAYLAND_PROTOCOLS_DIR}/${_proto}" "${_header}"
+          DEPENDS "${WAYLAND_PROTOCOLS_DIR}/${_proto}"
+          VERBATIM)
+        list(APPEND _drop_test_sources "${_header}")
+      endforeach()
+      add_executable(wayland_drop_test ${_drop_test_sources})
+      target_include_directories(wayland_drop_test PRIVATE
+        src tests "${KUMIKOKIT_WL_GEN}")
+      target_link_libraries(wayland_drop_test PRIVATE kumikokit-core
+        PkgConfig::WAYLAND_DROP_SERVER)
+      add_test(NAME wayland_drop_test
+               COMMAND "$<TARGET_FILE:wayland_drop_test>")
+      add_test(NAME wayland_drop_legacy_test
+               COMMAND "$<TARGET_FILE:wayland_drop_test>" legacy)
+      set_tests_properties(wayland_drop_test wayland_drop_legacy_test
+        PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90 RESOURCE_LOCK window_display)
+    endif()
+  endif()
+  if(KUMIKOKIT_PLATFORM_NAME STREQUAL "xcb" AND DBUS_FOUND)
+    add_executable(xcb_ibus_test tests/xcb_ibus_test.cpp)
+    target_include_directories(xcb_ibus_test PRIVATE src)
+    target_link_libraries(xcb_ibus_test PRIVATE kumikokit-core PkgConfig::DBUS)
+    add_executable(xcb_ibus_review_test tests/xcb_ibus_review_test.cpp)
+    target_include_directories(xcb_ibus_review_test PRIVATE src tests)
+    target_link_libraries(xcb_ibus_review_test PRIVATE kumikokit-core
+      PkgConfig::DBUS)
+    find_program(DBUS_RUN_SESSION dbus-run-session)
+    if(DBUS_RUN_SESSION)
+      add_test(NAME xcb_ibus_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_test>)
+      add_test(NAME xcb_plain_key_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_test> plain)
+      add_test(NAME xcb_ibus_dead_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> dead)
+      add_test(NAME xcb_ibus_quit_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> quit)
+      add_test(NAME xcb_ibus_hang_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> hang)
+      add_test(NAME xcb_ibus_forward_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> forward)
+      add_test(NAME xcb_ibus_switch_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> switch)
+      add_test(NAME xcb_ibus_password_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> password)
+      add_test(NAME xcb_ibus_autotype_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> autotype)
+      add_test(NAME xcb_ibus_reconnect_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> reconnect)
+      add_test(NAME xcb_ibus_instant_close_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> instant_close)
+      add_test(NAME xcb_ibus_repeat_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> repeat)
+      add_test(NAME xcb_ibus_repeat_forward_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> repeat_forward)
+      add_test(NAME xcb_ibus_space_repeat_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> space_repeat)
+      add_test(NAME xcb_ibus_textarea_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> textarea)
+      add_test(NAME xcb_ibus_click_cancel_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> click_cancel)
+      add_test(NAME xcb_ibus_lifetime_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> lifetime)
+      add_test(NAME xcb_ibus_preedit_click_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> preedit_click)
+      add_test(NAME xcb_ibus_preedit_focus_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> preedit_focus)
+      add_test(NAME xcb_ibus_preedit_refused_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> preedit_refused)
+      add_test(NAME xcb_ibus_preedit_drop_test
+               COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> preedit_drop)
+      if(XCB_XKB_FOUND)
+        add_test(NAME xcb_ibus_layout_dead_test
+                 COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> layout_dead)
+        add_test(NAME xcb_ibus_layout_compose_test
+                 COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> layout_compose)
+        add_test(NAME xcb_ibus_layout_forward_test
+                 COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> layout_forward)
+        add_test(NAME xcb_ibus_layout_shift_test
+                 COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> layout_shift)
+        add_test(NAME xcb_ibus_layout_shift_forward_test
+                 COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:xcb_ibus_review_test> layout_shift_forward)
+      endif()
+      set_tests_properties(xcb_ibus_test xcb_plain_key_test
+        xcb_ibus_dead_test xcb_ibus_quit_test xcb_ibus_hang_test
+        xcb_ibus_forward_test xcb_ibus_switch_test xcb_ibus_password_test
+        xcb_ibus_autotype_test xcb_ibus_reconnect_test
+        xcb_ibus_instant_close_test xcb_ibus_repeat_test
+        xcb_ibus_repeat_forward_test xcb_ibus_space_repeat_test
+        xcb_ibus_textarea_test xcb_ibus_click_cancel_test
+        xcb_ibus_lifetime_test xcb_ibus_preedit_click_test
+        xcb_ibus_preedit_focus_test xcb_ibus_preedit_refused_test
+        xcb_ibus_preedit_drop_test PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+      if(XCB_XKB_FOUND)
+        set_tests_properties(xcb_ibus_layout_dead_test
+          xcb_ibus_layout_compose_test xcb_ibus_layout_forward_test
+          xcb_ibus_layout_shift_test xcb_ibus_layout_shift_forward_test
+          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+          RESOURCE_LOCK window_display)
+      endif()
+      set_tests_properties(xcb_ibus_quit_test PROPERTIES TIMEOUT 15)
+    endif()
+  endif()
   if(WIN32)
     add_executable(smoke_d2d tests/smoke_d2d.cpp)
     target_include_directories(smoke_d2d PRIVATE src)
@@ -568,6 +783,25 @@ if(KUMIKOKIT_BUILD_TESTS)
     add_test(NAME win32_a11y_test COMMAND "$<TARGET_FILE:win32_a11y_test>")
     set_tests_properties(win32_a11y_test PROPERTIES
       SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    add_executable(win32_session_end_test tests/win32_session_end_test.cpp)
+    target_link_libraries(win32_session_end_test PRIVATE kumikokit-core)
+    add_test(NAME win32_session_end_test
+             COMMAND "$<TARGET_FILE:win32_session_end_test>")
+    set_tests_properties(win32_session_end_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    add_executable(win32_menu_test tests/win32_menu_test.cpp)
+    target_link_libraries(win32_menu_test PRIVATE kumikokit-core)
+    add_test(NAME win32_menu_test COMMAND "$<TARGET_FILE:win32_menu_test>")
+    set_tests_properties(win32_menu_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    add_executable(win32_drop_test tests/win32_drop_test.cpp)
+    target_include_directories(win32_drop_test PRIVATE src)
+    target_link_libraries(win32_drop_test PRIVATE kumikokit-core ole32)
+    add_test(NAME win32_drop_test COMMAND "$<TARGET_FILE:win32_drop_test>")
+    add_test(NAME win32_drop_no_apartment_test
+             COMMAND "$<TARGET_FILE:win32_drop_test>" no_apartment)
+    set_tests_properties(win32_drop_test win32_drop_no_apartment_test
+      PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
     add_executable(native_metrics_test tests/native_metrics_test.cpp)
     target_link_libraries(native_metrics_test PRIVATE kumikokit-core)
     add_test(NAME native_metrics_test
@@ -604,6 +838,21 @@ if(KUMIKOKIT_BUILD_TESTS)
     add_test(NAME macos_quit_test COMMAND "$<TARGET_FILE:macos_quit_test>")
     set_tests_properties(macos_quit_test PROPERTIES
       SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    add_executable(macos_menu_test tests/macos_menu_test.mm)
+    set_source_files_properties(tests/macos_menu_test.mm PROPERTIES
+      LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    target_link_libraries(macos_menu_test PRIVATE kumikokit-core)
+    add_test(NAME macos_menu_test COMMAND "$<TARGET_FILE:macos_menu_test>")
+    set_tests_properties(macos_menu_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    add_executable(macos_drop_test tests/macos_drop_test.mm)
+    set_source_files_properties(tests/macos_drop_test.mm PROPERTIES
+      LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+    target_include_directories(macos_drop_test PRIVATE src)
+    target_link_libraries(macos_drop_test PRIVATE kumikokit-core)
+    add_test(NAME macos_drop_test COMMAND "$<TARGET_FILE:macos_drop_test>")
+    set_tests_properties(macos_drop_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
     add_executable(native_metrics_test tests/native_metrics_test.cpp)
     set_source_files_properties(tests/native_metrics_test.cpp PROPERTIES
       LANGUAGE OBJCXX COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
@@ -612,6 +861,10 @@ if(KUMIKOKIT_BUILD_TESTS)
              COMMAND "$<TARGET_FILE:native_metrics_test>")
     set_tests_properties(native_metrics_test PROPERTIES
       SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
+    set_tests_properties(macos_a11y_test macos_key_test macos_quit_test
+      macos_menu_test macos_drop_test native_metrics_test
+      window_lifetime_test window_title_test input_lifetime_test
+      PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL")
   endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
     add_executable(smoke_haiku tests/smoke_haiku.cpp)
@@ -624,8 +877,29 @@ if(KUMIKOKIT_BUILD_TESTS)
     target_link_libraries(haiku_threads_test PRIVATE kumikokit-core)
     add_test(NAME haiku_threads_test
              COMMAND "$<TARGET_FILE:haiku_threads_test>")
-    set_tests_properties(haiku_threads_test PROPERTIES
+    add_test(NAME haiku_quit_close_handler_test
+             COMMAND "$<TARGET_FILE:haiku_threads_test>" --quit-close-handler)
+    add_test(NAME haiku_quit_be_window_test
+             COMMAND "$<TARGET_FILE:haiku_threads_test>" --quit-be-window)
+    add_test(NAME haiku_quit_paint_test
+             COMMAND "$<TARGET_FILE:haiku_threads_test>" --quit-paint)
+    add_test(NAME haiku_quit_timer_test
+             COMMAND "$<TARGET_FILE:haiku_threads_test>" --quit-timer)
+    add_test(NAME haiku_quit_key_test
+             COMMAND "$<TARGET_FILE:haiku_threads_test>" --quit-key)
+    add_test(NAME haiku_close_last_window_test
+             COMMAND "$<TARGET_FILE:haiku_threads_test>" --close-last-window)
+    set_tests_properties(haiku_threads_test haiku_quit_close_handler_test
+      haiku_quit_be_window_test haiku_quit_paint_test
+      haiku_quit_timer_test haiku_quit_key_test
+      haiku_close_last_window_test PROPERTIES
       RESOURCE_LOCK window_display)
+    add_executable(haiku_drop_test tests/haiku_drop_test.cpp)
+    target_include_directories(haiku_drop_test PRIVATE src)
+    target_link_libraries(haiku_drop_test PRIVATE kumikokit-core)
+    add_test(NAME haiku_drop_test COMMAND "$<TARGET_FILE:haiku_drop_test>")
+    set_tests_properties(haiku_drop_test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK window_display)
     add_executable(native_metrics_test tests/native_metrics_test.cpp)
     target_link_libraries(native_metrics_test PRIVATE kumikokit-core)
     add_test(NAME native_metrics_test
@@ -665,6 +939,42 @@ if(KUMIKOKIT_BUILD_TESTS)
            COMMAND "$<TARGET_FILE:smoke_raster>"
              "${KUMIKOKIT_TEST_FONT}"
              "${CMAKE_CURRENT_BINARY_DIR}/smoke_raster.png")
+  add_test(NAME font_family_test
+           COMMAND "$<TARGET_FILE:font_family_test>" "${KUMIKOKIT_TEST_FONT}")
+  set_tests_properties(font_family_test PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK window_display)
+  add_test(NAME canvas_path_test
+           COMMAND "$<TARGET_FILE:canvas_path_test>")
+  set_tests_properties(canvas_path_test PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK window_display)
+  if(UNIX AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku"
+     AND FONTCONFIG_FOUND)
+    get_filename_component(_kumikokit_test_font_dir
+      "${KUMIKOKIT_TEST_FONT}" DIRECTORY)
+    set(_kumikokit_fc_conf
+      "${CMAKE_CURRENT_BINARY_DIR}/kumikokit-test-fontconfig.conf")
+    set(_kumikokit_fc_cache
+      "${CMAKE_CURRENT_BINARY_DIR}/kumikokit-test-fontconfig-cache")
+    file(MAKE_DIRECTORY "${_kumikokit_fc_cache}")
+    file(WRITE "${_kumikokit_fc_conf}"
+"<?xml version=\"1.0\"?>
+<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">
+<fontconfig>
+  <dir>${_kumikokit_test_font_dir}</dir>
+  <cachedir>${_kumikokit_fc_cache}</cachedir>
+</fontconfig>
+")
+    set_tests_properties(font_family_test PROPERTIES
+      ENVIRONMENT "FONTCONFIG_FILE=${_kumikokit_fc_conf}")
+  endif()
   add_test(NAME widgets_test COMMAND "$<TARGET_FILE:widgets_test>")
   set_tests_properties(widgets_test PROPERTIES RESOURCE_LOCK window_display)
+  add_test(NAME tab_stops_test COMMAND "$<TARGET_FILE:tab_stops_test>")
+  set_tests_properties(tab_stops_test PROPERTIES RESOURCE_LOCK window_display
+    TIMEOUT 60)
+  add_test(NAME run_background_test COMMAND "$<TARGET_FILE:run_background_test>")
+  set_tests_properties(run_background_test PROPERTIES RESOURCE_LOCK
+    window_display TIMEOUT 60)
+  add_test(NAME drop_test COMMAND "$<TARGET_FILE:drop_test>")
+  set_tests_properties(drop_test PROPERTIES TIMEOUT 60)
 endif()

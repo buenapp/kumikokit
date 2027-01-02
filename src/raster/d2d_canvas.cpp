@@ -45,8 +45,81 @@ std::wstring wide_of(std::string_view utf8) {
 // exact italic face.
 constexpr float kSyntheticSlant = 0.2f;
 
-bool has_exact_face(IDWriteFactory* dwrite, const wchar_t* family,
-                    DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style) {
+bool ascii_wide_iequals(std::wstring_view a, std::wstring_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    wchar_t ca = a[i];
+    wchar_t cb = b[i];
+    if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca - L'A' + L'a');
+    if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb - L'A' + L'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+std::wstring localized_family_name(IDWriteFontFamily* family) {
+  Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> names;
+  if (FAILED(family->GetFamilyNames(names.GetAddressOf()))) return {};
+  UINT32 count = names->GetCount();
+  if (count == 0) return {};
+  UINT32 chosen = 0;
+  BOOL found = FALSE;
+  if (SUCCEEDED(names->FindLocaleName(L"en-us", &chosen, &found)) &&
+      !found)
+    chosen = 0;
+  if (chosen >= count) chosen = 0;
+  UINT32 length = 0;
+  if (FAILED(names->GetStringLength(chosen, &length))) return {};
+  std::wstring value(length + 1, L'\0');
+  if (FAILED(names->GetString(chosen, value.data(), length + 1))) return {};
+  value.resize(length);
+  return value;
+}
+
+bool find_dwrite_family(IDWriteFactory* dwrite, std::wstring_view name,
+                        std::wstring* canonical) {
+  if (!dwrite || name.empty()) return false;
+  Microsoft::WRL::ComPtr<IDWriteFontCollection> collection;
+  if (FAILED(dwrite->GetSystemFontCollection(collection.GetAddressOf())))
+    return false;
+  std::wstring requested(name);
+  UINT32 index = 0;
+  BOOL exists = FALSE;
+  if (SUCCEEDED(collection->FindFamilyName(requested.c_str(), &index,
+                                           &exists)) &&
+      exists) {
+    Microsoft::WRL::ComPtr<IDWriteFontFamily> family;
+    if (FAILED(collection->GetFontFamily(index, family.GetAddressOf())))
+      return false;
+    std::wstring resolved = localized_family_name(family.Get());
+    if (canonical) *canonical =
+        resolved.empty() ? requested : std::move(resolved);
+    return true;
+  }
+  const UINT32 count = collection->GetFontFamilyCount();
+  for (UINT32 i = 0; i < count; ++i) {
+    Microsoft::WRL::ComPtr<IDWriteFontFamily> family;
+    if (FAILED(collection->GetFontFamily(i, family.GetAddressOf()))) continue;
+    Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> names;
+    if (FAILED(family->GetFamilyNames(names.GetAddressOf()))) continue;
+    const UINT32 name_count = names->GetCount();
+    for (UINT32 n = 0; n < name_count; ++n) {
+      UINT32 length = 0;
+      if (FAILED(names->GetStringLength(n, &length))) continue;
+      std::wstring value(length + 1, L'\0');
+      if (FAILED(names->GetString(n, value.data(), length + 1))) continue;
+      value.resize(length);
+      if (!ascii_wide_iequals(value, name)) continue;
+      if (canonical) *canonical = std::move(value);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool has_matching_face(IDWriteFactory* dwrite, const wchar_t* family,
+                       DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style,
+                       bool exact_weight) {
   Microsoft::WRL::ComPtr<IDWriteFontCollection> collection;
   if (FAILED(dwrite->GetSystemFontCollection(collection.GetAddressOf())))
     return false;
@@ -61,7 +134,8 @@ bool has_exact_face(IDWriteFactory* dwrite, const wchar_t* family,
   if (FAILED(font_family->GetFirstMatchingFont(
           weight, DWRITE_FONT_STRETCH_NORMAL, style, font.GetAddressOf())))
     return false;
-  return font->GetWeight() == weight && font->GetStyle() == style;
+  if (font->GetStyle() != style) return false;
+  return !exact_weight || font->GetWeight() == weight;
 }
 
 // Face metrics for the family DirectWrite will shape with, so baseline
@@ -99,13 +173,26 @@ bool create_dwrite_format(IDWriteFactory* dwrite, const FontSpec& font,
                           float px, DWriteFormatData* out) {
   if (!dwrite) return false;
   const wchar_t* family = font.monospace ? L"Consolas" : L"Segoe UI";
+  std::wstring resolved_family;
+  bool named_family = false;
+  if (!font.family.is_default()) {
+    for (const std::string& name : font.family.names()) {
+      const std::wstring wide = wide_of(name);
+      if (!wide.empty() &&
+          find_dwrite_family(dwrite, wide, &resolved_family)) {
+        family = resolved_family.c_str();
+        named_family = true;
+        break;
+      }
+    }
+  }
   const DWRITE_FONT_WEIGHT weight =
       font.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
   DWRITE_FONT_STYLE style =
       font.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
   DWriteFormatData tf;
   if (font.italic &&
-      !has_exact_face(dwrite, family, weight, style)) {
+      !has_matching_face(dwrite, family, weight, style, !named_family)) {
     // No real italic face: use the upright face and shear it while drawing.
     style = DWRITE_FONT_STYLE_NORMAL;
     tf.synthetic_italic = true;
@@ -164,11 +251,93 @@ bool dwrite_width(IDWriteFactory* dwrite, IDWriteTextFormat* format,
   return true;
 }
 
+Microsoft::WRL::ComPtr<ID2D1PathGeometry> create_path_geometry(
+    ID2D1Factory* factory, const raster::DeviceSpace& space,
+    const Path& path) {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ID2D1PathGeometry> geometry;
+  if (!factory ||
+      FAILED(factory->CreatePathGeometry(geometry.GetAddressOf())))
+    return {};
+  ComPtr<ID2D1GeometrySink> sink;
+  if (FAILED(geometry->Open(sink.GetAddressOf()))) return {};
+  sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+  auto map = [&](Point p) {
+    return D2D1::Point2F(
+        static_cast<float>(space.x(p.x, p.y)),
+        static_cast<float>(space.y(p.x, p.y)));
+  };
+  bool figure_open = false;
+  for (const Path::Step& step : path.steps()) {
+    switch (step.kind) {
+      case Path::Kind::Move:
+        if (figure_open) {
+          sink->EndFigure(D2D1_FIGURE_END_OPEN);
+          figure_open = false;
+        }
+        sink->BeginFigure(map(step.p0), D2D1_FIGURE_BEGIN_FILLED);
+        figure_open = true;
+        break;
+      case Path::Kind::Line:
+        if (!figure_open) return {};
+        sink->AddLine(map(step.p0));
+        break;
+      case Path::Kind::Cubic: {
+        if (!figure_open) return {};
+        D2D1_BEZIER_SEGMENT segment{};
+        segment.point1 = map(step.p0);
+        segment.point2 = map(step.p1);
+        segment.point3 = map(step.p2);
+        sink->AddBezier(segment);
+        break;
+      }
+      case Path::Kind::Close:
+        if (figure_open) {
+          sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+          figure_open = false;
+        }
+        break;
+    }
+  }
+  if (figure_open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+  if (FAILED(sink->Close())) return {};
+  return geometry;
+}
+
 }  // namespace
+
+namespace raster {
+
+bool d2d_font_family_installed(std::string_view name) {
+  if (name.empty()) return false;
+  Microsoft::WRL::ComPtr<IDWriteFactory> factory;
+  if (FAILED(DWriteCreateFactory(
+          DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+          reinterpret_cast<IUnknown**>(factory.GetAddressOf()))))
+    return false;
+  const std::wstring wide = wide_of(name);
+  if (wide.empty()) return false;
+  std::wstring canonical;
+  return find_dwrite_family(factory.Get(), wide, &canonical);
+}
+
+}  // namespace raster
 
 D2DCanvas::D2DCanvas() {
   D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
                     factory_.GetAddressOf());
+  if (factory_) {
+    D2D1_STROKE_STYLE_PROPERTIES props{};
+    props.startCap = D2D1_CAP_STYLE_FLAT;
+    props.endCap = D2D1_CAP_STYLE_FLAT;
+    props.dashCap = D2D1_CAP_STYLE_FLAT;
+    props.lineJoin = D2D1_LINE_JOIN_ROUND;
+    props.miterLimit = 10.0f;
+    props.dashStyle = D2D1_DASH_STYLE_SOLID;
+    props.dashOffset = 0.0f;
+    factory_->CreateStrokeStyle(&props, nullptr, 0,
+                                stroke_style_.GetAddressOf());
+  }
   DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                       reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()));
 }
@@ -230,7 +399,8 @@ const D2DCanvas::TextFormat* D2DCanvas::format_for(const FontSpec& font) {
   // hit-testing and carets agree with the glyphs that get drawn.
   const float px = raster::device_font_size(font.size, scale_);
   const auto key = std::make_tuple(static_cast<int>(px), font.bold,
-                                   font.monospace, font.italic);
+                                   font.monospace, font.italic,
+                                   font.family.id());
   auto it = formats_.find(key);
   if (it != formats_.end()) return &it->second;
 
@@ -367,6 +537,28 @@ void D2DCanvas::stroke_line(Point a, Point b, Color c, float width) {
                   D2D1::Point2F(rounded(bx), rounded(by)), br,
                   static_cast<float>(w));
   }
+}
+
+void D2DCanvas::fill_path(const Path& path, Color c) {
+  if (!rt_ || path.empty()) return;
+  const Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry =
+      create_path_geometry(factory_.Get(), space_, path);
+  if (!geometry) return;
+  ID2D1SolidColorBrush* b = brush(c);
+  if (b) rt_->FillGeometry(geometry.Get(), b);
+}
+
+void D2DCanvas::stroke_path(const Path& path, Color c, float width) {
+  if (!rt_ || path.empty() || !(width > 0.0f) || !stroke_style_) return;
+  double w = static_cast<double>(width) * space_.scale();
+  if (w < 1.0) w = 1.0;
+  const Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry =
+      create_path_geometry(factory_.Get(), space_, path);
+  if (!geometry) return;
+  ID2D1SolidColorBrush* b = brush(c);
+  if (b)
+    rt_->DrawGeometry(geometry.Get(), b, static_cast<float>(w),
+                      stroke_style_.Get());
 }
 
 void D2DCanvas::draw_text(std::string_view utf8, Point origin,
@@ -522,7 +714,8 @@ class DWriteMetrics {
   const DWriteFormatData* format_for(const FontSpec& font, float scale) {
     const float px = raster::device_font_size(font.size, scale);
     const auto key = std::make_tuple(static_cast<int>(px), font.bold,
-                                     font.monospace, font.italic);
+                                     font.monospace, font.italic,
+                                     font.family.id());
     auto it = formats_.find(key);
     if (it != formats_.end()) return &it->second;
     DWriteFormatData built;
@@ -533,7 +726,8 @@ class DWriteMetrics {
   std::mutex mu_;
   bool tried_ = false;
   Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
-  std::map<std::tuple<int, bool, bool, bool>, DWriteFormatData> formats_;
+  std::map<std::tuple<int, bool, bool, bool, uint32_t>, DWriteFormatData>
+      formats_;
 };
 
 DWriteMetrics& dwrite_metrics() {

@@ -69,6 +69,12 @@ class TextArea : public View, public IMETarget {
   void set_base_style(FontSpec font, std::optional<Color> color = std::nullopt);
   FontSpec base_font() const;
   std::optional<Color> base_color() const;
+  // Sets the tab stop width for laid out text (default 4). Values below 1
+  // are ignored; setting the same value does nothing. A new value relayouts
+  // paragraphs like a font change and keeps text, selection, caret, undo
+  // history, composition and the view position.
+  void set_tab_width(int width);
+  int tab_width() const;
 
   // Replaces the text and places the collapsed caret at its end.
   void set_text(std::string text);
@@ -126,6 +132,19 @@ class TextArea : public View, public IMETarget {
   Range selection() const;
   size_t caret() const;
   void select_all();
+  // Sets highlight ranges as UTF-8 byte offsets [begin, end) into text().
+  // Endpoints clamp to the text, inverted ranges normalize, and empty ranges
+  // are ignored; an endpoint inside a grapheme cluster maps to the start of
+  // that cluster. current is an index into ranges as passed (or -1) and uses
+  // the current-match theme color. Highlights draw behind the selection and
+  // text without needing focus; they are hidden while disabled or during an
+  // IME composition. Any text change clears them before on_changed, and
+  // set_text clears even when the text matches; font, width and theme changes
+  // keep them. Setting the same normalized list and current again does not
+  // repaint.
+  void set_highlights(std::vector<Range> ranges, int current = -1);
+  // Removes all highlights.
+  void clear_highlights();
   bool can_undo() const;
   bool can_redo() const;
   void undo();
@@ -133,6 +152,12 @@ class TextArea : public View, public IMETarget {
 
   // Test seam: defaults to Clipboard::instance().
   void set_clipboard(Clipboard* clipboard) { clipboard_ = clipboard; }
+
+  // Test seam: highlight byte-range visits and cluster measurements since
+  // the last reset.
+  size_t highlight_range_visits() const;
+  size_t highlight_cluster_measures() const;
+  void reset_highlight_counters();
 
   float scroll_offset() const;
   // Each logical line at least partly visible in the field, in order. An
@@ -196,6 +221,7 @@ class TextArea : public View, public IMETarget {
   struct Impl;
   struct Operation;
   void changed();
+  void relayout_keeping_view(const std::function<void()>& mutate);
   void finish_operation();
   void dispatch_notifications();
   void schedule_pending_dispatch();

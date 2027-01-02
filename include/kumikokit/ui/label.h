@@ -9,7 +9,9 @@
 namespace kumiko {
 
 // Static text: single-line by default, optionally word-wrapped. The theme
-// text color applies unless overridden; FontSpec carries size/bold/mono/italic.
+// text color applies unless overridden; FontSpec carries size/bold/mono/italic
+// and an optional font family.
+// A tab draws as space to the next stop using the default tab width of 4.
 class Label : public View {
  public:
   explicit Label(std::string text = {});
@@ -37,7 +39,8 @@ class Label : public View {
   std::string a11y_name() const override { return text_; }
 
  private:
-  void ensure_wrap_layout(float width, Color c) const;
+  bool has_tab() const { return text_.find('\t') != std::string::npos; }
+  void ensure_layout(float width, Color c) const;
 
   std::string text_;
   FontSpec font_{13};

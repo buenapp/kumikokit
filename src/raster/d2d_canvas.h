@@ -69,6 +69,8 @@ class D2DCanvas final : public Canvas {
   void save() override;
   void restore() override;
   void translate(Point d) override;
+  void fill_path(const Path& path, Color c) override;
+  void stroke_path(const Path& path, Color c, float width) override;
 
  private:
   struct TextFormat {
@@ -85,9 +87,10 @@ class D2DCanvas final : public Canvas {
 
   Microsoft::WRL::ComPtr<ID2D1Factory> factory_;
   Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> rt_;
+  Microsoft::WRL::ComPtr<ID2D1StrokeStyle> stroke_style_;
   Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
   Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
-  std::map<std::tuple<int, bool, bool, bool>, TextFormat> formats_;
+  std::map<std::tuple<int, bool, bool, bool, uint32_t>, TextFormat> formats_;
   std::vector<raster::DeviceSpace> saved_;
   raster::DeviceSpace space_;
   std::vector<uint8_t> image_scratch_;

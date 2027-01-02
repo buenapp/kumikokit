@@ -22,13 +22,17 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "../../core/app_loop.h"
+#include "../../core/drop_host.h"
+#include "../../core/drop_utils.h"
 #if KUMIKOKIT_MACOS_NATIVE_CANVAS
 #include "../../raster/cg_canvas.h"
 #else
@@ -40,6 +44,7 @@
 #include "kumikokit/ui/tree_row.h"
 #include "kumikokit/window.h"
 #include "../window_title.h"
+#include "macos_drop.h"
 
 namespace {
 
@@ -54,6 +59,7 @@ namespace {
 struct MacState {
   NSApplication* app = nil;
   std::atomic<int> window_count{0};
+  uint64_t next_window_id = 1;
 };
 
 MacState g;
@@ -136,6 +142,7 @@ void decode_utf8_chars(NSString* str, bool shift, bool filter_function_keys,
 }  // namespace
 
 class MacWindow;
+MacWindow* mac_window_by_id(uint64_t id);
 void mac_window_created(MacWindow* window);
 void mac_window_closed(MacWindow* window);
 void mac_window_activated(MacWindow* window);
@@ -223,11 +230,22 @@ extern "C" void kumiko_mac_a11y_set_post_hook_for_test(
   g_mac_a11y_post_hook_context = context;
 }
 
-@interface KumikoView : NSView <NSTextInputClient>
-- (instancetype)initWithOwner:(kumiko::MacWindow*)owner;
+@interface KumikoView : NSView <NSTextInputClient, NSDraggingDestination>
+- (instancetype)initWithOwner:(kumiko::MacWindow*)owner
+                     windowId:(uint64_t)windowId;
 - (void)detach;
 // NO once the owner has closed or been deleted.
 - (BOOL)attached;
+- (void)leaveDrag;
+- (NSDragOperation)dragUpdate:(id<NSDraggingInfo>)sender;
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender;
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender;
+- (void)draggingExited:(id<NSDraggingInfo>)sender;
+- (void)draggingEnded:(id<NSDraggingInfo>)sender;
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender;
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender;
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender;
+- (BOOL)wantsPeriodicDraggingUpdates;
 - (BOOL)performA11yAction:(uint64_t)id
                    action:(kumiko::a11y::Action)action
                     value:(NSString*)value
@@ -323,6 +341,7 @@ class MacWindow final : public Window {
 #if !KUMIKOKIT_MACOS_NATIVE_CANVAS
     canvas_->set_default_font_path(platform::default_ui_font_path());
 #endif
+    id_ = g.next_window_id++;
     w_ = desc.width;
     h_ = desc.height;
 
@@ -342,7 +361,7 @@ class MacWindow final : public Window {
     apply_title(platform::sanitize_window_title(desc.title));
     [win_ setColorSpace:[NSColorSpace sRGBColorSpace]];
 
-    view_ = [[KumikoView alloc] initWithOwner:this];
+    view_ = [[KumikoView alloc] initWithOwner:this windowId:id_];
     [win_ setContentView:view_];
     delegate_obj_ = [[KumikoWindowDelegate alloc] initWithOwner:this];
     [win_ setDelegate:delegate_obj_];
@@ -390,6 +409,24 @@ class MacWindow final : public Window {
 
   bool is_open() const { return win_ && !closed_; }
   NSWindow* native_window() const { return win_; }
+  uint64_t id() const { return id_; }
+
+  bool can_accept_drop() const {
+    if (!is_open()) return false;
+    if (![win_ isVisible]) return false;
+    if ([win_ attachedSheet] != nil) return false;
+    if (NSApp.modalWindow != nil && NSApp.modalWindow != win_) return false;
+    return true;
+  }
+
+  DropKind drag_update(const DragInfo& info) {
+    return delegate_.on_drag(info);
+  }
+  void drag_leave() { delegate_.on_drag_leave(); }
+  void drag_drop(const DropEvent& event) { delegate_.on_drop(event); }
+  bool drop_hooks(detail::DropHostHooks* out) {
+    return detail::drop_host_for(&delegate_, out);
+  }
 
   void invalidate() override { [view_ setNeedsDisplay:YES]; }
 
@@ -621,6 +658,7 @@ class MacWindow final : public Window {
   }
 
   WindowDelegate& delegate_;
+  uint64_t id_ = 0;
 #if KUMIKOKIT_MACOS_NATIVE_CANVAS
   const std::shared_ptr<CGCanvas> canvas_ = std::make_shared<CGCanvas>();
 #else
@@ -647,8 +685,14 @@ namespace {
 // Windows in most-recently-activated order. The global ui_scale follows
 // the back; closing it falls back to the next live window or main display.
 std::vector<MacWindow*> g_active_mac_windows;
+std::map<uint64_t, MacWindow*> g_mac_windows_by_id;
 
 }  // namespace
+
+MacWindow* mac_window_by_id(uint64_t id) {
+  const auto it = g_mac_windows_by_id.find(id);
+  return it != g_mac_windows_by_id.end() ? it->second : nullptr;
+}
 
 void mac_window_activated(MacWindow* window) {
   if (!window) return;
@@ -661,10 +705,13 @@ void mac_window_activated(MacWindow* window) {
 }
 
 void mac_window_created(MacWindow* window) {
+  if (window) g_mac_windows_by_id[window->id()] = window;
   mac_window_activated(window);
 }
 
 void mac_window_closed(MacWindow* window) {
+  if (!window) return;
+  g_mac_windows_by_id.erase(window->id());
   auto it = std::find(g_active_mac_windows.begin(),
                       g_active_mac_windows.end(), window);
   if (it == g_active_mac_windows.end()) return;
@@ -1130,6 +1177,10 @@ MacA11ySink& mac_a11y_sink() {
 
 @implementation KumikoView {
   kumiko::MacWindow* owner_;
+  uint64_t window_id_;
+  BOOL drag_open_;
+  kumiko::DropKind raw_kind_;
+  kumiko::Point raw_position_;
   NSMutableDictionary<NSNumber*, KumikoAXElement*>* a11y_elements_;
   NSMutableArray<KumikoAXElement*>* a11y_retired_recent_;
   NSMutableArray<KumikoAXElement*>* a11y_retired_previous_;
@@ -1144,10 +1195,15 @@ MacA11ySink& mac_a11y_sink() {
   KumikoKeyDownNote* active_key_down_;
 }
 
-- (instancetype)initWithOwner:(kumiko::MacWindow*)owner {
+- (instancetype)initWithOwner:(kumiko::MacWindow*)owner
+                     windowId:(uint64_t)windowId {
   self = [super initWithFrame:NSZeroRect];
   if (self) {
     owner_ = owner;
+    window_id_ = windowId;
+    drag_open_ = NO;
+    raw_kind_ = kumiko::DropKind::None;
+    raw_position_ = {};
     a11y_elements_ = [NSMutableDictionary dictionary];
     a11y_retired_recent_ = [NSMutableArray array];
     a11y_retired_previous_ = [NSMutableArray array];
@@ -1160,6 +1216,9 @@ MacA11ySink& mac_a11y_sink() {
     a11y_elements_stale_ = NO;
     a11y_elements_refreshing_ = NO;
     active_key_down_ = nullptr;
+    [self registerForDraggedTypes:@[
+      NSPasteboardTypeFileURL, NSPasteboardTypeString
+    ]];
   }
   return self;
 }
@@ -1168,9 +1227,208 @@ MacA11ySink& mac_a11y_sink() {
   [self invalidateAllA11yElements];
   if (owner_) kumiko::mac_a11y_sink().detach(self);
   owner_ = nullptr;
+  drag_open_ = NO;
+  raw_kind_ = kumiko::DropKind::None;
+  raw_position_ = {};
 }
 
 - (BOOL)attached { return owner_ != nullptr; }
+
+- (void)leaveDrag {
+  if (!drag_open_) return;
+  drag_open_ = NO;
+  raw_kind_ = kumiko::DropKind::None;
+  raw_position_ = {};
+  kumiko::MacWindow* owner = kumiko::mac_window_by_id(window_id_);
+  if (owner) owner->drag_leave();
+}
+
+- (BOOL)wantsPeriodicDraggingUpdates { return NO; }
+
+- (NSDragOperation)dragUpdate:(id<NSDraggingInfo>)sender {
+  NSPasteboard* pasteboard = [sender draggingPasteboard];
+  const bool files =
+      pasteboard &&
+      [pasteboard availableTypeFromArray:@[ NSPasteboardTypeFileURL ]] != nil;
+  const bool text =
+      pasteboard &&
+      [pasteboard availableTypeFromArray:@[ NSPasteboardTypeString ]] != nil;
+  if (!files && !text) {
+    [self leaveDrag];
+    return NSDragOperationNone;
+  }
+  if (([sender draggingSourceOperationMask] & NSDragOperationCopy) == 0) {
+    [self leaveDrag];
+    return NSDragOperationNone;
+  }
+  kumiko::MacWindow* owner = kumiko::mac_window_by_id(window_id_);
+  if (!owner || !owner->can_accept_drop()) {
+    [self leaveDrag];
+    return NSDragOperationNone;
+  }
+  const NSPoint point =
+      [self convertPoint:[sender draggingLocation] fromView:nil];
+  const kumiko::DragInfo info{
+      {static_cast<float>(point.x), static_cast<float>(point.y)}, files, text};
+  drag_open_ = YES;
+  raw_position_ = info.position;
+  const kumiko::DropKind kind = owner->drag_update(info);
+  owner = nullptr;
+  kumiko::MacWindow* live = kumiko::mac_window_by_id(window_id_);
+  if (!live) {
+    drag_open_ = NO;
+    raw_kind_ = kumiko::DropKind::None;
+    return NSDragOperationNone;
+  }
+  if (!live->can_accept_drop()) {
+    [self leaveDrag];
+    return NSDragOperationNone;
+  }
+  if (kind == kumiko::DropKind::Files || kind == kumiko::DropKind::Text) {
+    raw_kind_ = kind;
+    return NSDragOperationCopy;
+  }
+  raw_kind_ = kumiko::DropKind::None;
+  return NSDragOperationNone;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+  return [self dragUpdate:sender];
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+  return [self dragUpdate:sender];
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  [self leaveDrag];
+}
+
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  [self leaveDrag];
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+  if (([sender draggingSourceOperationMask] & NSDragOperationCopy) == 0) {
+    [self leaveDrag];
+    return NO;
+  }
+  if (!kumiko::mac_window_by_id(window_id_)) {
+    drag_open_ = NO;
+    raw_kind_ = kumiko::DropKind::None;
+    return NO;
+  }
+  if (!drag_open_) return NO;
+  return (raw_kind_ == kumiko::DropKind::Files ||
+          raw_kind_ == kumiko::DropKind::Text)
+             ? YES
+             : NO;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+  kumiko::MacWindow* owner = kumiko::mac_window_by_id(window_id_);
+  if (!owner) {
+    drag_open_ = NO;
+    raw_kind_ = kumiko::DropKind::None;
+    return NO;
+  }
+  if (!owner->can_accept_drop()) {
+    [self leaveDrag];
+    return NO;
+  }
+  if (([sender draggingSourceOperationMask] & NSDragOperationCopy) == 0) {
+    [self leaveDrag];
+    return NO;
+  }
+  const NSPoint point =
+      [self convertPoint:[sender draggingLocation] fromView:nil];
+  const kumiko::Point drop_position{static_cast<float>(point.x),
+                                    static_cast<float>(point.y)};
+  if (drop_position.x != raw_position_.x ||
+      drop_position.y != raw_position_.y) {
+    if ([self dragUpdate:sender] != NSDragOperationCopy) {
+      if (drag_open_) [self leaveDrag];
+      return NO;
+    }
+    owner = kumiko::mac_window_by_id(window_id_);
+    if (!owner) {
+      drag_open_ = NO;
+      raw_kind_ = kumiko::DropKind::None;
+      return NO;
+    }
+  }
+  if (!drag_open_ || (raw_kind_ != kumiko::DropKind::Files &&
+                      raw_kind_ != kumiko::DropKind::Text)) {
+    if (drag_open_) [self leaveDrag];
+    drag_open_ = NO;
+    raw_kind_ = kumiko::DropKind::None;
+    return NO;
+  }
+  kumiko::detail::DropHostHooks hooks;
+  const bool has_hooks = owner->drop_hooks(&hooks) && hooks.release;
+  kumiko::DropKind kind = raw_kind_;
+  uint64_t token = 0;
+  if (has_hooks) {
+    token = hooks.release(hooks.context, &kind);
+    if (!kumiko::mac_window_by_id(window_id_)) {
+      drag_open_ = NO;
+      raw_kind_ = kumiko::DropKind::None;
+      return NO;
+    }
+    if (!token ||
+        (kind != kumiko::DropKind::Files && kind != kumiko::DropKind::Text)) {
+      drag_open_ = NO;
+      raw_kind_ = kumiko::DropKind::None;
+      return NO;
+    }
+  }
+  drag_open_ = NO;
+  raw_kind_ = kumiko::DropKind::None;
+  kumiko::DropEvent event;
+  event.position = raw_position_;
+  event.kind = kind;
+  NSPasteboard* pasteboard = [sender draggingPasteboard];
+  bool ok = false;
+  if (kind == kumiko::DropKind::Files) {
+    NSArray* urls =
+        pasteboard
+            ? [pasteboard
+                  readObjectsForClasses:@[ [NSURL class] ]
+                                options:@{
+                                  NSPasteboardURLReadingFileURLsOnlyKey : @YES
+                                }]
+            : nil;
+    event.files =
+        kumiko::macos_drop::files_from_urls((NSArray<NSURL*>*)urls);
+    ok = !event.files.empty();
+  } else {
+    ok = kumiko::macos_drop::text_from_pasteboard(pasteboard, event.text);
+  }
+  if (!kumiko::mac_window_by_id(window_id_)) return NO;
+  if (!ok) {
+    if (has_hooks) {
+      if (hooks.fail) hooks.fail(hooks.context, token);
+    } else {
+      kumiko::MacWindow* live = kumiko::mac_window_by_id(window_id_);
+      if (live) live->drag_leave();
+    }
+    return NO;
+  }
+  if (has_hooks) {
+    if (!hooks.deliver) return NO;
+    return hooks.deliver(hooks.context, token, event) ? YES : NO;
+  }
+  kumiko::MacWindow* live = kumiko::mac_window_by_id(window_id_);
+  if (live) live->drag_drop(event);
+  return YES;
+}
+
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  [self leaveDrag];
+}
 
 - (id)a11yTopParent {
   id ancestor = NSAccessibilityUnignoredAncestor(self);
@@ -1759,9 +2017,10 @@ MacA11ySink& mac_a11y_sink() {
 
 @implementation KumikoMenuTarget
 - (void)menuAction:(NSMenuItem*)sender {
-  kumiko::MenuHandler& handler = kumiko::app_menu_handler();
-  if (handler)
-    handler(static_cast<int>([[sender representedObject] intValue]));
+  const int id = static_cast<int>([[sender representedObject] intValue]);
+  // The handler may replace the menu bar or close its window.
+  kumiko::MenuHandler handler = kumiko::app_menu_handler();
+  if (handler) handler(id);
 }
 @end
 

@@ -62,6 +62,8 @@ class Blend2DCanvas final : public Canvas {
   void save() override;
   void restore() override;
   void translate(Point d) override;
+  void fill_path(const Path& path, Color c) override;
+  void stroke_path(const Path& path, Color c, float width) override;
 
  private:
   // `scale` is the device scale glyphs are rasterized at: text is drawn
@@ -70,8 +72,10 @@ class Blend2DCanvas final : public Canvas {
     BLFont font;
     bool synthetic_italic = false;
   };
+  PreparedFont default_font_for(const FontSpec& font, double scale);
   PreparedFont font_for(const FontSpec& font, double scale);
-  const BLFontFace* face_for(const FontSpec& font, bool* synthetic_italic);
+  const BLFontFace* default_face_for(const FontSpec& font,
+                                     bool* synthetic_italic);
 
   BLImage image_;
   int width_px_ = 0;

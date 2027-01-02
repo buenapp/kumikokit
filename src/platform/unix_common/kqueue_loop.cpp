@@ -6,7 +6,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "../../core/app_loop.h"
@@ -55,7 +57,7 @@ bool wait_readable(int fd, int other_fd,
   return n > 0 && !(event.flags & EV_ERROR);
 }
 
-int run_unix_loop(const UnixLoopHandlers& handlers) {
+int run_unix_loop(UnixLoopHandlers& handlers) {
   const int kq = kqueue();
   if (kq < 0) return 1;
   WakePipe& wake = wake_pipe();
@@ -78,13 +80,29 @@ int run_unix_loop(const UnixLoopHandlers& handlers) {
   });
 
   std::vector<struct kevent> changes;
-  changes.reserve(4);
+  changes.reserve(16);
   EV_SET(&changes.emplace_back(), handlers.platform_fd, EVFILT_READ, EV_ADD, 0,
          0, nullptr);
   EV_SET(&changes.emplace_back(), wake.read_fd(), EVFILT_READ,
          EV_ADD | EV_CLEAR, 0, 0, nullptr);
 
-  struct kevent events[8];
+  struct ExtraWatch {
+    bool read = false;
+    bool write = false;
+  };
+  std::map<int, ExtraWatch> active_extra;
+  handlers.forget_extra_fd = [&](int fd) {
+    active_extra.erase(fd);
+    changes.erase(
+        std::remove_if(changes.begin(), changes.end(),
+                       [fd](const struct kevent& ev) {
+                         return ev.filter != EVFILT_TIMER &&
+                                static_cast<int>(ev.ident) == fd;
+                       }),
+        changes.end());
+  };
+
+  struct kevent events[16];
   int result = 0;
 
   // Flush work queued before the loop came up.
@@ -93,6 +111,44 @@ int run_unix_loop(const UnixLoopHandlers& handlers) {
   while (true) {
     handlers.drain_platform();
     if (handlers.quit_requested()) break;
+
+    // Stage dynamic descriptor changes into the same kevent() wait.
+    if (handlers.collect_extra_fds) {
+      std::vector<UnixLoopFdWatch> desired;
+      handlers.collect_extra_fds(desired);
+      std::map<int, ExtraWatch> next;
+      for (const UnixLoopFdWatch& watch : desired) {
+        if (watch.fd < 0 || watch.fd == handlers.platform_fd ||
+            watch.fd == wake.read_fd() || (!watch.read && !watch.write))
+          continue;
+        ExtraWatch& entry = next[watch.fd];
+        entry.read = entry.read || watch.read;
+        entry.write = entry.write || watch.write;
+      }
+      for (const auto& [fd, old] : active_extra) {
+        const auto it = next.find(fd);
+        const bool want_read = it != next.end() && it->second.read;
+        const bool want_write = it != next.end() && it->second.write;
+        if (old.read && !want_read)
+          EV_SET(&changes.emplace_back(), fd, EVFILT_READ, EV_DELETE, 0, 0,
+                 nullptr);
+        if (old.write && !want_write)
+          EV_SET(&changes.emplace_back(), fd, EVFILT_WRITE, EV_DELETE, 0, 0,
+                 nullptr);
+      }
+      for (const auto& [fd, current] : next) {
+        const auto it = active_extra.find(fd);
+        const bool old_read = it != active_extra.end() && it->second.read;
+        const bool old_write = it != active_extra.end() && it->second.write;
+        if (current.read && !old_read)
+          EV_SET(&changes.emplace_back(), fd, EVFILT_READ, EV_ADD, 0, 0,
+                 nullptr);
+        if (current.write && !old_write)
+          EV_SET(&changes.emplace_back(), fd, EVFILT_WRITE, EV_ADD, 0, 0,
+                 nullptr);
+      }
+      active_extra = std::move(next);
+    }
 
     if (timer_changed) {
       timer_changed = false;
@@ -114,7 +170,7 @@ int run_unix_loop(const UnixLoopHandlers& handlers) {
     }
 
     const int n = kevent(kq, changes.data(), static_cast<int>(changes.size()),
-                         events, 8, nullptr);
+                         events, 16, nullptr);
     changes.clear();
     if (n < 0) {
       if (errno == EINTR) continue;
@@ -122,6 +178,7 @@ int run_unix_loop(const UnixLoopHandlers& handlers) {
       break;
     }
     bool rejected = false;
+    std::map<int, ExtraWatch> ready_extra;
     for (int i = 0; i < n; ++i) {
       const struct kevent& ev = events[i];
       if (ev.flags & EV_ERROR) {
@@ -136,6 +193,14 @@ int run_unix_loop(const UnixLoopHandlers& handlers) {
                  static_cast<int>(ev.ident) == wake.read_fd()) {
         wake.drain();
         detail::loop_core().run_pending();
+      } else if (ev.filter == EVFILT_READ || ev.filter == EVFILT_WRITE) {
+        const int fd = static_cast<int>(ev.ident);
+        if (active_extra.find(fd) != active_extra.end()) {
+          if (ev.filter == EVFILT_READ)
+            ready_extra[fd].read = true;
+          else
+            ready_extra[fd].write = true;
+        }
       }
       // Platform readiness is served by the drain at the top of the loop.
     }
@@ -143,8 +208,15 @@ int run_unix_loop(const UnixLoopHandlers& handlers) {
       result = 1;
       break;
     }
+    if (handlers.extra_fd_ready) {
+      for (const auto& [fd, ready] : ready_extra) {
+        if (active_extra.find(fd) == active_extra.end()) continue;
+        handlers.extra_fd_ready(fd, ready.read, ready.write);
+      }
+    }
   }
 
+  handlers.forget_extra_fd = {};
   detail::install_loop_hooks({});
   wake.close();
   close(kq);

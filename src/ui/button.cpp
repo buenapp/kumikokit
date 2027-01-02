@@ -2,6 +2,7 @@
 
 #include "kumikokit/canvas.h"
 #include "kumikokit/events.h"
+#include "kumikokit/measure.h"
 #include "kumikokit/theme.h"
 #include "kumikokit/ui/root_view.h"
 #include "widget_style.h"
@@ -10,6 +11,9 @@ namespace kumiko {
 
 namespace {
 constexpr float kFontSize = 12;
+constexpr FontSpec kLabelFont{kFontSize};
+constexpr float kPadX = 12.0f;
+constexpr float kPadY = 5.0f;
 }  // namespace
 
 Button::Button(std::string label) : label_(std::move(label)) {}
@@ -27,6 +31,12 @@ void Button::set_enabled(bool enabled) {
   if (!enabled_) hovered_ = pressed_ = false;
   a11y::notify(*this, a11y::Change::Enabled);
   invalidate();
+}
+
+Size Button::preferred_size() const {
+  if (label_.empty()) return {2.0f * kPadX, 2.0f * kPadY};
+  return {measure_ui_text(label_, kLabelFont) + 2.0f * kPadX,
+          ui_line_height(kLabelFont) + 2.0f * kPadY};
 }
 
 void Button::click() {
@@ -94,9 +104,9 @@ void Button::on_paint(Canvas& canvas) {
   const bool focused = root() && root()->focused() == this;
   widget_style::paint_button(canvas, {0, 0, s.w, s.h}, enabled_, hovered_,
                              pressed_, focused, default_);
-  const float tw = canvas.measure_text(label_, kFontSize);
+  const float tw = canvas.measure_text(label_, kLabelFont);
   const float baseline = s.h / 2 + kFontSize * 0.35f;
-  canvas.draw_text(label_, {(s.w - tw) / 2, baseline}, FontSpec{kFontSize},
+  canvas.draw_text(label_, {(s.w - tw) / 2, baseline}, kLabelFont,
                    enabled_ ? theme.text : theme.text_disabled);
 }
 

@@ -64,6 +64,8 @@ class HaikuCanvas final : public Canvas {
   void save() override;
   void restore() override;
   void translate(Point d) override;
+  void fill_path(const Path& path, Color c) override;
+  void stroke_path(const Path& path, Color c, float width) override;
 
  private:
   struct TextFont {
@@ -80,7 +82,7 @@ class HaikuCanvas final : public Canvas {
 
   BBitmap* bitmap_ = nullptr;
   BView* view_ = nullptr;
-  std::map<std::tuple<int, bool, bool, bool>, TextFont> fonts_;
+  std::map<std::tuple<int, bool, bool, bool, uint32_t>, TextFont> fonts_;
   std::vector<raster::DeviceSpace> saved_;
   raster::DeviceSpace space_;
   int width_px_ = 0;

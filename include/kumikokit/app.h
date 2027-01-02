@@ -14,6 +14,8 @@ class Widget;
 // closes on platforms where that implies quit). Returns the exit code.
 int run();
 
+// Ends the event loop without asking the windows to close, so close request
+// handlers are not called and cannot refuse.
 void quit();
 
 namespace app {

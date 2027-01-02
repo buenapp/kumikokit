@@ -11,6 +11,12 @@
 #include <windowsx.h>
 
 #include <imm.h>
+#include <objbase.h>
+#include <ole2.h>
+#include <shellapi.h>
+#include <shlguid.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -19,9 +25,11 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "../../core/app_loop.h"
+#include "../../core/drop_host.h"
 #if KUMIKOKIT_WIN32_NATIVE_CANVAS
 #include "../../raster/d2d_canvas.h"
 #else
@@ -38,6 +46,7 @@
 #include "platform/window_title.h"
 
 #include "win32_a11y.h"
+#include "win32_drop.h"
 
 namespace kumiko {
 namespace {
@@ -121,6 +130,15 @@ std::wstring wide_of(std::string_view u) {
   return out;
 }
 
+std::wstring block_reason_wide(std::string_view reason) {
+  std::wstring out = wide_of(platform::sanitize_window_title(reason));
+  if (out.size() >= MAX_STR_BLOCKREASON) {
+    out.resize(MAX_STR_BLOCKREASON - 1);
+    if (out.back() >= 0xD800 && out.back() <= 0xDBFF) out.pop_back();
+  }
+  return out;
+}
+
 uint32_t map_vk(WPARAM vk) {
   switch (vk) {
     case VK_BACK: return kKeyBackspace;
@@ -163,6 +181,385 @@ RECT window_rect_for(int width, int height, UINT dpi, DWORD style,
   AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi);
   return rc;
 }
+
+bool ensure_ole_apartment() {
+  static const bool entered = [] {
+    if (SUCCEEDED(OleInitialize(nullptr))) return true;
+    OutputDebugStringW(
+        L"kumikokit: drag and drop is off because the UI thread is in COM's "
+        L"multithreaded apartment; initialize it with "
+        L"COINIT_APARTMENTTHREADED.\n");
+    return false;
+  }();
+  return entered;
+}
+
+struct Win32DropState {
+  HWND hwnd = nullptr;
+  WindowDelegate* delegate = nullptr;
+  float scale = 1.0f;
+  bool open = false;
+  bool drag_seen = false;
+  bool drag_active = false;
+};
+
+class Win32DropTarget;
+
+std::map<HWND, Win32DropTarget*> g_drop_targets;
+
+class Win32DropTarget final : public IDropTarget {
+ public:
+  explicit Win32DropTarget(std::shared_ptr<Win32DropState> state)
+      : state_(std::move(state)) {
+    if (FAILED(CoCreateInstance(CLSID_DragDropHelper, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                __uuidof(IDropTargetHelper),
+                                reinterpret_cast<void**>(&helper_))))
+      helper_ = nullptr;
+  }
+
+  ~Win32DropTarget() {
+    if (helper_) {
+      if (helper_entered_) helper_->DragLeave();
+      helper_->Release();
+    }
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&refs_));
+  }
+
+  ULONG STDMETHODCALLTYPE Release() override {
+    const LONG left = InterlockedDecrement(&refs_);
+    if (left == 0) delete this;
+    return static_cast<ULONG>(left);
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+                                           void** out) override {
+    if (!out) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IDropTarget)) {
+      *out = static_cast<IDropTarget*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD,
+                                      POINTL pt, DWORD* effect) override {
+    if (!effect) return E_POINTER;
+    const DWORD allowed = *effect;
+    *effect = DROPEFFECT_NONE;
+    auto state = state_;
+    if (!state) return S_OK;
+    if (state->drag_seen) end_drag(true);
+    if (!can_receive(*state) || !data ||
+        (allowed & DROPEFFECT_COPY) == 0)
+      return S_OK;
+    bool files = false;
+    bool text = false;
+    if (!available_formats(data, &files, &text)) return S_OK;
+    formats_files_ = files;
+    formats_text_ = text;
+    Point local;
+    if (!point_to_logical(*state, pt, &local)) return S_OK;
+    WindowDelegate* delegate = state->delegate;
+    if (!delegate) return S_OK;
+    state->drag_seen = true;
+    state->drag_active = true;
+    const DropKind kind = delegate->on_drag({local, files, text});
+    if (!state->open) return S_OK;
+    if (!can_receive(*state)) {
+      end_drag(true);
+      return S_OK;
+    }
+    last_kind_ =
+        (kind == DropKind::Files || kind == DropKind::Text) ? kind
+                                                             : DropKind::None;
+    last_position_ = local;
+    state->drag_active = last_kind_ != DropKind::None;
+    *effect = last_kind_ != DropKind::None ? DROPEFFECT_COPY
+                                           : DROPEFFECT_NONE;
+    if (helper_) {
+      POINT screen{pt.x, pt.y};
+      if (SUCCEEDED(helper_->DragEnter(state->hwnd, data, &screen,
+                                       *effect)))
+        helper_entered_ = true;
+    }
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL pt,
+                                     DWORD* effect) override {
+    if (!effect) return E_POINTER;
+    const DWORD allowed = *effect;
+    *effect = DROPEFFECT_NONE;
+    auto state = state_;
+    if (!state || !state->open) return S_OK;
+    if (!can_receive(*state) || (allowed & DROPEFFECT_COPY) == 0 ||
+        (!formats_files_ && !formats_text_) || !state->drag_seen) {
+      end_drag(true);
+      return S_OK;
+    }
+    Point local;
+    if (!point_to_logical(*state, pt, &local)) return S_OK;
+    WindowDelegate* delegate = state->delegate;
+    if (!delegate) return S_OK;
+    state->drag_active = true;
+    const DropKind kind = delegate->on_drag(
+        {local, formats_files_, formats_text_});
+    if (!state->open) return S_OK;
+    if (!can_receive(*state)) {
+      end_drag(true);
+      return S_OK;
+    }
+    last_kind_ =
+        (kind == DropKind::Files || kind == DropKind::Text) ? kind
+                                                             : DropKind::None;
+    last_position_ = local;
+    state->drag_active = last_kind_ != DropKind::None;
+    *effect = last_kind_ != DropKind::None ? DROPEFFECT_COPY
+                                           : DROPEFFECT_NONE;
+    if (helper_ && helper_entered_) {
+      POINT screen{pt.x, pt.y};
+      helper_->DragOver(&screen, *effect);
+    }
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE DragLeave() override {
+    auto state = state_;
+    if (!state || !state->open) return S_OK;
+    end_drag(true);
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD, POINTL pt,
+                                 DWORD* effect) override {
+    if (!effect) return E_POINTER;
+    const DWORD allowed = *effect;
+    *effect = DROPEFFECT_NONE;
+    auto state = state_;
+    if (!state || !state->open) return S_OK;
+    if (!can_receive(*state) || !data ||
+        (allowed & DROPEFFECT_COPY) == 0) {
+      end_drag(true);
+      return S_OK;
+    }
+    WindowDelegate* delegate = state->delegate;
+    if (!delegate) {
+      end_drag(true);
+      return S_OK;
+    }
+    Point local;
+    if (!point_to_logical(*state, pt, &local)) {
+      end_drag(true);
+      return S_OK;
+    }
+    if (!formats_files_ && !formats_text_) {
+      end_drag(true);
+      return S_OK;
+    }
+    if (local.x != last_position_.x || local.y != last_position_.y) {
+      const DropKind asked = delegate->on_drag(
+          {local, formats_files_, formats_text_});
+      if (!state->open) return S_OK;
+      if (!can_receive(*state)) {
+        end_drag(true);
+        return S_OK;
+      }
+      last_kind_ = (asked == DropKind::Files || asked == DropKind::Text)
+                       ? asked
+                       : DropKind::None;
+      last_position_ = local;
+    }
+    if (last_kind_ != DropKind::Files && last_kind_ != DropKind::Text) {
+      finish_helper(data, pt, DROPEFFECT_NONE);
+      end_drag(true);
+      return S_OK;
+    }
+    detail::DropHostHooks hooks;
+    const bool has_hooks =
+        detail::drop_host_for(delegate, &hooks) && hooks.release;
+    DropKind kind = last_kind_;
+    uint64_t token = 0;
+    if (has_hooks) {
+      token = hooks.release(hooks.context, &kind);
+      if (!state->open) return S_OK;
+      if (!token ||
+          (kind != DropKind::Files && kind != DropKind::Text)) {
+        state->drag_seen = false;
+        state->drag_active = false;
+        last_kind_ = DropKind::None;
+        formats_files_ = false;
+        formats_text_ = false;
+        finish_helper(data, pt, DROPEFFECT_NONE);
+        return S_OK;
+      }
+    }
+    state->drag_seen = false;
+    state->drag_active = false;
+    last_kind_ = DropKind::None;
+    formats_files_ = false;
+    formats_text_ = false;
+    DropEvent event;
+    event.position = last_position_;
+    event.kind = kind;
+    bool ok = false;
+    FORMATETC format{};
+    format.cfFormat =
+        static_cast<CLIPFORMAT>(kind == DropKind::Files ? CF_HDROP
+                                                        : CF_UNICODETEXT);
+    format.dwAspect = DVASPECT_CONTENT;
+    format.lindex = -1;
+    format.tymed = TYMED_HGLOBAL;
+    STGMEDIUM medium{};
+    const HRESULT hr = data->GetData(&format, &medium);
+    if (SUCCEEDED(hr)) {
+      if (medium.tymed == TYMED_HGLOBAL && medium.hGlobal) {
+        if (kind == DropKind::Files) {
+          event.files = win32_drop::files_from_hdrop(medium.hGlobal);
+          ok = !event.files.empty();
+        } else {
+          ok = win32_drop::text_from_hglobal(medium.hGlobal, event.text);
+        }
+      }
+      ReleaseStgMedium(&medium);
+    }
+    if (!state->open) return S_OK;
+    if (!ok) {
+      finish_helper(data, pt, DROPEFFECT_NONE);
+      if (has_hooks) {
+        if (hooks.fail) hooks.fail(hooks.context, token);
+      } else {
+        delegate->on_drag_leave();
+      }
+      return S_OK;
+    }
+    *effect = DROPEFFECT_COPY;
+    finish_helper(data, pt, *effect);
+    if (!state->open) return S_OK;
+    if (has_hooks) {
+      if (hooks.deliver) hooks.deliver(hooks.context, token, event);
+    } else {
+      delegate->on_drop(event);
+    }
+    return S_OK;
+  }
+
+  // Called before the window is destroyed: no callbacks, and the object
+  // stays safe for references held elsewhere.
+  void window_closing() {
+    AddRef();
+    if (helper_ && helper_entered_) {
+      helper_->DragLeave();
+      helper_entered_ = false;
+    }
+    auto state = state_;
+    if (state) {
+      state->drag_seen = false;
+      state->drag_active = false;
+    }
+    Release();
+  }
+
+  void detach() {
+    auto state = state_;
+    if (state) {
+      state->open = false;
+      state->drag_seen = false;
+      state->drag_active = false;
+      state->delegate = nullptr;
+      state->hwnd = nullptr;
+    }
+    if (helper_) {
+      if (helper_entered_) {
+        helper_->DragLeave();
+        helper_entered_ = false;
+      }
+      helper_->Release();
+      helper_ = nullptr;
+    }
+    last_kind_ = DropKind::None;
+    formats_files_ = false;
+    formats_text_ = false;
+  }
+
+ private:
+  static bool available_formats(IDataObject* data, bool* files,
+                                bool* text) {
+    *files = false;
+    *text = false;
+    if (!data) return false;
+    FORMATETC format{};
+    format.dwAspect = DVASPECT_CONTENT;
+    format.lindex = -1;
+    format.tymed = TYMED_HGLOBAL;
+    format.cfFormat = static_cast<CLIPFORMAT>(CF_HDROP);
+    *files = data->QueryGetData(&format) == S_OK;
+    format.cfFormat = static_cast<CLIPFORMAT>(CF_UNICODETEXT);
+    *text = data->QueryGetData(&format) == S_OK;
+    return *files || *text;
+  }
+
+  static bool can_receive(const Win32DropState& state) {
+    return state.open && state.hwnd && IsWindow(state.hwnd) &&
+           IsWindowVisible(state.hwnd) && IsWindowEnabled(state.hwnd);
+  }
+
+  static bool point_to_logical(const Win32DropState& state, POINTL pt,
+                               Point* out) {
+    if (!state.hwnd || !out) return false;
+    POINT point{pt.x, pt.y};
+    if (!ScreenToClient(state.hwnd, &point)) return false;
+    const float scale = state.scale > 0.0f ? state.scale : 1.0f;
+    *out = {static_cast<float>(point.x) / scale,
+            static_cast<float>(point.y) / scale};
+    return true;
+  }
+
+  void end_drag(bool notify) {
+    auto state = state_;
+    const bool had_drag = state && state->drag_seen;
+    if (state) {
+      state->drag_seen = false;
+      state->drag_active = false;
+    }
+    last_kind_ = DropKind::None;
+    formats_files_ = false;
+    formats_text_ = false;
+    if (helper_ && helper_entered_) {
+      helper_->DragLeave();
+      helper_entered_ = false;
+    }
+    if (notify && had_drag && state && state->open && state->delegate) {
+      WindowDelegate* delegate = state->delegate;
+      delegate->on_drag_leave();
+    }
+  }
+
+  void finish_helper(IDataObject* data, POINTL pt, DWORD effect) {
+    if (!helper_ || !helper_entered_) return;
+    if (data) {
+      POINT screen{pt.x, pt.y};
+      helper_->Drop(data, &screen, effect);
+    } else {
+      helper_->DragLeave();
+    }
+    helper_entered_ = false;
+  }
+
+  LONG refs_ = 1;
+  std::shared_ptr<Win32DropState> state_;
+  IDropTargetHelper* helper_ = nullptr;
+  bool helper_entered_ = false;
+  bool formats_files_ = false;
+  bool formats_text_ = false;
+  DropKind last_kind_ = DropKind::None;
+  Point last_position_{};
+};
 
 class Win32Window;
 void win32_window_created(Win32Window* window);
@@ -226,6 +623,7 @@ class Win32Window final : public Window {
         win32_window_created(this);
       }
       apply_icon(desc);
+      setup_drop();
       return;
     }
     const RECT rc = window_rect_for(desc.width, desc.height,
@@ -240,10 +638,15 @@ class Win32Window final : public Window {
       win32_window_created(this);
     }
     apply_icon(desc);
+    setup_drop();
   }
 
   ~Win32Window() override {
-    if (hwnd_) DestroyWindow(hwnd_);
+    const HWND hwnd = hwnd_;
+    if (hwnd && owns(hwnd)) {
+      if (drop_target_) drop_target_->window_closing();
+      if (owns(hwnd)) DestroyWindow(hwnd);
+    }
     win32_window_closed(this);
     release_owner();
     if (menu_bar_) DestroyMenu(menu_bar_);  // SetMenu menus are not freed
@@ -277,7 +680,12 @@ class Win32Window final : public Window {
     UpdateWindow(hwnd);
   }
 
-  void close() override { DestroyWindow(hwnd_); }
+  void close() override {
+    const HWND hwnd = hwnd_;
+    if (!hwnd || !owns(hwnd)) return;
+    if (drop_target_) drop_target_->window_closing();
+    if (owns(hwnd)) DestroyWindow(hwnd);
+  }
 
   void invalidate() override {
     // A null handle would repaint every window on the desktop.
@@ -517,6 +925,7 @@ class Win32Window final : public Window {
 
       case WM_DPICHANGED: {
         scale_ = LOWORD(wp) / 96.0f;
+        if (drop_state_) drop_state_->scale = scale_;
         win32_window_scale_changed(this);
         auto* suggested = reinterpret_cast<RECT*>(lp);
         SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
@@ -613,19 +1022,55 @@ class Win32Window final : public Window {
         return 0;
 
       case WM_COMMAND:
-        // Menu command (HIWORD==0): dispatch the item id.
-        if (HIWORD(wp) == 0 && menu_handler_)
-          menu_handler_(static_cast<int>(LOWORD(wp)));
+        // Menu command (HIWORD==0): dispatch the item id. The handler may
+        // replace the menu bar or close this window.
+        if (HIWORD(wp) == 0) {
+          const int id = static_cast<int>(LOWORD(wp));
+          if (MenuHandler handler = menu_handler_) handler(id);
+        }
         return 0;
+
+      case WM_QUERYENDSESSION: {
+        if (embed_) break;
+        const HWND hwnd = hwnd_;
+        const bool allow = delegate_.on_session_end_requested();
+        if (!owns(hwnd)) return TRUE;
+        if (allow) {
+          ShutdownBlockReasonDestroy(hwnd);
+          return TRUE;
+        }
+        const std::string reason = delegate_.session_end_block_reason();
+        if (!owns(hwnd)) return TRUE;
+        const std::wstring wide = block_reason_wide(reason);
+        if (wide.empty()) {
+          ShutdownBlockReasonDestroy(hwnd);
+        } else {
+          ShutdownBlockReasonCreate(hwnd, wide.c_str());
+        }
+        return FALSE;
+      }
+
+      case WM_ENDSESSION: {
+        if (embed_) break;
+        const HWND hwnd = hwnd_;
+        ShutdownBlockReasonDestroy(hwnd);
+        if (wp) delegate_.on_session_ending();
+        return 0;
+      }
 
       case WM_CLOSE: {
         const HWND hwnd = hwnd_;
         // The delegate may have deleted the window while answering.
-        if (delegate_.on_close_requested() && owns(hwnd)) DestroyWindow(hwnd);
+        if (delegate_.on_close_requested() && owns(hwnd)) {
+          if (drop_target_) drop_target_->window_closing();
+          if (owns(hwnd)) DestroyWindow(hwnd);
+        }
         return 0;
       }
 
       case WM_DESTROY:
+        detach_drop_target();
+        ShutdownBlockReasonDestroy(hwnd_);
         win32_window_closed(this);
         a11y_window_destroyed(hwnd_);
         hwnd_ = nullptr;
@@ -666,6 +1111,39 @@ class Win32Window final : public Window {
     delegate_.on_mouse({kind,
                         {x / scale_, y / scale_},
                         button, 0, click_count});
+  }
+
+  void setup_drop() {
+    if (!hwnd_ || embed_) return;
+    drop_state_ = std::make_shared<Win32DropState>();
+    drop_state_->hwnd = hwnd_;
+    drop_state_->delegate = &delegate_;
+    drop_state_->scale = scale_;
+    drop_state_->open = true;
+    if (!ensure_ole_apartment()) return;
+    auto* target = new Win32DropTarget(drop_state_);
+    if (SUCCEEDED(RegisterDragDrop(hwnd_, target))) {
+      drop_target_ = target;
+      g_drop_targets[hwnd_] = target;
+    } else {
+      target->Release();
+    }
+  }
+
+  void detach_drop_target() {
+    if (drop_state_) {
+      drop_state_->open = false;
+      drop_state_->drag_seen = false;
+      drop_state_->drag_active = false;
+      drop_state_->delegate = nullptr;
+      drop_state_->hwnd = nullptr;
+    }
+    if (!drop_target_) return;
+    if (hwnd_) RevokeDragDrop(hwnd_);
+    g_drop_targets.erase(hwnd_);
+    drop_target_->detach();
+    drop_target_->Release();
+    drop_target_ = nullptr;
   }
 
   void release_owner() {
@@ -746,6 +1224,8 @@ class Win32Window final : public Window {
       std::make_shared<Blend2DCanvas>();
   std::vector<uint8_t> present_scratch_;
 #endif
+  std::shared_ptr<Win32DropState> drop_state_;
+  Win32DropTarget* drop_target_ = nullptr;
   float scale_ = 1.0f;
   bool embed_ = false;
   bool tracking_leave_ = false;
@@ -822,6 +1302,17 @@ class Win32EmbedView final : public platform::win32::EmbedView {
 };
 
 }  // namespace
+
+namespace win32_drop {
+
+IDropTarget* target_for_test(HWND hwnd) {
+  const auto it = g_drop_targets.find(hwnd);
+  if (it == g_drop_targets.end() || !it->second) return nullptr;
+  it->second->AddRef();
+  return it->second;
+}
+
+}  // namespace win32_drop
 
 std::unique_ptr<Window> Window::create(const WindowDesc& desc,
                                        WindowDelegate& delegate) {

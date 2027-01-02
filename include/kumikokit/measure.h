@@ -26,9 +26,10 @@ void set_ui_text_measurer(TextMeasurer* measurer);
 
 // Text metrics outside paint frames (layout, hit-testing, caret placement),
 // using the same platform UI font faces and device-size rounding that
-// Canvas draws with. The native platform service, or the Blend2D fallback
-// when native metrics are unavailable or disabled, is installed by the
-// raster layer itself and does not depend on a window or canvas lifetime.
+// Canvas draws with, including named font family resolution and the Blend2D
+// default-face glyph fallback. The native platform service, or the Blend2D
+// fallback when native metrics are unavailable or disabled, is installed by
+// the raster layer itself and does not depend on a window or canvas lifetime.
 // Safe to call before the first window, after any window closes, and from
 // any thread. Exception: on Haiku the native BFont service needs the
 // BApplication object that the first Window::create makes; calls before

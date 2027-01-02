@@ -85,6 +85,21 @@ bool View::shown() const {
   return true;
 }
 
+Rect View::visible_rect() const {
+  Rect visible{0, 0, bounds_.w, bounds_.h};
+  Point offset{0, 0};
+  const View* v = this;
+  while (v->parent_) {
+    offset.x += v->bounds_.x;
+    offset.y += v->bounds_.y;
+    v = v->parent_;
+    const Rect clip{-offset.x, -offset.y, v->bounds_.w, v->bounds_.h};
+    visible = visible.intersected(clip);
+    if (visible.is_empty()) break;
+  }
+  return visible;
+}
+
 View* View::find_view(uint64_t a11y_id) {
   if (a11y_id_ == a11y_id) return this;
   for (auto& child : children_)
@@ -124,7 +139,8 @@ void View::set_visible(bool v) {
   if (parent_) a11y::notify(*parent_, a11y::Change::Structure);
   invalidate();
   if (visible_) return;
-  if (RootView* r = root()) r->release_subtree(this);  // may delete this
+  if (RootView* r = root())
+    r->release_subtree(this, true);  // may delete this
 }
 
 Point View::point_to_root(Point p) const {

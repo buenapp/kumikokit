@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "kumikokit/menu.h"
@@ -52,15 +53,24 @@ class Widget final : public WindowDelegate {
 
   void show();
   void close();
-  // Consulted before a user close request is accepted: true lets the window
-  // close and false keeps it open. Widget::close() does not ask.
+  // Consulted before a user close request is accepted, and on Windows for a
+  // sign-out or shutdown: true lets the window close or the session end and
+  // false keeps it open. On Windows answer immediately: refuse and show any
+  // confirmation dialog instead of waiting inside the handler.
+  // Widget::close() does not ask.
   void set_on_close_request(std::function<bool()> cb) {
     on_close_request_ = std::move(cb);
   }
   // One-shot callback posted after the native window has been closed
-  // (titlebar close, Escape, or Widget::close()).
+  // (titlebar close, Escape, or Widget::close()). On a Windows session end
+  // with a close request handler it runs synchronously before returning.
   void set_on_close(std::function<void()> cb) {
     on_close_ = std::move(cb);
+  }
+  // Text Windows shows while this window refuses a sign-out or shutdown.
+  // Invalid UTF-8 and NUL become U+FFFD; empty uses Windows' own text.
+  void set_session_end_block_reason(std::string reason) {
+    session_end_block_reason_ = std::move(reason);
   }
   // Optional pre-dispatch key hook (e.g. Escape on a native dialog).
   void set_on_key(std::function<bool(const KeyEvent&)> cb) {
@@ -75,6 +85,9 @@ class Widget final : public WindowDelegate {
   void on_resize(Size logical_size) override;
   void on_mouse(const MouseEvent& e) override;
   void on_key(const KeyEvent& e) override;
+  DropKind on_drag(const DragInfo& info) override;
+  void on_drag_leave() override;
+  void on_drop(const DropEvent& event) override;
   bool note_ime_key(const KeyEvent& e) override;
   a11y::Node on_a11y_snapshot() override;
   bool on_a11y_action(uint64_t id, a11y::Action action,
@@ -82,6 +95,9 @@ class Widget final : public WindowDelegate {
   IMETarget* ime_target() override;
   CursorShape cursor_shape() const override { return root_.cursor_shape(); }
   bool on_close_requested() override;
+  bool on_session_end_requested() override;
+  std::string session_end_block_reason() override;
+  void on_session_ending() override;
 
  private:
   // Sizes contents_ below the owner-drawn bar (when present).
@@ -94,6 +110,7 @@ class Widget final : public WindowDelegate {
   MenuBarView* bar_ = nullptr;
   std::function<void()> on_close_;
   std::function<bool()> on_close_request_;
+  std::string session_end_block_reason_;
   std::function<bool(const KeyEvent&)> on_key_hook_;
   std::shared_ptr<char> lifetime_ = std::make_shared<char>(0);
   bool close_notified_ = false;

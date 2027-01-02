@@ -25,6 +25,11 @@ class CodeView : public View {
   const text::Layout& layout_data() const { return layout_; }
 
   void set_base_style(FontSpec font, Color color);
+  // Tab stops in the layout (default 4). Values below 1 are ignored; setting
+  // the same value does nothing. A new value relayouts and keeps the text
+  // and selection.
+  void set_tab_width(int width);
+  int tab_width() const { return layout_.tab_width(); }
   void set_selectable(bool selectable);
   void set_line_numbers(bool enabled);
   bool line_numbers() const { return line_numbers_; }

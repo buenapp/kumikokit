@@ -22,6 +22,18 @@ class Button : public View {
   void set_enabled(bool enabled);
   bool enabled() const { return enabled_; }
 
+  // Natural size in logical units (the coordinate space of set_bounds()) at
+  // which the current label fits: the measured text plus 12 logical pixels
+  // on each side, and the line height plus 5 above and below. An empty label
+  // gives only the padding. Text uses measure_ui_text() and ui_line_height()
+  // with the same font painting uses, so the result is stable before and
+  // after paint and follows label changes; it excludes outer spacing and
+  // minimum size. Exception: on Haiku the native BFont metrics start with
+  // the BApplication object that Window::create makes, so a size asked
+  // before the first window uses the Blend2D fallback and can change when
+  // the first window is created.
+  Size preferred_size() const;
+
   // Default/primary action styling (emphasized border and face).
   void set_default(bool is_default) {
     if (default_ == is_default) return;
